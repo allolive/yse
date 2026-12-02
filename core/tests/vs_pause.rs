@@ -1,0 +1,624 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The renderer route's pause hold (Virtual Sound, engine/vshold.rs): Kodi
+//! stops its clock while the renderer plays its stream. The renderer's own
+//! output is held as a direct stream is (soft_hold.rs), the ring releases
+//! nothing more, the renderer freezes (the stand-in: it reads nothing,
+//! writes nothing and pauses its output, as the renderer does on a PAUSE). At
+//! the restart the held output is placed as a direct stream's, the renderer
+//! goes on, and the ring is released on from where it stopped, moved by the
+//! time the clock stood. What the fakes played is the reference: the
+//! stand-in plays the player's content unchanged, so its index is in it.
+mod common;
+use common::hold::*;
+use common::*;
+use std::time::{Duration, Instant};
+
+fn fakes() -> Vec<Fake> {
+    vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }]
+}
+const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000"];
+
+/// what a told delay on the renderer route is exact to, in frames (render.rs)
+const RENDER_EXACT_FRAMES: f64 = 1.5;
+
+fn wait_for(rig: &Rig, file: &str, what: &str, secs: u64) {
+    let t0 = Instant::now();
+    while !rig.read(file).contains(what) {
+        assert!(t0.elapsed() < Duration::from_secs(secs), "no '{what}' in {file}:\n{}", rig.read(file));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+/// the stand-in renderer attached first (the player's stream goes to it from
+/// its start), then the player with its script; (rig, the player's log, its text)
+fn run_vs(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&str]) -> Option<(Rig, ClientLog, String)> {
+    run_vs_core(tag, secs, script, extra, stub_extra, &[])
+}
+
+/// `run_vs`, the core with more arguments
+fn run_vs_core(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&str], core_extra: &[&str]) -> Option<(Rig, ClientLog, String)> {
+    let mut rig = Rig::new(tag, &fakes(), &[CORE, core_extra].concat()).rt()?;
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn("r", &[&["--lead-ms", "10", "--declared-ms", "20"], stub_extra].concat());
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    let mut args: Vec<&str> = PCM.to_vec();
+    args.extend_from_slice(&["--seconds", secs, "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start]);
+    args.extend_from_slice(extra);
+    let (out, log) = rig.client("c", &args);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let text = rig.read("c.client");
+    let _ = stub.kill();
+    let _ = stub.wait();
+    rig.stop();
+    assert!(out.status.success(), "{tag}: {err}");
+    assert_eq!((log.write_errors, log.negative), (0, 0), "{tag}");
+    Some((rig, log, text))
+}
+
+/// the stand-in's log: when it paused and resumed (raw ns), and its snd_pcm_pause results
+fn stub_pauses(rig: &Rig) -> Vec<(String, u64, i32)> {
+    rig.read("r.stub")
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            matches!(w.first(), Some(&"paused") | Some(&"resumed")).then(|| (w[0].to_string(), w[2].parse().unwrap(), w.last().unwrap().parse().unwrap()))
+        })
+        .collect()
+}
+
+/// A pause on the renderer route, Kodi's snd_pcm_pause 140 ms (60 ms, its
+/// caching pause) after its clock stops: the sound stops with the clock, as
+/// on the direct route; nothing is lost or played twice; the content stands
+/// where it stood on the clock before; while stopped the player is told what
+/// its next frame takes on the stopped clock, and after the restart every
+/// frame is heard when the told delay says
+#[test]
+fn a_pause_on_the_renderer_route_stops_the_sound_at_the_clock_stop() {
+    for (tag, late) in [("vs_pause_140", "140"), ("vs_pause_caching_60", "60")] {
+        let Some((rig, log, text)) = run_vs(tag, "3", "1.5:stop:600", &["--late-ms", late], &[]) else { return };
+        let core = rig.read("core.log");
+        let (_, _, errs) = pause_log(&text);
+        assert!(errs.iter().all(|&e| e == 0), "{errs:?}");
+        assert!(core.contains("renderer route: held at the clock's stop"), "{core}");
+        assert!(core.contains("released (the clock restarted)"), "{core}");
+        let p = stub_pauses(&rig);
+        assert_eq!(p.iter().map(|x| (x.0.as_str(), x.2)).collect::<Vec<_>>(), vec![("paused", 0), ("resumed", 0)], "{tag}: the renderer froze once and went on");
+        let played = Played::new(&rig.output());
+        assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once, in order");
+        let clock = Clock::from_log(&text);
+        let (t_stop, t_restart) = clock.stops[0];
+        let (heard, told) = pcm_heard(&played, &log, 0);
+        let h = assess(&heard, &clock, &told, 48000.0);
+        // after the restart: every frame heard when told
+        let (n, p99, worst) = time_errors(&played, &log, |t| t as f64 > t_restart + 50e6);
+        eprintln!(
+            "{tag}: sound until {:.2} ms after the stop, back {:+.2} ms from the restart; content moved {:+.3} ms on the clock; told while stopped worst {:+.2} frames ({} samples); after the restart {n} samples p99 {p99:.2} max {worst:.2} frames; renderer paused {:.2} ms after the stop, resumed {:.2} ms after the restart",
+            h.tail_ms,
+            h.back_ms,
+            h.moved_ms,
+            h.held_told_worst,
+            h.held_told_n,
+            (p[0].1 as f64 - t_stop) / 1e6,
+            (p[1].1 as f64 - t_restart) / 1e6
+        );
+        assert!(h.tail_ms < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", h.tail_ms);
+        assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
+        assert!(h.held_told_n >= 2 && h.held_told_worst.abs() < 2.0, "{tag}: told while stopped off by {:.1} frames", h.held_told_worst);
+        assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2} frames");
+        assert_eq!(played.inner_underrun, 0, "{tag}: no silence fill inside the stream");
+    }
+}
+
+/// a seek while the renderer route is held: the drop, the flush mark, new
+/// content at the restart. The hold ends as a cut (the route measures its
+/// renderer again after a seek, which needs the output running): what the
+/// renderer's output held never plays, the new content does, and every
+/// delay told after the restart is when its frame is heard
+#[test]
+fn a_seek_during_the_renderer_routes_hold_cuts_what_is_held() {
+    let Some((rig, log, text)) = run_vs("vs_seek", "3", "1.5:stopdrop:600", &["--late-ms", "140"], &[]) else { return };
+    let core = rig.read("core.log");
+    let played = Played::new(&rig.output());
+    let clock = Clock::from_log(&text);
+    let (t_stop, t_restart) = clock.stops[0];
+    let late0 = played.runs.iter().filter(|r| r.0 == 0).filter_map(|r| played.time_of(r.2 + r.3 - 1)).fold(f64::MIN, f64::max);
+    let seg1: u64 = played.runs.iter().filter(|r| r.0 == 1).map(|r| r.3).sum();
+    let (n, p99, worst) = time_errors(&played, &log, |t| t as f64 > t_restart + 50e6);
+    eprintln!(
+        "vs seek while held: seg 0 last heard {:.2} ms after the stop; {seg1} frames after the seek; told after the restart {n} samples p99 {p99:.2} max {worst:.2} frames",
+        (late0 - t_stop) / 1e6
+    );
+    assert!(core.contains("the pause hold cut (a cut on the player's stream (a seek))"), "{core}");
+    assert!(late0 - t_stop < TAIL_MS * 1e6, "a held frame played after the seek");
+    assert!(seg1 > 48000, "{seg1}");
+    assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "told after the seek: {n} samples, worst {worst:.2}");
+}
+
+/// The clock stopped and no pause comes, the sink writing content longer
+/// than the ring holds (3 s): said loudly, the hold ends and the content
+/// plays from the hold point, nothing dropped, the player's writes never
+/// stop and its pointer keeps the real-time pace
+#[test]
+fn a_long_hold_overflowing_with_content_ends_it_and_drops_nothing() {
+    let Some((rig, log, text)) = run_vs("vs_over_real", "7", "1.0:stopw:4000", &[], &[]) else { return };
+    let core = rig.read("core.log");
+    let clock = Clock::from_log(&text);
+    let (a, b) = clock.stops[0];
+    let w_at = |t: f64| log.samples.iter().filter(|s| (s.t1 as f64) <= t).map(|s| s.written).max().unwrap_or(0) as f64;
+    let wrote = w_at(b) - w_at(a);
+    let played = Played::new(&rig.output());
+    let mut worst = 0u64;
+    for w in log.samples.windows(2) {
+        worst = worst.max(w[1].t1.saturating_sub(w[0].t2));
+    }
+    eprintln!(
+        "vs overflow with content: wrote {wrote} frames in {:.3} s ({:.3} x real time); holes {:?}; longest wait between two delays {:.1} ms",
+        (b - a) / 1e9,
+        wrote / ((b - a) / 1e9 * 48000.0),
+        content_holes(&played),
+        worst as f64 / 1e6
+    );
+    assert!(core.contains("PAUSE HOLD OVERFLOW (renderer route)"), "{core}");
+    assert!(core.contains("released (the player's content overflowed the ring)"), "{core}");
+    assert_eq!(content_holes(&played), (0, 0), "nothing dropped");
+    assert!(wrote < ((b - a) / 1e9 * 48000.0 + 9600.0) * 1.02, "the pointer ran ahead of the real-time rate");
+    assert!(worst < 200_000_000, "{worst}");
+}
+
+/// The clock stopped and no pause comes, the sink writing silence longer than
+/// the ring holds: the silence past it is dropped (counted), the hold holds,
+/// and after the restart every frame is heard when told
+#[test]
+fn a_long_hold_overflowing_with_silence_drops_only_the_silence() {
+    let Some((rig, log, text)) = run_vs("vs_over_sil", "3", "1.0:stopz:4000", &[], &[]) else { return };
+    let core = rig.read("core.log");
+    let clock = Clock::from_log(&text);
+    let (a, b) = clock.stops[0];
+    let played = Played::new(&rig.output());
+    let stats = core.lines().rfind(|l| l.contains("stream 0") && l.contains("dropped_frames")).unwrap_or("").to_string();
+    let silence: f64 = text.lines().find(|l| l.starts_with("# clockstart")).and_then(|l| l.split_whitespace().nth(4)).unwrap().parse().unwrap();
+    let (n, _, worst) = time_errors(&played, &log, |t| t as f64 > b + 50e6);
+    eprintln!("vs overflow with silence: {silence} frames of silence written in {:.3} s; holes {:?}; {stats}; told after the restart {n} samples max {worst:.2}", (b - a) / 1e9, content_holes(&played));
+    assert!(!core.contains("PAUSE HOLD OVERFLOW"), "{core}");
+    assert!(core.contains("released (the clock restarted)"), "{core}");
+    assert!(!stats.contains("dropped_frames: 0,"), "the silence past the ring was dropped: {stats}");
+    // the silence takes its frames' places in the client's content count
+    // (the stand-in's index), so the one hole is exactly the silence written:
+    // no content lost
+    assert_eq!(content_holes(&played), (silence as u64, 0));
+    assert!(silence < ((b - a) / 1e9 * 48000.0 + 9600.0) * 1.02, "the pointer ran ahead of the real-time rate");
+    assert!(n > 10 && worst < RENDER_EXACT_FRAMES, "{n} {worst}");
+}
+
+/// The timed start's un-pause on the renderer route: the renderer's output
+/// history (what was heard before the stop) plays again as the lead-in from
+/// the release, 500 ms exactly, then the held output, then the renderer from
+/// its frozen state; the player's clock reads its stop at at_ns. The lead-in
+/// plays twice, everything else once, in order; the content keeps its place
+/// on the clock; the sound had stopped at the stop
+#[test]
+fn an_unpause_with_the_timed_start_replays_the_renderers_output_history() {
+    let tag = "vs_tstart";
+    let Some((rig, log, text)) = run_vs(tag, "3", "1.5:stopt:600", &["--late-ms", "140"], &[]) else { return };
+    let core = rig.read("core.log");
+    let (seq, at, n, ms) = timed_log(&text).unwrap_or_else(|| panic!("{tag}: no timed start: {text}"));
+    assert_eq!(seq, 1);
+    assert!(core.contains("renderer route: timed start 1"), "{core}");
+    let played = Played::new(&rig.output());
+    let (lost, dup) = content_holes(&played);
+    let clock = Clock::from_log(&text);
+    let (heard, told) = pcm_heard(&played, &log, 0);
+    let h = assess(&heard, &clock, &told, 48000.0);
+    let back: Vec<u64> = played.runs.windows(2).filter(|w| w[0].0 == w[1].0 && (w[1].1 as u64) < w[0].1 as u64 + w[0].3).map(|w| w[0].1 as u64 + w[0].3 - w[1].1 as u64).collect();
+    let t_stop = clock.stops[0].0;
+    let lead_from = at - ms as f64 * 1e6;
+    let tail = heard.iter().filter(|x| x.0 < lead_from - 5e6).map(|x| x.0).fold(f64::MIN, f64::max);
+    let came = heard.iter().filter(|x| x.0 > t_stop + 50e6).map(|x| x.0).fold(f64::MAX, f64::min);
+    let (tn, _, tworst) = time_errors(&played, &log, |t| t as f64 > at + 50e6);
+    eprintln!(
+        "{tag}: lead-in {n} frames ({ms} ms); lost {lost}, jumps back {back:?}; content moved {:+.3} ms; sound until {:.2} ms after the stop, back {:+.2} ms from the lead-in's place; told after at_ns {tn} samples max {tworst:.2}",
+        h.moved_ms,
+        (tail - t_stop) / 1e6,
+        (came - lead_from) / 1e6
+    );
+    assert_eq!((ms, n), (500, 24000), "{tag}: the lead-in configured");
+    assert_eq!(lost, 0, "{tag}: nothing lost");
+    assert_eq!((dup, back), (1, vec![n]), "{tag}: the lead-in, and only it, plays twice");
+    assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
+    assert!((tail - t_stop) / 1e6 < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", (tail - t_stop) / 1e6);
+    assert!(((came - lead_from) / 1e6).abs() < TAIL_MS, "{tag}: the lead-in came {:+.2} ms from its place", (came - lead_from) / 1e6);
+    assert!(tn > 20 && tworst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {tn} samples, worst {tworst:.2}");
+}
+
+/// The renderer route's timed start on the display's grid, as the direct
+/// route's (soft_hold.rs): Kodi puts its clock's stop on at_ns, the display
+/// draws on its refresh grid. On the box (batch 2, run p5) at_ns came 510 ms
+/// after the un-pause asked, whatever the grid: 510 ms is 12 refreshes of a
+/// 23.976 Hz display and 9.5 ms, and the picture moved 9 to 10.5 ms against
+/// the clock at every pause (delta_drv +1.8, -9.1, -17.9, -27.9, -38.0 ms),
+/// the audio staying on the clock
+#[test]
+fn a_timed_unpause_on_the_renderer_route_lands_the_clock_on_the_display_grid() {
+    for (tag, given) in [("vs_tstart_grid", "0"), ("vs_tstart_grid_given", "1")] {
+        let Some((_rig, _log, text)) = run_vs(tag, "3", "1.5:stopt:600", &["--late-ms", "140", "--refresh-ms", "41.708", "--start-grid", given], &[]) else { return };
+        let (_, at, n, ms) = timed_log(&text).unwrap_or_else(|| panic!("{tag}: no timed start: {text}"));
+        let stop: f64 = text.lines().find_map(|l| l.strip_prefix("# clockstop ").and_then(|v| v.trim().parse().ok())).unwrap();
+        let p = 41.708e6;
+        let r = (at - stop) % p;
+        let off = r.min(p - r) / 1e6;
+        eprintln!("{tag}: at_ns {:.3} ms after the stop: {:.3} refreshes, off the grid {off:.3} ms; lead-in {n} frames ({ms} ms)", (at - stop) / 1e6, (at - stop) / p);
+        assert!(off < 0.1, "{tag}: at_ns {off:.3} ms off the display's grid");
+        assert_eq!(n, 24000, "{tag}: the lead-in whole");
+    }
+}
+
+/// the player closes while the renderer route is held (Kodi's stop): what
+/// the renderer's output held never plays, and the next stream plays
+#[test]
+fn a_stop_during_the_renderer_routes_hold_cuts_what_is_held() {
+    let Some(mut rig) = Rig::new("vs_close", &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20"]);
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    let (out, _) = rig.client("c", &[PCM, &["--seconds", "3", "--page", &page, "--script", "1.5:stopclose:400", "--late-ms", "140"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let text = rig.read("c.client");
+    let clock_stop: f64 = text.lines().find(|l| l.starts_with("# clockstop")).unwrap().split_whitespace().nth(2).unwrap().parse().unwrap();
+    let (out2, _) = rig.client("c2", &[PCM, &["--seconds", "1", "--seg", "1", "--page", &page]].concat());
+    assert!(out2.status.success(), "{}", String::from_utf8_lossy(&out2.stderr));
+    let core = rig.read("core.log");
+    let _ = stub.kill();
+    let _ = stub.wait();
+    rig.stop();
+    let played = Played::new(&rig.output());
+    let late0 = played.runs.iter().filter(|r| r.0 == 0).filter_map(|r| played.time_of(r.2 + r.3 - 1)).fold(f64::MIN, f64::max);
+    let next: u64 = played.runs.iter().filter(|r| r.0 == 1).map(|r| r.3).sum();
+    eprintln!("vs stop while held: seg 0 last heard {:.2} ms after the stop; the next stream played {next}", (late0 - clock_stop) / 1e6);
+    assert!(core.contains("the pause hold cut"), "{core}");
+    assert!(late0 - clock_stop < TAIL_MS * 1e6, "a held frame played after the stop");
+    assert!(next > 40000, "{next}");
+}
+
+/// (released, heard) of the renderer route's ring in the core's report
+/// lines (every second), with the instant order they came in
+fn ring_reports(core: &str) -> Vec<(f64, f64)> {
+    core.lines()
+        .filter(|l| l.contains("renderer route: written"))
+        .filter_map(|l| {
+            let rel: f64 = l.split("released ").nth(1)?.split_whitespace().next()?.parse().ok()?;
+            let heard: f64 = l.split("heard Some(").nth(1)?.split(')').next()?.parse().ok()?;
+            Some((rel, heard))
+        })
+        .collect()
+}
+
+/// The restart published 30 ms after the instant it stamps (a player that
+/// stalled between its SetSpeed and the publish): the release cannot be
+/// placed in the past, so the renderer's held output plays from when it
+/// can; where it was placed is read back from the output's timeline and the
+/// ring's timing moves with it. Every delay told after the restart is when
+/// its frame is heard, nothing is lost or doubled, and the renderer is fed
+/// as before the stop: it holds what it held then (released, not heard)
+#[test]
+fn a_restart_published_late_is_followed_where_the_release_took_effect() {
+    let tag = "vs_late_restart";
+    let Some((rig, log, text)) = run_vs(tag, "3", "1.5:stop:600", &["--late-ms", "140", "--restart-late-ms", "30"], &[]) else { return };
+    let core = rig.read("core.log");
+    let played = Played::new(&rig.output());
+    let clock = Clock::from_log(&text);
+    let t_restart = clock.stops[0].1;
+    let took: f64 = core
+        .lines()
+        .find_map(|l| l.split("the release took effect ").nth(1).and_then(|r| r.split(" ms").next()).and_then(|x| x.parse().ok()))
+        .unwrap_or_else(|| panic!("{tag}: no correction said: {core}"));
+    let (n, p99, worst) = time_errors(&played, &log, |t| t as f64 > t_restart + 80e6);
+    let reps = ring_reports(&core);
+    let held: Vec<f64> = reps.iter().map(|(r, h)| r - h).collect();
+    eprintln!("{tag}: the release took effect {took:+.2} ms from where it was asked; told after the restart {n} samples p99 {p99:.2} max {worst:.2} frames; holes {:?}; the renderer held (released, not heard) {held:?} frames", content_holes(&played));
+    assert!(took > 25.0 && took < 40.0, "{tag}: {took}");
+    assert_eq!(content_holes(&played), (0, 0), "{tag}");
+    assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2}");
+    // before the stop and after the restart: the same within a millisecond
+    assert!(held.len() >= 3, "{reps:?}");
+    let (before, after) = (held[0], *held.last().unwrap());
+    assert!((after - before).abs() < 48.0, "{tag}: the renderer held {before} frames before the stop, {after} after the restart");
+}
+
+/// the renderer's capture-paced player turned linked in the hold for a second
+/// listener holds this many frames more input (its prime and a block)
+const DEEPEN: u64 = 5312;
+
+/// The told delays' mean over [a, b) (raw ns), the client's own clean
+/// samples, less what each found still in the player's own ring (its buffer
+/// less snd_pcm_avail): what the engine and the renderer hold ahead of the
+/// driver point. The player's ring is full after each write but for where
+/// its wakeup fell (the plugin wakes it every half period taken: up to 1200
+/// frames here), which the told delay alone carries
+fn ahead_mean(log: &ClientLog, a: f64, b: f64) -> (f64, usize) {
+    let buffer = log.opens[0].4 as i64;
+    let v: Vec<f64> = log
+        .samples
+        .iter()
+        .filter(|s| (s.t1 as f64) >= a && (s.t1 as f64) < b && s.seg == 0 && (s.t2 - s.t1) < 20_000)
+        .filter_map(|s| Some((s.delay - (buffer - s.avail?)) as f64))
+        .collect();
+    (v.iter().sum::<f64>() / v.len().max(1) as f64, v.len())
+}
+
+/// what the renderer holds (released, not heard), from the core's report lines: (instant order, frames)
+fn renderer_held(core: &str) -> Vec<f64> {
+    core.lines().filter(|l| l.contains("renderer route: written")).filter_map(|l| l.split("held Some(").nth(1)?.split(')').next()?.parse().ok()).collect()
+}
+
+/// The renderer's level after the restart, once the hold's backlog is
+/// released: what the core took of the player in the hold (a deepening's
+/// frames, taken at once, among it) is released at the release clock after
+/// the restart, the core taking no more of the player meanwhile, so a report
+/// then reads the core's ring longer by what is left of it (on the rig 1083
+/// frames 241 ms after the restart, 364 in another run; the next report on
+/// the level). The first report after the hold's release ("the held output
+/// plays again") whose written count is past the last one before it
+fn renderer_held_released(core: &str) -> Option<f64> {
+    let num = |l: &str, k: &str| -> Option<f64> { l.split(k).nth(1)?.split_whitespace().next()?.trim_end_matches(',').parse().ok() };
+    let (mut before, mut released) = (None, false);
+    for l in core.lines() {
+        if l.contains("the held output plays again") {
+            released = true;
+            continue;
+        }
+        if !l.contains("renderer route: written") {
+            continue;
+        }
+        let written = num(l, "written ")?;
+        if !released {
+            before = Some(written);
+            continue;
+        }
+        if before.is_none_or(|b| written > b) {
+            return l.split("held Some(").nth(1)?.split(')').next()?.parse().ok();
+        }
+    }
+    None
+}
+
+/// What the core makes of the stand-in's DEEPEN
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Answer {
+    /// all of it released in the hold, then granted
+    Granted,
+    /// refused: the player wrote less and writes no more
+    Refused,
+    /// taken, but the hold ended before the grant was said: withdrawn
+    Withdrawn,
+}
+
+/// One hold with the stand-in's DEEPEN, and its reference with none: (tag,
+/// the script, the client's extra arguments, the core's, the answer
+/// expected); the assertions every case shares. Returns the two runs' (core
+/// log, client text, client log).
+fn deepened(tag: &str, script: &str, client: &[&str], core_extra: &[&str], answer: Answer) -> Option<[(String, String, ClientLog); 2]> {
+    deepened_with(tag, script, client, core_extra, &[], answer)
+}
+
+/// `deepened`, the stand-in given `stub_extra` too (`--deepen-after-ms`)
+fn deepened_with(tag: &str, script: &str, client: &[&str], core_extra: &[&str], stub_extra: &[&str], answer: Answer) -> Option<[(String, String, ClientLog); 2]> {
+    let mut out = Vec::new();
+    for (t, stub) in [(format!("{tag}_ref"), vec![]), (tag.to_string(), [&["--deepen", "5312"][..], stub_extra].concat())] {
+        let deep = !stub.is_empty();
+        // a display of its own (23.976 Hz, its grid given): the timed start lands the
+        // clock's restart on it, the two runs each on theirs
+        let (rig, log, text) = run_vs_core(&t, "3.5", script, &[client, &["--log-avail", "--refresh-ms", "41.708", "--start-grid", "1"]].concat(), &stub, if deep { core_extra } else { &[] })?;
+        let core = rig.read("core.log");
+        let stubl = rig.read("r.stub");
+        let played = Played::new(&rig.output());
+        let clock = Clock::from_log(&text);
+        let (t_stop, t_restart) = clock.stops[0];
+        let timed = timed_log(&text);
+        let back: Vec<u64> = played.runs.windows(2).filter(|w| w[0].0 == w[1].0 && (w[1].1 as u64) < w[0].1 as u64 + w[0].3).map(|w| w[0].1 as u64 + w[0].3 - w[1].1 as u64).collect();
+        let (lost, dup) = content_holes(&played);
+        let (heard, told) = pcm_heard(&played, &log, 0);
+        let h = assess(&heard, &clock, &told, 48000.0);
+        let (n, p99, worst) = time_errors(&played, &log, |x| x as f64 > t_restart + 50e6);
+        let (before, nb) = ahead_mean(&log, t_stop - 1.0e9, t_stop - 0.2e9);
+        let (after, na) = ahead_mean(&log, t_restart + 0.6e9, t_restart + 1.6e9);
+        let held = renderer_held(&core);
+        let written_past = core.lines().find(|l| l.contains("written past the renderer's release")).unwrap_or("").to_string();
+        eprintln!(
+            "{t}: lost {lost} twice {dup} (jumps back {back:?}); content moved {:+.3} ms on the clock; told after the restart {n} samples p99 {p99:.2} max {worst:.2} frames; told less the player's ring: mean {before:.1} ({nb}) before the stop, {after:.1} ({na}) after the restart: {:+.1} frames; renderer held {held:?}; timed {timed:?}; inner underruns {}; {written_past}",
+            h.moved_ms,
+            after - before,
+            played.inner_underrun
+        );
+        assert_eq!(lost, 0, "{t}: nothing lost");
+        match timed {
+            // the lead-in, and only it, plays twice
+            Some((_, _, leadin, _)) => assert_eq!((dup, back), (1, vec![leadin]), "{t}"),
+            None => assert_eq!(dup, 0, "{t}: nothing twice"),
+        }
+        assert!(h.moved_ms.abs() < 0.5, "{t}: the content moved {:.3} ms on the clock", h.moved_ms);
+        assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{t}: told after the restart: {n} samples, worst {worst:.2} frames");
+        assert_eq!(played.inner_underrun, 0, "{t}: no silence inside the stream");
+        assert!(!stubl.contains("underrun"), "{t}: the renderer's output ran dry:\n{stubl}");
+        assert!(!core.contains("DEFECT"), "{t}: {core}");
+        // (the reports once a second: the one before the stop, and the first after the
+        // restart; the hold's own reads its stopped mapping, the last can fall in the drain)
+        let hb = held.first().copied().unwrap_or(0.0);
+        let ha = renderer_held_released(&core).unwrap_or(0.0);
+        if deep {
+            match answer {
+                Answer::Granted => {
+                    assert!(stubl.contains("deepen granted 5312"), "{t}: {stubl}");
+                    assert!(core.contains("frames (110.7 ms) deeper in the pause hold: all of it written past the release"), "{t}: {core}");
+                    // the renderer holds N more from the resume on, within a millisecond
+                    assert!((ha - hb - DEEPEN as f64).abs() < 48.0, "{t}: the renderer held {hb} frames before the stop, {ha} after");
+                }
+                Answer::Refused | Answer::Withdrawn => {
+                    let said = if answer == Answer::Refused { "refused (the player wrote" } else { "withdrawn" };
+                    assert!(core.contains(said), "{t}: {core}");
+                    assert!(stubl.contains("deepen granted 0") && !stubl.contains("deepen granted 5312"), "{t}: {stubl}");
+                    assert!((ha - hb).abs() < 48.0, "{t}: the renderer held {hb} frames before the stop, {ha} after: nothing deeper");
+                }
+            }
+        }
+        out.push((core, text, log));
+    }
+    let [r, d]: [(String, String, ClientLog); 2] = out.try_into().ok()?;
+    // the told delay longer by N from then on (the player's own ring as full), against the
+    // same run with no deepening; as long when there is none
+    let dt = |x: &(String, String, ClientLog)| {
+        let c = Clock::from_log(&x.1);
+        let (a, b) = c.stops[0];
+        ahead_mean(&x.2, b + 0.6e9, b + 1.6e9).0 - ahead_mean(&x.2, a - 1.0e9, a - 0.2e9).0
+    };
+    let (gr, gd) = (dt(&r), dt(&d));
+    let want = if answer == Answer::Granted { DEEPEN as f64 } else { 0.0 };
+    eprintln!("{tag}: the told delay moved {gr:+.1} frames across the hold with no deepening, {gd:+.1} with it: {:+.1} frames (asked {DEEPEN}, {answer:?})", gd - gr);
+    assert!((gd - gr - want).abs() < 48.0, "{tag}: the told delay longer by {:.1}, not {want}", gd - gr);
+    // a timed start: the restart that much later than the reference's
+    if timed_log(&d.1).is_some() {
+        let (wr, wd) = (timed_wait_ms(&r.1), timed_wait_ms(&d.1));
+        eprintln!("{tag}: the clock restarts {wr:.3} ms after the timed start's ask with no deepening, {wd:.3} with it: {:+.3} ms", wd - wr);
+        // each restart on its display's grid: N later to within a refresh
+        assert!((wd - wr - want / 48.0).abs() < 41.708, "{tag}: the restart {:+.3} ms later, not {:.3} (to a refresh)", wd - wr, want / 48.0);
+    }
+    Some([r, d])
+}
+
+/// The box's /run/yse files (the page, the timed start's answer, the renderer's file) are on
+/// tmpfs in the rig, as on the box. On the rig's disk (ext4) the core's rename of the answer,
+/// on its real-time tick, waited up to 73 ms behind the machine's other writes: past the
+/// holder's 18 ms bound with the stand-in renderer, the holder killed the core at a timed
+/// start's release (this binary's deepening test: "core gone (no beat)", the answer never
+/// written, the content after the player's own restart never heard)
+#[test]
+fn the_rigs_run_files_are_on_tmpfs_as_on_the_box() {
+    let rig = Rig::new("vs_run_tmpfs", &fakes(), CORE);
+    for p in [rig.page.clone(), rig.start_file(), rig.renderer_file.clone()] {
+        let d = p.parent().unwrap();
+        assert!(on_tmpfs(d), "{} is not on tmpfs", d.display());
+    }
+}
+
+/// The timed start's restart: (the answer's at_ns less when it was asked) ms
+fn timed_wait_ms(text: &str) -> f64 {
+    let l = text.lines().find(|l| l.starts_with("# timedstart")).unwrap();
+    let w: Vec<&str> = l.split_whitespace().collect();
+    (w[5].parse::<f64>().unwrap() - w[12].parse::<f64>().unwrap()) / 1e6
+}
+
+/// The renderer's input made N frames deeper in the hold (YSE_RMSG_DEEPEN:
+/// the renderer's capture-paced master turned linked for a second listener),
+/// Kodi's sink holding more than N written ahead (its 200 ms): the N frames
+/// are released in the hold from what it wrote, granted once all are, and
+/// the timed start places the release, the held output and the clock's
+/// restart N later. Nothing lost, only the lead-in twice, no silence, the
+/// renderer never dry; the content where the clock says it is; every delay
+/// told after the restart exact; the told delay longer by N from then on;
+/// the restart N later than the same run's with no deepening
+#[test]
+fn a_renderer_deepened_in_the_hold_resumes_with_the_picture_n_later() {
+    let Some([_, d]) = deepened("vs_deepen", "1.5:stopt:600", &["--late-ms", "140"], &[], Answer::Granted) else { return };
+    assert!(d.0.contains("(the renderer's deepening: 110.667 ms later)"), "{}", d.0);
+}
+
+/// The DEEPEN asked once Kodi's own pause has landed (the renderer asks at its next pass in the
+/// hold: on the box 100 ms after the clock's stop), all N written before it: granted, as above.
+/// Before, the core took the ask and released what it had in its ring, but its pump reads
+/// nothing from a paused player: the rest never came, and the hold's end withdrew it (on the
+/// box: 2639 of 4288 released at once, nothing more in 90 s)
+#[test]
+fn a_deepening_asked_after_kodis_pause_landed_is_granted() {
+    let Some([_, d]) = deepened_with("vs_deepen_after", "1.5:stopt:600", &["--late-ms", "40"], &[], &["--deepen-after-ms", "300"], Answer::Granted) else { return };
+    assert!(d.0.contains("(the renderer's deepening: 110.667 ms later)"), "{}", d.0);
+}
+
+/// Kodi's sink holding less than N written ahead when it pauses (a 40 ms
+/// buffer, its pause 10 ms after the clock's stop): Kodi may restart its
+/// clock itself (a source run dry, a sync wait, an un-pause not answered in
+/// time: patches-yacer 29_15, VideoPlayer and AMLSyncEngine::TimedUnpause),
+/// and a restart the core cannot place cannot wait for frames not written,
+/// so the DEEPEN is refused once the player writes no more: nothing moves,
+/// the run is the reference's
+#[test]
+fn a_deepening_past_what_kodi_wrote_is_refused() {
+    deepened("vs_deepen_short", "1.5:stopt:600", &["--late-ms", "10", "--buffer-ms", "40"], &[], Answer::Refused);
+}
+
+/// The player's own restart (no timed start), Kodi having written all N
+/// before the stop: the deepening is in the renderer's hand, nothing moves,
+/// everything is exact as above
+#[test]
+fn a_renderer_deepened_in_the_hold_takes_a_players_own_restart_as_it_comes() {
+    deepened("vs_deepen_plain", "1.5:stop:600", &["--late-ms", "140"], &[], Answer::Granted);
+}
+
+/// The grant coming after the restart (forced: the core says no grant in the
+/// hold, --test-deepen-untold): at the hold's end the deepening is withdrawn
+/// (its release taken back, the renderer read none of it), the renderer told
+/// it is refused, and nothing moves: the run is the reference's, the told
+/// delay as long, the restart where it was, the renderer holding what it held
+#[test]
+fn a_deepening_not_granted_by_the_restart_is_withdrawn() {
+    deepened("vs_deepen_late", "1.5:stopt:600", &["--late-ms", "140"], &["--test-deepen-untold"], Answer::Withdrawn);
+}
+
+/// A seek while the renderer route is held, the renderer as on the box: paced
+/// by its output (a block when its delay is down to T), one output kept as it
+/// is at the cut (the core drops what it holds of the content cut,
+/// `RenderOut`'s renderer output: `vs_end`), and a continuation after each
+/// write taken back before a pause (the plugin's wpos still counts it: no
+/// transfer since). What it had written and the core had not taken at the
+/// stop is dropped; the told delay must stop counting it at once. Counted on
+/// (the cut's commit made before the drop), the renderer's delay stood over T
+/// with nothing written: it wrote nothing, the core took nothing, nothing was
+/// committed, for good (the box, 2026-11-27: no block after a seek, the input
+/// left out a second a second, until Virtual Sound Off). The continuation
+/// here is longer than T, so the frames dropped always are.
+#[test]
+fn a_seek_in_the_hold_with_an_output_paced_renderer_plays_on() {
+    let tag = "vs_seek_paced";
+    let stub: &[&str] = &["--paced", "384", "--block", "1024", "--buffer", "8192", "--tail", "960", "--keep-out", "1"];
+    let Some((rig, log, text)) = run_vs(tag, "4", "1.5:stopdrop:600", &["--late-ms", "140"], stub) else { return };
+    let core = rig.read("core.log");
+    let stubl = rig.read("r.stub");
+    let played = Played::new(&rig.output());
+    let seg1: u64 = played.runs.iter().filter(|r| r.0 == 1).map(|r| r.3).sum();
+    let _ = (log, text);
+    eprintln!("{tag}: {seg1} frames heard after the seek");
+    assert!(core.contains("the pause hold cut (a cut on the player's stream (a seek))"), "{core}");
+    assert!(!stubl.contains("taken back short"), "{tag}: the continuation taken back whole: {stubl}");
+    // the client plays 2.5 s after the seek's hold (4 s, the stop at 1.5 s, 0.6 s held)
+    // (the paced stand-in's own mapping is not exact to a frame: its told delays are not checked here)
+    assert!(seg1 > 48000, "{tag}: {seg1} frames heard after the seek:\n{stubl}\n{core}");
+}
+
+
+/// The same seek with the renderer's own figures on the box (paced 384, a 512-frame block, its
+/// 240-frame continuation): after the cut nothing of the renderer's is left in its output (the
+/// core dropped it), and what its delay tells is the release's lead, the pads the holder put
+/// before the next frame. The next block goes after them, as told: the output never ran dry.
+/// Before, the holder counted a release's pads in the told delay (e) but not in the frames
+/// still to play (e_client, the plugin's xrun rule): once they were in, nothing was unplayed,
+/// and the block the renderer wrote in time for its threshold was an underrun (the box,
+/// 2026-11-27, 4 seeks of 4: "queue 361 then 280 frames 1.4 ms apart, dry 3.0 ms after"; the
+/// rig: the stand-in's first read after the cut an xrun, its told delay 383)
+#[test]
+fn a_seek_in_the_hold_leaves_an_output_paced_renderer_its_release_lead() {
+    let tag = "vs_seek_paced_box";
+    let stub: &[&str] = &["--paced", "384", "--block", "512", "--buffer", "8192", "--tail", "240", "--keep-out", "1"];
+    let Some((rig, _, _)) = run_vs(tag, "4", "1.5:stopdrop:600", &["--late-ms", "140"], stub) else { return };
+    let core = rig.read("core.log");
+    let stubl = rig.read("r.stub");
+    let played = Played::new(&rig.output());
+    let seg1: u64 = played.runs.iter().filter(|r| r.0 == 1).map(|r| r.3).sum();
+    let after: Vec<&str> = stubl.lines().filter(|l| l.starts_with("after the cut") || l.starts_with("output underrun") || l.starts_with("cut to")).collect();
+    eprintln!("{tag}: {seg1} frames heard after the seek; the stand-in after each cut:\n{}", after.join("\n"));
+    assert!(core.contains("the pause hold cut (a cut on the player's stream (a seek))"), "{core}");
+    assert!(!stubl.contains("output underrun"), "{tag}: the renderer's output ran dry after the cut:\n{stubl}");
+    // the hold's cut and the route's own after it: each cut's first block found the output running
+    let firsts = stubl.lines().filter(|l| l.starts_with("after the cut: the first block written")).collect::<Vec<_>>();
+    assert!(firsts.len() >= 2 && firsts.iter().all(|l| l.ends_with("running")), "{tag}: {firsts:?}\n{stubl}");
+    assert!(seg1 > 48000, "{tag}: {seg1} frames heard after the seek:\n{stubl}\n{core}");
+}

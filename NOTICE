@@ -1,0 +1,24 @@
+yse, the yacer sync engine
+Licensed under the GNU General Public License, version 2 or (at your option)
+any later version (GPL-2.0-or-later); the text is in LICENSE.
+
+Third-party work this repository builds on:
+
+- Kodi (https://github.com/xbmc/xbmc, CoreELEC's fork
+  https://github.com/CoreELEC/xbmc), GPL-2.0-or-later.
+  The route a stream takes to the Amlogic card (core/src/route.rs,
+  include/yse_route.h) follows the rule in Kodi's AESinkALSA.cpp, and the
+  IEC 61937 pause bursts (core/src/iec.rs) follow its AEPackIEC61937.cpp and
+  AEBitstreamPacker.cpp; both are reimplemented here (Kodi is GPL-2.0-or-later as
+  this repository is).
+  test/kodi_pause_ref.cpp includes Kodi's AEPackIEC61937.cpp from a Kodi
+  tree given at build time (make kodi-pause-ref KODI_SRC=...) to produce
+  test/data/kodi_pause.txt; that Kodi file is not part of this repository.
+
+- alsa-lib (https://github.com/alsa-project/alsa-lib), LGPL-2.1-or-later.
+  The plugin is an alsa-lib ioplug module and the C parts link against
+  alsa-lib; none of its source is copied here.
+
+- The Rust crate libc (https://github.com/rust-lang/libc),
+  MIT OR Apache-2.0. Source releases (yse-<ver>.tar.xz) carry it vendored
+  under core/vendor/libc with its own licence files.

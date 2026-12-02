@@ -1,0 +1,87 @@
+# yse CI on GitHub's hosted runners.
+#
+# Pushes and pull requests: the C parts (plugin, holder, test tools, every warning an
+# error), the Rust core (release, from core/Cargo.lock) and the core's unit tests that do
+# not depend on timing (scripts/ci-unit-tests.sh). The rig suites in core/tests measure
+# real time with real-time priority and are not run here.
+#
+# A published release: its source tarball made again with scripts/release-tarball.sh
+# from the tagged commit; its sha256 must equal the release asset's. A manual run given a
+# release's tag checks that release the same way.
+name: ci
+
+on:
+  push:
+  pull_request:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: a release's tag (yse-<ver>) to check its tarball; empty builds and tests
+        required: false
+        default: ''
+
+permissions:
+  contents: read
+
+env:
+  # the oldest Rust the core builds with (edition 2024, let chains, fmt::from_fn)
+  RUST_TOOLCHAIN: '1.93.0'
+  # the cargo the release tarballs are made with (scripts/release-tarball.sh): cargo
+  # vendor's checksum file differs between cargo versions
+  RELEASE_TOOLCHAIN: '1.99.1'
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-unit-tests:
+    if: github.event_name != 'release' && (github.event_name != 'workflow_dispatch' || inputs.tag == '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: alsa-lib headers
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libasound2-dev
+      - name: Rust ${{ env.RUST_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RUST_TOOLCHAIN"
+          rustc --version
+      - name: the plugin, the holder and the test tools
+        run: make test-tools CFLAGS='-O2 -g -Werror'
+      - name: the core
+        working-directory: core
+        run: cargo build --release --locked
+      - name: the core's unit tests (no timing)
+        run: scripts/ci-unit-tests.sh
+
+  release-tarball:
+    if: github.event_name == 'release' || (github.event_name == 'workflow_dispatch' && inputs.tag != '')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          ref: ${{ github.event.release.tag_name || inputs.tag }}
+          persist-credentials: false
+      - name: Rust ${{ env.RELEASE_TOOLCHAIN }}
+        run: |
+          rustup toolchain install "$RELEASE_TOOLCHAIN" --profile minimal --no-self-update
+          rustup default "$RELEASE_TOOLCHAIN"
+      - name: the tarball made again matches the release's
+        env:
+          TAG: ${{ github.event.release.tag_name || inputs.tag }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          ver=${TAG#yse-}
+          [ "$ver" = "$(git rev-parse --short=10 HEAD)" ] || { echo "::error::tag $TAG does not name $(git rev-parse HEAD)"; exit 1; }
+          mkdir -p made got
+          scripts/release-tarball.sh HEAD made
+          curl -sSLf -o "got/yse-$ver.tar.xz" "https://github.com/$REPO/releases/download/$TAG/yse-$ver.tar.xz"
+          made=$(sha256sum "made/yse-$ver.tar.xz" | cut -d' ' -f1)
+          got=$(sha256sum "got/yse-$ver.tar.xz" | cut -d' ' -f1)
+          echo "made $made"; echo "release $got"
+          [ "$made" = "$got" ] || { echo "::error::the release's tarball differs from the one its commit makes"; exit 1; }

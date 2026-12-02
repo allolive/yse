@@ -1,0 +1,13 @@
+[package]
+name = "yse-core"
+version = "0.1.0"
+edition = "2024"
+description = "yacer sync engine core: the timeline, routing, landing and bitstream handling between the ALSA plugin and the backend holder"
+license = "GPL-2.0-or-later"
+
+[dependencies]
+libc = "0.2"
+
+[[bin]]
+name = "yse-core"
+path = "src/main.rs"

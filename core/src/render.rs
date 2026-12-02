@@ -1,0 +1,2145 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The renderer link (Virtual Sound, yse_shm.h): the renderer's socket and
+//! file, and the render ring a player stream goes to while it renders.
+//!
+//! - The renderer connects while it renders: that is Virtual
+//!   Sound On. Its HELLO says which bitstreams it decodes, the one global
+//!   Virtual Sound offset, how much content it wants released ahead at a
+//!   start, and its latency before it measures one. BYE, or the socket
+//!   closing (it exited or died), is Virtual Sound Off.
+//! - The renderer's file (/run/yse/renderer) tells the player which
+//!   bitstreams to send it whatever its passthrough settings say (the seam's
+//!   patches 04/05): codecs first, then the generation (release).
+//! - A render ring is the pump's output on the renderer route: what would
+//!   have gone to a backend. The renderer reads it like a capture, up to
+//!   `rel`. `rel` runs at the renderer's own output clock: from the first
+//!   mapping on, the content it holds (released and not yet heard) is held
+//!   where it was then, so it never drifts and needs no rate loop. Before a
+//!   mapping, `rel` runs at the nominal rate from the start, as a capture's
+//!   period clock does.
+//! - The mapping (content frame k leaves the renderer's output at t_k) is
+//!   fitted with the nominal slope over a window, so the told delay does not
+//!   carry the jitter of the renderer's per-read accounting.
+
+use std::collections::VecDeque;
+use std::fs::OpenOptions;
+use std::io;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+use std::path::Path;
+use std::sync::atomic::Ordering;
+
+use crate::shm::*;
+
+macro_rules! log {
+    ($($a:tt)*) => { $crate::log::line_args(format_args!("core: {}", format_args!($($a)*))) };
+}
+
+// ---- the socket -----------------------------------------------------------------
+
+fn sockaddr(path: &str) -> (libc::sockaddr_un, libc::socklen_t) {
+    let mut sa: libc::sockaddr_un = unsafe { std::mem::zeroed() };
+    sa.sun_family = libc::AF_UNIX as libc::sa_family_t;
+    let b = path.as_bytes();
+    let n = b.len().min(sa.sun_path.len() - 1);
+    for (i, &c) in b[..n].iter().enumerate() {
+        sa.sun_path[i] = c as libc::c_char;
+    }
+    let mut len = std::mem::size_of::<libc::sockaddr_un>() as libc::socklen_t;
+    if b.first() == Some(&b'@') {
+        sa.sun_path[0] = 0;
+        len = (std::mem::size_of::<libc::sa_family_t>() + n) as libc::socklen_t;
+    }
+    (sa, len)
+}
+
+fn listen_seqpacket(path: &str) -> io::Result<OwnedFd> {
+    let fd = unsafe { libc::socket(libc::AF_UNIX, libc::SOCK_SEQPACKET | libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK, 0) };
+    if fd < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+    if !path.starts_with('@') {
+        let _ = std::fs::remove_file(path);
+    }
+    let (sa, len) = sockaddr(path);
+    if unsafe { libc::bind(fd.as_raw_fd(), &sa as *const _ as *const libc::sockaddr, len) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if unsafe { libc::listen(fd.as_raw_fd(), 2) } < 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(fd)
+}
+
+fn send_rmsg(fd: RawFd, m: &RMsg, pass: Option<RawFd>) -> io::Result<()> {
+    let mut iov = libc::iovec { iov_base: m as *const RMsg as *mut libc::c_void, iov_len: std::mem::size_of::<RMsg>() };
+    let mut h: libc::msghdr = unsafe { std::mem::zeroed() };
+    h.msg_iov = &mut iov;
+    h.msg_iovlen = 1;
+    let mut cbuf = [0u64; 4];
+    if let Some(f) = pass {
+        h.msg_control = cbuf.as_mut_ptr() as *mut libc::c_void;
+        h.msg_controllen = unsafe { libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as u32) } as _;
+        unsafe {
+            let c = libc::CMSG_FIRSTHDR(&h);
+            (*c).cmsg_level = libc::SOL_SOCKET;
+            (*c).cmsg_type = libc::SCM_RIGHTS;
+            (*c).cmsg_len = libc::CMSG_LEN(std::mem::size_of::<RawFd>() as u32) as _;
+            std::ptr::write_unaligned(libc::CMSG_DATA(c) as *mut RawFd, f);
+        }
+    }
+    let n = unsafe { libc::sendmsg(fd, &h, libc::MSG_NOSIGNAL | libc::MSG_DONTWAIT) };
+    if n != std::mem::size_of::<RMsg>() as isize {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
+}
+
+/// Ok(None): nothing waiting; Err: the peer is gone
+fn recv_rmsg(fd: RawFd) -> io::Result<Option<RMsg>> {
+    let mut m = RMsg::default();
+    let n = unsafe { libc::recv(fd, &mut m as *mut RMsg as *mut libc::c_void, std::mem::size_of::<RMsg>(), libc::MSG_DONTWAIT) };
+    if n == 0 {
+        return Err(io::Error::new(io::ErrorKind::ConnectionAborted, "renderer closed"));
+    }
+    if n < 0 {
+        let e = io::Error::last_os_error();
+        return if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
+    }
+    if n as usize != std::mem::size_of::<RMsg>() || m.proto != PROTO {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "renderer message"));
+    }
+    Ok(Some(m))
+}
+
+// ---- the renderer ----------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Event {
+    /// it renders now (Virtual Sound On)
+    Attached,
+    /// it stopped rendering (BYE: Virtual Sound Off)
+    Detached,
+    /// its socket went without a BYE (it died): Virtual Sound stays on, its
+    /// streams stay on the renderer route, their output held silent, until it
+    /// is back or Virtual Sound is turned off (a BYE, from the add-on if the
+    /// renderer cannot say it)
+    Lost,
+    /// a renderer said HELLO again after it was lost: its streams go to it
+    Returned,
+    /// new codecs, offset, lead or latency
+    Changed,
+    /// in the pause hold, the renderer asks `frames` more of a player
+    /// stream's content released ahead of what it plays (YSE_RMSG_DEEPEN:
+    /// its input made deeper in place); answered with what is granted
+    Deepen { slot: u32, id: u32, frames: u64 },
+}
+
+pub struct Renderer {
+    listen: OwnedFd,
+    conn: Option<OwnedFd>,
+    pub attached: bool,
+    /// attached, and its socket gone without a BYE (see Event::Lost)
+    pub lost: bool,
+    pub codecs: u32,
+    pub vs_offset_ns: i64,
+    pub lead_ns: i64,
+    pub declared_ns: i64,
+    /// it takes PAUSE and RESUME (HELLO's rflag::PAUSES): the renderer route's
+    /// pause hold is made for it only
+    pub pauses: bool,
+    file: Option<crate::shm::Map>,
+}
+
+impl Renderer {
+    /// listen on `sock`; the file at `file` is created (or kept, with its
+    /// generation) and said empty: no renderer is attached to a fresh core
+    pub fn new(sock: &str, file: Option<&Path>) -> io::Result<Renderer> {
+        let listen = listen_seqpacket(sock)?;
+        let file = match file {
+            Some(p) => match open_file(p) {
+                Ok(m) => Some(m),
+                Err(e) => {
+                    log!("renderer file {}: {e}", p.display());
+                    None
+                }
+            },
+            None => None,
+        };
+        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, file };
+        r.publish_file(0);
+        Ok(r)
+    }
+
+    fn publish_file(&self, codecs: u32) {
+        let Some(m) = &self.file else { return };
+        let f = m.at::<RendererFile>(0);
+        unsafe {
+            if (*f).codecs.load(Ordering::Acquire) == codecs && (*f).magic == RENDERER_MAGIC {
+                return;
+            }
+            (*f).codecs.store(codecs, Ordering::Relaxed);
+            (*f).generation.fetch_add(1, Ordering::Release);
+        }
+    }
+
+    /// The session's advertised capabilities changed for the renderer: a
+    /// player that opened the device before has the old ones (Kodi reopens)
+    pub fn caps_moved(&self) {
+        let Some(m) = &self.file else { return };
+        let f = m.at::<RendererFile>(0);
+        unsafe { (*f).caps_generation.fetch_add(1, Ordering::Release) };
+    }
+
+    /// accept, read: what changed since the last call
+    pub fn poll(&mut self) -> Vec<Event> {
+        let mut ev = Vec::new();
+        loop {
+            let fd = unsafe { libc::accept4(self.listen.as_raw_fd(), std::ptr::null_mut(), std::ptr::null_mut(), libc::SOCK_CLOEXEC | libc::SOCK_NONBLOCK) };
+            if fd < 0 {
+                break;
+            }
+            let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+            if self.conn.is_some() {
+                // one renderer at a time: a second one is refused
+                log!("a second renderer refused");
+                drop(fd);
+                continue;
+            }
+            self.conn = Some(fd);
+        }
+        while let Some(c) = &self.conn {
+            match recv_rmsg(c.as_raw_fd()) {
+                Ok(None) => break,
+                Ok(Some(m)) => match m.kind {
+                    rmsg::HELLO | rmsg::SET => {
+                        let was = self.attached;
+                        let back = self.lost;
+                        self.lost = false;
+                        self.codecs = m.codecs;
+                        self.vs_offset_ns = m.vs_offset_ns;
+                        self.lead_ns = m.lead_ns.max(0);
+                        self.declared_ns = m.declared_ns.max(0);
+                        self.pauses = m.flags & rflag::PAUSES != 0;
+                        self.attached = true;
+                        self.publish_file(self.codecs);
+                        log!(
+                            "renderer {}: codecs {:#x}, Virtual Sound offset {:.1} ms, lead {:.1} ms, latency {:.1} ms{}",
+                            if was { "changed" } else { "attached" },
+                            self.codecs,
+                            self.vs_offset_ns as f64 / 1e6,
+                            self.lead_ns as f64 / 1e6,
+                            self.declared_ns as f64 / 1e6,
+                            if self.pauses { ", it pauses" } else { ", no pause hold" }
+                        );
+                        ev.push(if was { Event::Changed } else { Event::Attached });
+                        if back {
+                            log!("renderer back: its streams go to it again");
+                            ev.push(Event::Returned);
+                        }
+                    }
+                    rmsg::DEEPEN if self.attached => {
+                        ev.push(Event::Deepen { slot: m.slot, id: m.id, frames: m.lead_ns.max(0) as u64 });
+                    }
+                    rmsg::BYE => {
+                        if self.attached {
+                            ev.push(Event::Detached);
+                        }
+                        self.detach("it stopped rendering");
+                        self.conn = None;
+                    }
+                    _ => {}
+                },
+                Err(e) => {
+                    self.conn = None;
+                    if self.attached && !self.lost {
+                        // died: no BYE. Today's Virtual Sound went silent until its
+                        // daemon was back; so does this, never the bitstream direct
+                        self.lost = true;
+                        log!("renderer lost ({e}): Virtual Sound stays on, its output held silent until it is back or turned off");
+                        ev.push(Event::Lost);
+                    } else if !self.attached {
+                        self.detach(&format!("{e}"));
+                    }
+                }
+            }
+        }
+        ev
+    }
+
+    fn detach(&mut self, why: &str) {
+        if self.attached {
+            log!("renderer detached ({why})");
+        }
+        self.attached = false;
+        self.lost = false;
+        self.codecs = 0;
+        self.pauses = false;
+        self.publish_file(0);
+    }
+
+    /// a stream's bitstream codec, or PCM, renders
+    pub fn renders(&self, iec: bool, codec: u32) -> bool {
+        self.attached && (!iec || (codec < 32 && self.codecs & (1 << codec) != 0))
+    }
+
+    pub fn send_stream(&self, slot: u32, id: u32, fd: RawFd) -> bool {
+        let Some(c) = &self.conn else { return false };
+        let m = RMsg { slot, id, ..RMsg::new(rmsg::STREAM) };
+        send_rmsg(c.as_raw_fd(), &m, Some(fd)).is_ok()
+    }
+
+    /// the pause hold: the clock stopped at `t_stop`; the renderer freezes
+    pub fn send_pause(&self, slot: u32, id: u32, t_stop: u64) -> bool {
+        let Some(c) = &self.conn else { return false };
+        let m = RMsg { slot, id, vs_offset_ns: t_stop as i64, ..RMsg::new(rmsg::PAUSE) };
+        send_rmsg(c.as_raw_fd(), &m, None).is_ok()
+    }
+
+    /// the pause hold is over: the held output plays again at `t` (its
+    /// content moved by `shift` ns), or it was cut
+    pub fn send_resume(&self, slot: u32, id: u32, t: u64, shift: i64, cut: bool) {
+        if let Some(c) = &self.conn {
+            let m = RMsg { slot, id, flags: if cut { rflag::CUT } else { 0 }, vs_offset_ns: t as i64, lead_ns: shift, ..RMsg::new(rmsg::RESUME) };
+            let _ = send_rmsg(c.as_raw_fd(), &m, None);
+        }
+    }
+
+    /// the answer to a DEEPEN: `frames` granted (0: refused), the release they take `rel` to
+    pub fn send_deepen(&self, slot: u32, id: u32, frames: u64, rel_to: u64) {
+        if let Some(c) = &self.conn {
+            let m = RMsg { slot, id, lead_ns: frames as i64, vs_offset_ns: rel_to as i64, ..RMsg::new(rmsg::DEEPEN) };
+            let _ = send_rmsg(c.as_raw_fd(), &m, None);
+        }
+    }
+
+    pub fn send_gone(&self, slot: u32, id: u32) {
+        if let Some(c) = &self.conn {
+            let m = RMsg { slot, id, ..RMsg::new(rmsg::GONE) };
+            let _ = send_rmsg(c.as_raw_fd(), &m, None);
+        }
+    }
+}
+
+fn open_file(p: &Path) -> io::Result<crate::shm::Map> {
+    if let Some(d) = p.parent() {
+        let _ = std::fs::create_dir_all(d);
+    }
+    let f = OpenOptions::new().read(true).write(true).create(true).truncate(false).open(p)?;
+    use std::os::unix::fs::PermissionsExt;
+    let _ = f.set_permissions(std::fs::Permissions::from_mode(0o644));
+    let size = std::mem::size_of::<RendererFile>() as u64;
+    if f.metadata()?.len() < size {
+        f.set_len(size)?;
+    }
+    let m = crate::shm::Map::new(OwnedFd::from(f), true)?;
+    let r = m.at::<RendererFile>(0);
+    unsafe {
+        if (*r).magic != RENDERER_MAGIC || (*r).proto != RENDERER_PROTO {
+            (*r).codecs.store(0, Ordering::Relaxed);
+            (*r).caps_generation.store(0, Ordering::Relaxed);
+            (*r).proto = RENDERER_PROTO;
+            std::sync::atomic::fence(Ordering::Release);
+            (*r).magic = RENDERER_MAGIC;
+        }
+    }
+    Ok(m)
+}
+
+// ---- the render ring --------------------------------------------------------------
+
+/// a held switch's state reported this often while it lasts (`hold_report`)
+pub const HOLD_REPORT_NS: u64 = 1_000_000_000;
+
+/// What the mapping gave while a switch to the renderer is held, for the
+/// once-a-second report of why it still is (`RenderOut::hold_report`). On the
+/// box a hold lasted 3.0 s past the renderer's first read (0.5 s at another
+/// On), and nothing said which condition of `landing_off` was not met
+#[derive(Clone, Copy, Debug, Default)]
+struct HoldDiag {
+    since: u64,
+    next: u64,
+    /// the fit's epoch when the hold's first sample came: its restarts since
+    epoch: u64,
+    samples: u64,
+    running: u64,
+    /// the smallest gap between two consecutive running offsets (a pair
+    /// within SETTLED_NS settles)
+    min_gap_ns: Option<f64>,
+}
+
+/// A switch to the renderer held until its latency is measured: the player
+/// was told its next frame (client frame `c_sw`, the first after the old
+/// backend's last) plays at `t0`; the renderer is fed silence until its
+/// mapping says when the next ring frame is heard, and the content then
+/// starts with the frame told for that instant (frames told for earlier ones
+/// dropped, or silence for the difference). Its declared latency is never
+/// counted on (on a backend of its own it starts later than on the one the
+/// stream left), exactly as a normal start lands from the real delay.
+#[derive(Clone, Copy, Debug)]
+pub struct Hold {
+    pub t0: u64,
+    pub c_sw: u64,
+    /// the latch applied at the switch: another one ends the hold
+    pub applied: u32,
+    /// the player woken once every frame it wrote was told played (its
+    /// plugin then says the underrun to a write waiting for room)
+    pub woke: bool,
+}
+
+/// The pause hold on the renderer route (yse_shm.h, YSE_RMSG_PAUSE): the
+/// player's clock stopped at `t_stop` while this ring played. The renderer
+/// is frozen and its output held by the holder; the ring releases nothing
+/// more, the player's frames are taken at the real-time pace into it and
+/// kept unreleased, and the player is told its delay on the stopped clock:
+/// from the content frame that was at the renderer's driver point at the
+/// stop. At the release everything the renderer's timing is read from (the
+/// release clock, the mapping's fit, what it holds) moves by the time the
+/// clock stood (`unpause`), so the renderer's output follows its held
+/// frames and the content keeps its place on the player's clock.
+#[derive(Clone, Copy, Debug)]
+pub struct Paused {
+    pub t_stop: u64,
+    /// the content frame at the renderer's driver point at the stop (fractional)
+    pub x_stop: f64,
+    /// the real-time pace counts from here
+    pub pace_from: u64,
+    /// the pump's cuts at the stop: a cut ends the hold
+    pub cuts: u64,
+    /// silence dropped at that pace (the ring full)
+    pub dropped: u64,
+    /// the player's content did not fit the ring: the hold ends
+    pub overflow: bool,
+    /// frames granted to the renderer's DEEPEN in this hold (`RenderOut::deepen`)
+    pub deepen: u64,
+    /// a DEEPEN asked and not taken yet: the player has not written that much
+    /// past the release (taken once it has, refused once it writes no more)
+    pub deepen_ask: u64,
+    /// the grant said to the renderer (all of it released): from then on it
+    /// stands; before, the hold's end withdraws it (`RenderOut::withdraw`)
+    pub deepen_told: bool,
+}
+
+/// the renderer's mapping, fitted with the nominal slope
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fit {
+    /// t (ns) at which content frame 0 would leave: t(k) = off + k * npf,
+    /// as of the instant t_ref
+    pub off: f64,
+    pub running: bool,
+    /// the offset's drift, ns per ns: the renderer's output clock against the
+    /// nominal rate (the card's ppm). A mean alone lags a drifting offset by
+    /// half its window (30 ppm over a 2.5 s window: 1.8 frames, the told
+    /// delay that much long on the renderer route)
+    pub slope: f64,
+    pub t_ref: f64,
+}
+
+impl Fit {
+    /// the offset at the instant t
+    pub fn off_at(&self, t: f64) -> f64 {
+        self.off + self.slope * (t - self.t_ref)
+    }
+}
+
+pub struct RenderOut {
+    map: crate::shm::Map,
+    /// the memfd, kept to pass to a renderer
+    memfd: OwnedFd,
+    hdr: *mut Render,
+    ring: *mut u8,
+    pub ring_frames: u64,
+    pub fb: usize,
+    pub rate: u32,
+    pub npf: f64,
+    pub core_w: u64,
+    rel: u64,
+    /// the release clock, from the first content on: (when it last moved, where to, fractional)
+    clock: Option<(u64, f64)>,
+    /// its rate against the nominal (the renderer's output clock against CLOCK_MONOTONIC_RAW)
+    pub eps: f64,
+    eps_i: f64,
+    /// what the renderer holds (read, not yet heard), frames: smoothed, and
+    /// where it settled, which the release clock holds it at
+    held: Option<f64>,
+    held_since: u64,
+    held_at: u64,
+    pub held_target: Option<f64>,
+    lead: u64,
+    /// (t_k, offset, the output running) of the mapping samples in the fit
+    samples: VecDeque<(f64, f64, bool)>,
+    last_t_k: u64,
+    /// the last fit sample's content frame, and the estimates of its instant it is the mean
+    /// of (a renderer not reading tells the same frame's departure again at each publish)
+    same_k: Option<(i64, f64, f64, f64)>,
+    /// the estimates merged into the fit's samples since it started: with them, what a landing
+    /// counts (`landing_off`: so many mapping readings, as before, one sample or not)
+    merged: usize,
+    pub fit: Option<Fit>,
+    /// the renderer's latency it declared for this stream, frames
+    pub declared: u64,
+    /// Until its mapping is there: the renderer's reads placed at the
+    /// latency it declared (a read's mean frame heard that long after the
+    /// read, as the renderer tells it), (t, offset, true) as the mapping's
+    /// samples, and their line (`declared_fit`). Before, the driver point
+    /// stood at the last read frame less the declared latency between two
+    /// reads and jumped at each: the told delay sawed by a read's size (on
+    /// the rig a stand-in reading 256-frame blocks: +96, +96, -160 frames
+    /// at the player's 50 ms samples; the renderer reads up to 80 ms at once)
+    decl: VecDeque<(f64, f64, bool)>,
+    pub declared_fit: Option<Fit>,
+    /// the read position and the instant it was last looked at
+    decl_r: Option<(u64, u64)>,
+    /// unit starts (IEC), so a replay onto a backend starts on a burst
+    ub: VecDeque<u64>,
+    iec: bool,
+    cut_seq: u32,
+    /// a cut not yet taken by the renderer
+    pub cut_pending: bool,
+    /// its renderer was lost: what is released counts as read (the player's
+    /// frames go on at the output clock, nobody hears them)
+    pub orphan: bool,
+    /// a switch held until the renderer's latency is measured
+    pub hold: Option<Hold>,
+    /// what the mapping gave while a switch is held (`hold_report`)
+    hold_diag: Option<HoldDiag>,
+    /// Off: the backend the stream goes to is placed and fed silence until it
+    /// runs; the replay then starts from the content frame the renderer would
+    /// have played when the backend's next frame plays (measured, not assumed)
+    pub off_hold: bool,
+    /// Off onto the renderer's own output backend, taken over in the same format (make before
+    /// break): the replay continues it with no gap, so its first frame is the nearest one
+    pub takeover: bool,
+    /// the pause hold (Paused)
+    pub vs: Option<Paused>,
+    /// From the pause hold until its release has taken effect, the
+    /// renderer's mappings are not read: one it published while its output
+    /// was held (its delay counted on the stopped clock) or before the
+    /// release was placed is no instant of the real clock. Then only one it
+    /// publishes after the mapping sequence it had then (`open_mapping`).
+    pub map_blocked: bool,
+    map_after_seq: Option<u32>,
+    /// the last running mapping sample's offset, and the latest that agreed
+    /// with the one before it (a just-started output's first reading can be
+    /// a tick off what it settles to): what a held switch lands on
+    last_running_off: Option<f64>,
+    last_running_t: f64,
+    pub settled_off: Option<f64>,
+    /// the commit the timeline counts with
+    pub c_e: u64,
+    pub generation: u32,
+    pub applied: u32,
+    /// the fit started over (a cut, a new latency): bumped each time
+    fit_epoch: u64,
+    /// the audio's displacement since the landing, from the mapping (ns,
+    /// positive: heard later): what the fit's offset moved by within each
+    /// fit, a fit's start (a jump: a new latency, the renderer's output
+    /// started again) not counted. The renderer's output clock's own drift
+    /// against CLOCK_MONOTONIC_RAW, and a rate asked of it, are in it
+    meter: Option<(u64, f64)>,
+    disp_ns: f64,
+    /// the renderer's rate where the clock trim does not reach its output
+    pub speed: crate::trim::RenderRate,
+    /// a deepening still to release (`deepen`): `rel` goes up to here as the
+    /// player's content comes, whatever the release clock says
+    extra_to: Option<u64>,
+    /// `rel` before this hold's deepenings (`withdraw` takes it back there)
+    extra_from: Option<u64>,
+    /// what was measured of the renderer's holding before this hold's
+    /// deepenings (held, held_since, held_at, held_target): `withdraw` puts it
+    /// back, nothing it measured having changed
+    held_before: Option<(Option<f64>, u64, u64, Option<f64>)>,
+    /// where the lead at the release clock's start takes `rel` (`release`): owed until the
+    /// player's content is in the ring that far, the clock waiting there for it meanwhile
+    lead_to: Option<u64>,
+    /// the renderer's own output ran dry (the holder's silence fill under it, counted): its
+    /// mapping steps that much later (ns) from the first sample published after it. Taken into
+    /// the fit whole at that sample (`read_fit`), never averaged in over its window
+    out_gap_ns: f64,
+    /// when a told gap began to show part of the way (`take_out_gap`)
+    out_gap_since: Option<f64>,
+}
+
+unsafe impl Send for RenderOut {}
+
+/// the fit's window: the mapping samples of the last FIT_WINDOW_NS, at most
+/// FIT_N of them. By time, not count: a renderer publishes at its own rate
+/// (the rig's stub every millisecond, the renderer at its own)
+pub const FIT_WINDOW_NS: f64 = 2_500_000_000.0;
+pub const FIT_N: usize = 8192;
+
+/// what the drift's uncertainty may move the fit by across its window, in
+/// frames: a tenth of the frame the told delay is exact to
+pub const FIT_SLOPE_BUDGET_FRAMES: f64 = 0.1;
+
+/// The least-squares line through (t_k, offset): the offset and its drift at
+/// the samples' mean instant. The drift is a running output's clock against
+/// the nominal rate, so it is fitted over the running samples only (an output
+/// not started yet tells a held position, whose offset moves at the content
+/// rate, no clock's). It is taken once known well enough that its
+/// uncertainty moves the line by under FIT_SLOPE_BUDGET_FRAMES across the
+/// window. The uncertainty is never taken under what a mapping in whole
+/// frames carries, a frame's uniform rounding (npf / sqrt 12): three samples
+/// on a line are no drift. Until then the mean, which lags a drifting output
+/// by half its window (30 ppm over 1 s: 0.7 frame)
+fn fit_line(s: &VecDeque<(f64, f64, bool)>, running: bool, npf: f64) -> Fit {
+    let mean = |it: &mut dyn Iterator<Item = &(f64, f64, bool)>| {
+        let (mut n, mut tm, mut om) = (0.0, 0.0, 0.0);
+        for x in it {
+            n += 1.0;
+            tm += x.0;
+            om += x.1;
+        }
+        (n, tm / n, om / n)
+    };
+    let (n, tm, om) = mean(&mut s.iter().filter(|x| x.2));
+    if n >= 3.0 {
+        let (mut sxx, mut sxy) = (0.0, 0.0);
+        let (mut t_lo, mut t_hi) = (f64::MAX, f64::MIN);
+        for &(t, o, _) in s.iter().filter(|x| x.2) {
+            sxx += (t - tm) * (t - tm);
+            sxy += (t - tm) * (o - om);
+            t_lo = t_lo.min(t);
+            t_hi = t_hi.max(t);
+        }
+        if sxx > 0.0 {
+            let b = sxy / sxx;
+            let rss: f64 = s.iter().filter(|x| x.2).map(|&(t, o, _)| (o - om - b * (t - tm)).powi(2)).sum();
+            let sigma = (rss / (n - 2.0)).sqrt().max(npf / 12f64.sqrt());
+            let se = sigma / sxx.sqrt();
+            if se * (t_hi - t_lo) / 2.0 < FIT_SLOPE_BUDGET_FRAMES * npf {
+                return Fit { off: om, running, slope: b, t_ref: tm };
+            }
+        }
+    }
+    let (_, tm, om) = mean(&mut s.iter());
+    Fit { off: om, running, slope: 0.0, t_ref: tm }
+}
+
+/// what the renderer holds is taken as settled this long after it starts playing
+pub const HELD_SETTLE_NS: u64 = 2_000_000_000;
+/// the release clock walks a holding error out over this long, within this rate
+pub const HELD_TAU_S: f64 = 10.0;
+pub const HELD_PPM: f64 = 500.0;
+/// a mapping this far off the fit is a new latency (a route change in the renderer): the fit restarts
+pub const FIT_JUMP_NS: f64 = 1_000_000.0;
+/// two running mapping samples this close: the renderer's latency, settled
+pub const SETTLED_NS: f64 = 100_000.0;
+/// offsets in the fit before a landing reads it
+pub const LAND_SAMPLES: usize = 16;
+
+impl RenderOut {
+    /// a ring of `seconds` of the stream's format
+    pub fn new(fmt: &crate::route::StreamFormat, fb: usize, slot: u32, id: u32, lead_ns: i64, declared_ns: i64) -> io::Result<RenderOut> {
+        let ring_frames = (fmt.rate as u64 * 3).max(4096);
+        let hdr_len = std::mem::size_of::<Render>().next_multiple_of(4096);
+        let len = hdr_len + ring_frames as usize * fb;
+        let name = std::ffi::CString::new("yse-render").unwrap();
+        let fd = unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let fd = unsafe { OwnedFd::from_raw_fd(fd) };
+        if unsafe { libc::ftruncate(fd.as_raw_fd(), len as libc::off_t) } < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let memfd = fd.try_clone()?;
+        let map = crate::shm::Map::new(fd, true)?;
+        let hdr = map.at::<Render>(0);
+        let rate = fmt.rate;
+        let declared = (declared_ns.max(0) as u128 * rate as u128 / 1_000_000_000) as u64;
+        unsafe {
+            (*hdr).proto = PROTO;
+            (*hdr).rate = rate;
+            (*hdr).channels = fmt.channels;
+            (*hdr).format = fmt.format;
+            (*hdr).frame_bytes = fb as u32;
+            (*hdr).iec = fmt.iec as u32;
+            (*hdr).codec = fmt.codec;
+            (*hdr).ring_frames = ring_frames as u32;
+            (*hdr).slot = slot;
+            (*hdr).stream_id = id;
+            (*hdr).ring_off = hdr_len as u64;
+            (*hdr).map_len = len as u64;
+            (*hdr).declared_ns = declared_ns;
+            std::sync::atomic::fence(Ordering::Release);
+            (*hdr).magic = RENDER_MAGIC;
+        }
+        let ring = unsafe { map.ptr.add(hdr_len) };
+        let lead = (lead_ns.max(0) as u128 * rate as u128 / 1_000_000_000) as u64;
+        Ok(RenderOut {
+            map,
+            memfd,
+            hdr,
+            ring,
+            ring_frames,
+            fb,
+            rate,
+            npf: 1e9 / rate as f64,
+            core_w: 0,
+            rel: 0,
+            clock: None,
+            eps: 0.0,
+            eps_i: 0.0,
+            held: None,
+            held_since: 0,
+            held_at: 0,
+            held_target: None,
+            lead,
+            samples: VecDeque::new(),
+            last_t_k: 0,
+            same_k: None,
+            merged: 0,
+            fit: None,
+            declared,
+            decl: VecDeque::new(),
+            declared_fit: None,
+            decl_r: None,
+            ub: VecDeque::new(),
+            iec: fmt.iec,
+            cut_seq: 0,
+            cut_pending: false,
+            orphan: false,
+            hold: None,
+            hold_diag: None,
+            off_hold: false,
+            takeover: false,
+            vs: None,
+            map_blocked: false,
+            map_after_seq: None,
+            last_running_off: None,
+            last_running_t: 0.0,
+            settled_off: None,
+            c_e: 0,
+            generation: 0,
+            applied: 0,
+            fit_epoch: 0,
+            meter: None,
+            disp_ns: 0.0,
+            speed: crate::trim::RenderRate::default(),
+            extra_to: None,
+            extra_from: None,
+            held_before: None,
+            lead_to: None,
+            out_gap_ns: 0.0,
+            out_gap_since: None,
+        })
+    }
+
+    /// every page of the mapping touched by a write of what it holds (the header kept), so
+    /// none faults in later on the tick (`RingMaker`); nobody else maps it yet
+    fn prefault(&self) {
+        let mut off = 0;
+        while off < self.map.len {
+            unsafe {
+                let p = self.map.ptr.add(off);
+                std::ptr::write_volatile(p, std::ptr::read_volatile(p));
+            }
+            off += 4096;
+        }
+    }
+
+    /// the memfd to pass to the renderer
+    pub fn raw_fd(&self) -> RawFd {
+        self.memfd.as_raw_fd()
+    }
+
+    #[allow(dead_code)]
+    fn mapped(&self) -> usize {
+        self.map.len
+    }
+
+    fn h(&self) -> &Render {
+        unsafe { &*self.hdr }
+    }
+
+    /// content frames released to the renderer
+    pub fn released(&self) -> u64 {
+        self.rel
+    }
+
+    /// content frames the renderer has read
+    pub fn read_pos(&self) -> u64 {
+        self.h().r.load(Ordering::Acquire)
+    }
+
+    /// the content frame at the renderer's output driver point at t (fractional), from the fit
+    pub fn heard_at(&self, t: u64) -> Option<f64> {
+        let f = self.fit?;
+        Some((t as f64 - f.off_at(t as f64)) / self.npf)
+    }
+
+    /// The content frame at the renderer's driver point at t (fractional):
+    /// from its mapping's fit, else from its reads at its declared latency
+    /// (`declared_fit`), else its declared latency behind what it read;
+    /// and whether that runs (a renderer that read nothing yet stands)
+    pub fn told_at(&self, t: u64) -> (f64, bool) {
+        if let (Some(f), Some(x)) = (self.fit, self.heard_at(t))
+            && !self.cut_pending
+        {
+            return (x, f.running);
+        }
+        if let Some(f) = self.declared_fit.filter(|_| !self.cut_pending) {
+            return ((t as f64 - f.off_at(t as f64)) / self.npf, true);
+        }
+        (self.read_pos() as f64 - self.declared as f64, false)
+    }
+
+    /// The renderer's reads since the last look, while its mapping is not
+    /// there: the frames read in between, their mean frame heard the
+    /// declared latency after the middle of the two looks (the core's tick:
+    /// when in it the read came is not known closer), one sample of the line
+    /// `told_at` reads until the mapping takes over: their mean over the
+    /// mapping's window, at the nominal rate. Each sample is off by up to
+    /// half a tick, and a renderer paced by its output reads in the pass
+    /// after its level was reached (on the rig its passes beat with the
+    /// core's ticks: a sawtooth of 40 frames over 500 ms), so the line is
+    /// exact to about a tick, and the mean takes the beat out over the
+    /// window; a drift is not read from such instants (the renderer's clock,
+    /// tens of ppm, moves the line under a frame a second), the mapping
+    /// measures it. A sample off the line by more than a tick (and the
+    /// mapping's FIT_JUMP_NS) restarts it, as the mapping's fit restarts on
+    /// a new latency: the renderer's own start (its output filling, its
+    /// first reads heard sooner than declared), a backlog skipped (frames
+    /// passed, not read)
+    fn read_declared(&mut self, now: u64) {
+        let r = self.read_pos();
+        let last = self.decl_r.replace((r, now));
+        if self.fit.is_some() || self.cut_pending {
+            self.decl.clear();
+            self.declared_fit = None;
+            return;
+        }
+        let Some((r0, t0)) = last else { return };
+        if r <= r0 {
+            return;
+        }
+        let t = (t0 as f64 + now as f64) / 2.0;
+        let mean = (r0 + r) as f64 / 2.0;
+        let off = t + self.declared as f64 * self.npf - mean * self.npf;
+        let tick = now.saturating_sub(t0) as f64;
+        if let Some(f) = self.declared_fit
+            && (off - f.off_at(t)).abs() > tick.max(FIT_JUMP_NS)
+        {
+            self.decl.clear();
+        }
+        self.decl.push_back((t, off, true));
+        while self.decl.len() > FIT_N || self.decl.front().is_some_and(|f| t - f.0 > FIT_WINDOW_NS) {
+            self.decl.pop_front();
+        }
+        let n = self.decl.len() as f64;
+        let (tm, om) = self.decl.iter().fold((0.0, 0.0), |a, x| (a.0 + x.0 / n, a.1 + x.1 / n));
+        self.declared_fit = Some(Fit { off: om, running: true, slope: 0.0, t_ref: tm });
+    }
+
+    /// what `read_declared` placed is gone (a cut: the renderer reads on from
+    /// elsewhere; a renderer back after one was lost)
+    fn forget_declared(&mut self) {
+        self.decl.clear();
+        self.declared_fit = None;
+        self.decl_r = None;
+    }
+
+    /// a cut no renderer will take (none attached, or lost): taken here, as
+    /// the renderer would (its read position to the cut, acknowledged), so the
+    /// landing behind it finishes and the stream can go to a backend. On the
+    /// box (29d) a renderer detached before it took a prepare's cut: the
+    /// landing waited for ever, the stream was never moved, nothing read it,
+    /// and Kodi's sink waited in poll, its flushes and inits timing out
+    pub fn cut_here(&mut self) {
+        if !self.cut_pending {
+            return;
+        }
+        let h = self.h();
+        let to = h.cut_to.load(Ordering::Acquire);
+        h.r.store(h.r.load(Ordering::Acquire).max(to), Ordering::Release);
+        h.cut_ack.store(self.cut_seq, Ordering::Release);
+        self.cut_pending = false;
+        self.samples.clear();
+        self.merged = 0;
+        self.fit = None;
+        self.forget_declared();
+    }
+
+    /// the mapping, read under its seqlock; the fit updated (and, until it
+    /// is there, the reads at the declared latency: `read_declared`)
+    pub fn read_mapping(&mut self, now: u64) {
+        self.read_fit(now);
+        if self.map_blocked {
+            // under the pause hold its reads are a deepening's, no playing: not placed
+            self.decl_r = Some((self.read_pos(), now));
+        } else {
+            self.read_declared(now);
+        }
+    }
+
+    fn read_fit(&mut self, now: u64) {
+        let h = self.hdr;
+        if self.map_blocked {
+            return;
+        }
+        if let Some(q) = self.map_after_seq {
+            if unsafe { (*h).mseq.load(Ordering::Acquire) } == q {
+                return;
+            }
+            self.map_after_seq = None;
+        }
+        let Some((valid, running, k, t_k)) = seq_read(unsafe { &(*h).mseq }, || unsafe {
+            (std::ptr::read_volatile(&(*h).valid), std::ptr::read_volatile(&(*h).running), std::ptr::read_volatile(&(*h).k), std::ptr::read_volatile(&(*h).t_k))
+        }) else {
+            return;
+        };
+        if self.cut_pending {
+            if self.h().cut_ack.load(Ordering::Acquire) != self.cut_seq {
+                return;
+            }
+            // the renderer took the cut: a mapping published after it counts
+            self.cut_pending = false;
+            self.samples.clear();
+            self.merged = 0;
+            self.fit_epoch += 1;
+            self.fit = None;
+            self.last_t_k = t_k;
+            return;
+        }
+        if valid == 0 || t_k == self.last_t_k {
+            if let Some(f) = self.fit.as_mut() {
+                f.running = running != 0 && valid != 0;
+            }
+            return;
+        }
+        self.last_t_k = t_k;
+        let off = t_k as f64 - k as f64 * self.npf;
+        if self.hold.is_some() {
+            let epoch = self.fit_epoch;
+            let d = self.hold_diag.get_or_insert(HoldDiag { since: now, next: now + HOLD_REPORT_NS, epoch, ..Default::default() });
+            d.samples += 1;
+            if running != 0 {
+                d.running += 1;
+                if let Some(p) = self.last_running_off {
+                    let gap = (off - p).abs();
+                    d.min_gap_ns = Some(d.min_gap_ns.map_or(gap, |m: f64| m.min(gap)));
+                }
+            }
+        } else {
+            self.hold_diag = None;
+        }
+        if self.take_out_gap(off, t_k, running != 0) {
+            return;
+        }
+        if running != 0 {
+            let agrees = self.last_running_off.is_some_and(|p| (off - p).abs() < SETTLED_NS);
+            if agrees && self.settled_off.is_none() {
+                // the fit starts from the settled pair: what came before (an
+                // output starting) is not its latency
+                self.samples.clear();
+                self.merged = 0;
+                self.fit_epoch += 1;
+                self.samples.push_back((self.last_running_t, self.last_running_off.unwrap(), true));
+            }
+            if agrees {
+                self.settled_off = Some(off);
+            }
+            self.last_running_off = Some(off);
+            self.last_running_t = t_k as f64;
+        }
+
+        if let Some(f) = self.fit
+            && (off - f.off_at(t_k as f64)).abs() > FIT_JUMP_NS
+        {
+            self.samples.clear();
+            self.merged = 0;
+            self.fit_epoch += 1;
+            // the new line starts at the new latency, any gap told before it in it
+            self.out_gap_ns = 0.0;
+            self.out_gap_since = None;
+            // a new latency: what the renderer holds is measured again from it, as after a
+            // cut; the two clocks' rate it learned (eps_i) is kept, the walk toward the level
+            // before (its proportional part) is not. Kept, the target the renderer settled at
+            // before its latency moved (the renderer: Kodi's PCM idle on the ring, then a start
+            // holding its prime) was walked back to over tens of seconds, the renderer's
+            // queue with it (box pc-502: 128.9 to 112 ms, 0.42 ms a second)
+            if self.held_target.is_some() || self.held.is_some() {
+                (self.held, self.held_target) = (None, None);
+                self.eps = self.eps_i;
+            }
+        }
+        // One sample per content frame: a renderer whose reads stand still (its output playing
+        // out its queue, as at the pause hold's release) publishes the same frame again at each
+        // look, its departure estimated anew. Each was a sample of its own: hundreds of them at
+        // one instant (735 in 100 ms at a deepened hold's release on the rig, 1 ms apart in
+        // their noise) outweighed the 2.5 s of the window and pulled the line's drift (-2.8e-5
+        // to -5.6e-6), the told delay 0.4 frame long for the window's length. The estimates of
+        // one frame are one sample, their mean.
+        let one = running != 0 && self.same_k.is_some_and(|(sk, ..)| sk == k) && self.samples.back().is_some_and(|b| b.2);
+        if one {
+            let (_, st, so, n) = self.same_k.as_mut().unwrap();
+            (*st, *so, *n) = (*st + t_k as f64, *so + off, *n + 1.0);
+            let (t, o) = (*st / *n, *so / *n);
+            self.samples.pop_back();
+            self.samples.push_back((t, o, true));
+            self.merged += 1;
+        } else {
+            self.same_k = Some((k, t_k as f64, off, 1.0));
+            self.samples.push_back((t_k as f64, off, running != 0));
+        }
+        while self.samples.len() > FIT_N || self.samples.front().is_some_and(|f| t_k as f64 - f.0 > FIT_WINDOW_NS) {
+            self.samples.pop_front();
+        }
+        self.fit = Some(fit_line(&self.samples, running != 0, self.npf));
+        if running != 0 {
+            self.measure(t_k as f64);
+            self.hold(k, t_k, now);
+        }
+    }
+
+    /// The renderer's output ran dry for `ns` (the holder played its silence fill under it,
+    /// `dry_frames`): every frame it plays from then on leaves that much later, so its mapping
+    /// steps by it. Averaged into the fit's window as any other sample, a step under
+    /// `FIT_JUMP_NS` moved the told delay over the window's 2.5 s (the rig: 35 frames dry after
+    /// a holder tick 9 ms late, the told delay up to 32 frames short for 3 s)
+    pub fn output_gap(&mut self, ns: f64) {
+        if self.fit.is_some() {
+            self.out_gap_ns += ns;
+        }
+    }
+
+    /// The gap told (`output_gap`) taken into the fit as the mapping shows it: a running sample
+    /// off the line in the gap's direction, by more than half a frame (a mapping in whole
+    /// frames) and by no more than what is told and a frame, moves the line (the window, the
+    /// meter's level, the settled offset) by what it shows, at most what is told; the rest
+    /// stays told. A run dry counted over several ticks (the rig: a core 15 ms late, 7 runs dry,
+    /// 320 frames in all) shows in the mapping in steps: each is taken as it shows, none folded
+    /// into the line part of the way. A sample published before the gap (still on the old line)
+    /// moves nothing (the renderer publishes at its own pace: such samples can come after the
+    /// count). The line's drift is kept, and the displacement (`measure`) counts the move: the
+    /// audio is heard later. What is told and never shows within the fit's window is dropped.
+    /// Never leaves a sample out (false)
+    fn take_out_gap(&mut self, off: f64, t_k: u64, running: bool) -> bool {
+        if self.out_gap_ns == 0.0 {
+            return false;
+        }
+        let Some(f) = self.fit else {
+            self.out_gap_ns = 0.0;
+            self.out_gap_since = None;
+            return false;
+        };
+        let since = *self.out_gap_since.get_or_insert(t_k as f64);
+        let dev = off - f.off_at(t_k as f64);
+        let g = self.out_gap_ns;
+        if !running || dev * g <= 0.0 || dev.abs() * 2.0 <= self.npf || dev.abs() > g.abs() + self.npf {
+            if t_k as f64 - since > FIT_WINDOW_NS {
+                self.out_gap_ns = 0.0;
+                self.out_gap_since = None;
+            }
+            return false;
+        }
+        let d = if dev.abs() > g.abs() { g } else { dev };
+        self.out_gap_ns = if (g - d).abs() * 2.0 < self.npf { 0.0 } else { g - d };
+        if self.out_gap_ns == 0.0 {
+            self.out_gap_since = None;
+        }
+        for x in self.samples.iter_mut() {
+            x.1 += d;
+        }
+        if let Some((_, _, so, n)) = self.same_k.as_mut() {
+            *so += d * *n;
+        }
+        self.last_running_off = self.last_running_off.map(|o| o + d);
+        self.settled_off = self.settled_off.map(|o| o + d);
+        self.fit = Some(Fit { off: f.off + d, ..f });
+        false
+    }
+
+    /// The fit's offset at `t` against the last one in the same fit: what
+    /// the audio moved by since (`meter`)
+    fn measure(&mut self, t: f64) {
+        let Some(f) = self.fit.filter(|f| f.running) else { return };
+        let off = f.off_at(t);
+        if let Some((ep, last)) = self.meter
+            && ep == self.fit_epoch
+        {
+            self.disp_ns += off - last;
+        }
+        self.meter = Some((self.fit_epoch, off));
+    }
+
+    /// the audio's displacement since the landing (`meter`), once the mapping measured one
+    pub fn displacement_ns(&self) -> Option<f64> {
+        self.meter.map(|_| self.disp_ns)
+    }
+
+    /// a new landing: the displacement counts from here
+    pub fn reanchor(&mut self) {
+        self.disp_ns = 0.0;
+        self.speed.reanchor();
+    }
+
+    /// the floor the renderer's output keeps (us), as the ring carries it (`yse_render.floor_us`)
+    pub fn set_floor_us(&self, us: u32) {
+        self.h().floor_us.store(us, Ordering::Release);
+    }
+
+    /// the rate asked of the renderer (a fraction, positive: faster), as the ring carries it
+    pub fn ask_rate(&self, rate: f64) {
+        self.h().rate_ask_ppb.store((rate * 1e9).round() as i64, Ordering::Release);
+    }
+
+    /// the rate the renderer says it applies (a fraction)
+    pub fn rate_applied(&self) -> f64 {
+        self.h().rate_applied_ppb.load(Ordering::Acquire) as f64 / 1e9
+    }
+
+    /// the mapping's offset to land on: the fit's, once it holds
+    /// LAND_SAMPLES offsets from the settled pair on (one pair is a sample of
+    /// the renderer's publish jitter; the told delay then reads the fit)
+    pub fn landing_off(&self) -> Option<f64> {
+        self.settled_off?;
+        (self.samples.len() + self.merged >= LAND_SAMPLES).then(|| self.fit.map(|f| f.off_at(self.last_running_t))).flatten()
+    }
+
+    /// While a switch is held: once a second, why its landing is not there
+    /// yet (the conditions of `landing_off`), as text to log; None otherwise
+    pub fn hold_report(&mut self, now: u64) -> Option<String> {
+        self.hold?;
+        let (cut, settled, n, epoch) = (self.cut_pending, self.settled_off.is_some(), self.samples.len(), self.fit_epoch);
+        let d = self.hold_diag.as_mut()?;
+        if now < d.next {
+            return None;
+        }
+        d.next = now + HOLD_REPORT_NS;
+        Some(format!(
+            "{:.0} ms of mapping: {} samples ({} of a running output), the closest two running offsets {}, {} fit restarts, a settled pair {}, {} of {LAND_SAMPLES} samples since it{}",
+            now.saturating_sub(d.since) as f64 / 1e6,
+            d.samples,
+            d.running,
+            d.min_gap_ns.map_or("none yet".to_string(), |g| format!("{:.1} us apart (settles under {:.0})", g / 1e3, SETTLED_NS / 1e3)),
+            epoch - d.epoch,
+            if settled { "yes" } else { "no" },
+            n,
+            if cut { "; a cut not taken" } else { "" }
+        ))
+    }
+
+    /// One mapping sample of a running output: what the renderer holds (its
+    /// last read frame to the frame it plays now), smoothed over a second;
+    /// where it settled HELD_SETTLE_NS after it started playing is held by
+    /// the release clock's rate, corrected over HELD_TAU_S, within HELD_PPM.
+    fn hold(&mut self, k: i64, t_k: u64, now: u64) {
+        // the release clock not running yet (moved past now by a pause hold's
+        // release: the renderer's held output and its lead-in play first) is
+        // no level of its holding: the next frame it reads is not released
+        // until then, and its mapping says it is heard that much later. On
+        // the rig such a sample (26338 frames, 549 ms) seeded the level after
+        // a withdrawn deepening, and the first report after the restart read
+        // 75 to 260 frames high
+        if self.clock.is_some_and(|(t, _)| now < t) {
+            return;
+        }
+        let r = self.read_pos() as f64;
+        let held = r - k as f64 + (t_k as f64 - now as f64) / self.npf;
+        // smoothed with a one-second time constant, whatever the renderer's publish rate
+        let dt = now.saturating_sub(self.held_at) as f64 / 1e9;
+        let h = match self.held {
+            None => {
+                self.held_since = now;
+                held
+            }
+            Some(h) => h + (held - h) * (1.0 - (-(now.saturating_sub(self.held_at) as f64) / 1e9).exp()),
+        };
+        self.held_at = now;
+        self.held = Some(h);
+        match self.held_target {
+            None if now.saturating_sub(self.held_since) >= HELD_SETTLE_NS => self.held_target = Some(h),
+            None => {}
+            Some(t) => {
+                // a PI loop: the proportional part walks an error out over HELD_TAU_S,
+                // the integral one learns the two clocks' rate, so none is left standing
+                let e = (h - t) / self.rate as f64;
+                let lim = HELD_PPM * 1e-6;
+                self.eps_i = (self.eps_i - e * dt.min(1.0) / (HELD_TAU_S * HELD_TAU_S)).clamp(-lim, lim);
+                self.eps = (self.eps_i - e / HELD_TAU_S).clamp(-lim, lim);
+            }
+        }
+    }
+
+    /// Moves `rel`, as a capture's clock would: the lead at the first content,
+    /// then the nominal rate corrected by `eps` (`hold`). It never waits on
+    /// the mapping, so a renderer that ran dry is fed again at once. Never
+    /// back, never past what is written: content that was not there (the
+    /// player paused or late) is released as it comes, not in a burst. The
+    /// lead is owed until its content is there (`lead_to`), the clock waiting
+    /// at it meanwhile: a start whose content was not all in yet at the
+    /// clock's first tick kept only what was (after a seek on the renderer
+    /// route the hold writes its silence a few ms ahead, and the lead was
+    /// lost for the stream's life: a renderer paced by its reads then held
+    /// that much less, 280 frames against its 1504 on the rig).
+    /// whether the release clock runs (it starts at the first content after a start or a cut)
+    pub fn release_running(&self) -> bool {
+        self.clock.is_some()
+    }
+
+    pub fn release(&mut self, now: u64) {
+        self.release_extra();
+        let (t, mut f) = match self.clock {
+            // moved past now by a pause hold's release (`unpause`): it runs from there
+            Some((t, _)) if now < t => return,
+            Some(c) => c,
+            None if self.core_w > self.rel => {
+                self.lead_to = Some(self.rel + self.lead);
+                (now, (self.rel + self.lead) as f64)
+            }
+            None => return,
+        };
+        f += now.saturating_sub(t) as f64 * self.rate as f64 / 1e9 * (1.0 + self.eps);
+        let owed = self.lead_to.filter(|&l| l > self.core_w).unwrap_or(0);
+        f = f.min(self.core_w.max(owed) as f64);
+        self.clock = Some((now, f));
+        let r = (f.floor().max(0.0) as u64).min(self.core_w).max(self.rel);
+        if r != self.rel {
+            self.rel = r;
+            self.h().rel.store(r, Ordering::Release);
+        }
+        if self.lead_to.is_some_and(|l| self.rel >= l) {
+            self.lead_to = None;
+        }
+    }
+
+    /// The renderer's input made `n` frames deeper in place (YSE_RMSG_DEEPEN,
+    /// under the pause hold): `n` frames more of the player's content are
+    /// released ahead of what it plays, from what the player had written
+    /// past the release at once, the rest as it comes (`release_extra`), and
+    /// the release clock runs on that much ahead, so the renderer holds `n`
+    /// more from then on, never less. What it holds is measured again (its
+    /// level settles where it now is: `hold`); the two clocks' rate is kept.
+    pub fn deepen(&mut self, n: u64) {
+        self.extra_from.get_or_insert(self.rel);
+        self.held_before.get_or_insert((self.held, self.held_since, self.held_at, self.held_target));
+        self.extra_to = Some(self.extra_to.unwrap_or(self.rel) + n);
+        if let Some((t, f)) = self.clock {
+            self.clock = Some((t, f + n as f64));
+        }
+        if let Some(p) = self.vs.as_mut() {
+            p.deepen += n;
+        }
+        (self.held, self.held_target) = (None, None);
+        self.release_extra();
+    }
+
+    /// A deepening's frames released as far as the player's content is in
+    /// the ring (`deepen`); done once all are
+    pub fn release_extra(&mut self) {
+        let Some(x) = self.extra_to else { return };
+        let r = x.min(self.core_w).max(self.rel);
+        if r != self.rel {
+            self.rel = r;
+            self.h().rel.store(r, Ordering::Release);
+        }
+        if r >= x {
+            self.extra_to = None;
+        }
+    }
+
+    /// This hold's deepenings taken back before the renderer was told of them
+    /// (the hold ended first): `rel` back where it was, the release clock as
+    /// it was; the renderer reads nothing in the hold before a grant
+    /// (yse_shm.h), so nothing released for them was read. False, and nothing
+    /// changed, if it was (a renderer that read ahead of its grant).
+    pub fn withdraw(&mut self) -> bool {
+        let Some(from) = self.extra_from else { return true };
+        if self.read_pos() > from {
+            return false;
+        }
+        let n = self.extra_to.unwrap_or(self.rel) - from;
+        if let Some((t, f)) = self.clock {
+            self.clock = Some((t, f - n as f64));
+        }
+        self.rel = from;
+        self.h().rel.store(from, Ordering::Release);
+        (self.extra_to, self.extra_from) = (None, None);
+        if let Some((h, since, at, target)) = self.held_before.take() {
+            (self.held, self.held_since, self.held_at, self.held_target) = (h, since, at, target);
+        }
+        if let Some(p) = self.vs.as_mut() {
+            p.deepen = 0;
+        }
+        true
+    }
+
+    /// The deepenings stand (told to the renderer, or the hold over with them):
+    /// none to withdraw any more
+    pub fn deepen_stands(&mut self) {
+        self.extra_from = None;
+        self.held_before = None;
+    }
+
+    /// frames of a deepening not released yet (the player has not written them)
+    pub fn extra_owed(&self) -> u64 {
+        self.extra_to.map_or(0, |x| x.saturating_sub(self.rel))
+    }
+
+    /// where the deepenings take `rel` (where it is, all released)
+    pub fn extra_to(&self) -> u64 {
+        self.extra_to.unwrap_or(self.rel)
+    }
+
+    /// The pause hold begins: the release clock stops where it is (`release`
+    /// is not called while held), the content at the driver point at the
+    /// stop is what the player's delay counts from.
+    pub fn pause(&mut self, t_stop: u64, now: u64, cuts: u64) {
+        let x_stop = self.told_at(t_stop).0;
+        self.vs = Some(Paused { t_stop, x_stop, pace_from: now, cuts, dropped: 0, overflow: false, deepen: 0, deepen_ask: 0, deepen_told: false });
+        self.map_blocked = true;
+    }
+
+    /// the pause hold's release has taken effect (the renderer's held output
+    /// placed, its timeline published since): its mappings are read again,
+    /// from the next one it publishes
+    pub fn open_mapping(&mut self) {
+        self.map_blocked = false;
+        self.map_after_seq = Some(self.h().mseq.load(Ordering::Acquire));
+    }
+
+    /// The pause hold released: the renderer's held output plays again
+    /// `shift` ns after it stopped (the clock's restart less its stop, a
+    /// timed start's lead-in in it). Its timing moves by as much: the
+    /// release clock runs on from where it stood, `shift` later (the
+    /// renderer is fed as before the stop, relative to what it plays); the
+    /// mapping's samples, what a held switch lands on and what it holds as
+    /// measured move with it, so the told delay goes on from the fit and the
+    /// renderer's own mappings after the release agree with it.
+    pub fn unpause(&mut self, shift: f64) {
+        self.vs = None;
+        self.shift_timing(shift);
+    }
+
+    /// The renderer's timing moved by `shift` ns: the release clock, the
+    /// mapping's samples and fit, what a held switch lands on, what it holds
+    /// as measured (`unpause`; and the release's placement measured after
+    /// it, when it took effect elsewhere than asked)
+    pub fn shift_timing(&mut self, shift: f64) {
+        if let Some((t, f)) = self.clock {
+            self.clock = Some(((t as f64 + shift).max(0.0) as u64, f));
+        }
+        for x in self.samples.iter_mut() {
+            x.0 += shift;
+            x.1 += shift;
+        }
+        if let Some((_, st, so, n)) = self.same_k.as_mut() {
+            (*st, *so) = (*st + shift * *n, *so + shift * *n);
+        }
+        if let Some(f) = self.fit.as_mut() {
+            f.off += shift;
+            f.t_ref += shift;
+        }
+        for x in self.decl.iter_mut() {
+            x.0 += shift;
+            x.1 += shift;
+        }
+        if let Some(f) = self.declared_fit.as_mut() {
+            f.off += shift;
+            f.t_ref += shift;
+        }
+        if let Some((_, t)) = self.decl_r.as_mut() {
+            *t = (*t as f64 + shift).max(0.0) as u64;
+        }
+        if let Some(o) = self.last_running_off.as_mut() {
+            *o += shift;
+        }
+        self.last_running_t += shift;
+        if let Some(o) = self.settled_off.as_mut() {
+            *o += shift;
+        }
+        // the hold's shift is the hold's, not a displacement of the audio
+        if let Some((_, o)) = self.meter.as_mut() {
+            *o += shift;
+        }
+        let sh = shift.max(0.0) as u64;
+        if self.held.is_some() {
+            self.held_at += sh;
+            self.held_since += sh;
+        }
+    }
+
+    /// content from `at` (a unit start) onwards, as the renderer has it, for a replay
+    pub fn copy(&self, at: u64, frames: usize, dst: &mut [u8]) {
+        let mut done = 0usize;
+        while done < frames {
+            let pos = (at + done as u64) % self.ring_frames;
+            let k = (frames - done).min((self.ring_frames - pos) as usize);
+            unsafe { std::ptr::copy_nonoverlapping(self.ring.add(pos as usize * self.fb), dst.as_mut_ptr().add(done * self.fb), k * self.fb) };
+            done += k;
+        }
+    }
+
+    /// the oldest content still in the ring
+    pub fn oldest(&self) -> u64 {
+        self.core_w.saturating_sub(self.ring_frames)
+    }
+
+    /// the first unit start at or after `k` (every frame for PCM)
+    pub fn unit_at_or_after(&self, k: u64) -> Option<u64> {
+        if !self.iec {
+            return Some(k);
+        }
+        self.ub.iter().copied().find(|&u| u >= k)
+    }
+
+    pub fn close(&self) {
+        self.h().closed.store(1, Ordering::Release);
+    }
+
+    /// a renderer back after one was lost reads on from what is released now
+    /// (what was released while none was there is gone, as heard: silence);
+    /// its mapping starts over
+    pub fn hand_to_returned(&mut self) {
+        self.orphan = false;
+        self.h().r.store(self.rel, Ordering::Release);
+        self.fit = None;
+        self.forget_declared();
+        self.samples.clear();
+        self.merged = 0;
+        self.fit_epoch += 1;
+        self.clock = None;
+        self.lead_to = None;
+        self.held = None;
+        self.held_target = None;
+    }
+}
+
+/// What a render ring is made for (`RingMaker`): its stream and what is baked into it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RingAsk {
+    pub slot: u32,
+    pub id: u32,
+    pub fmt: crate::route::StreamFormat,
+    pub fb: usize,
+    pub lead_ns: i64,
+    pub declared_ns: i64,
+}
+
+enum RingJob {
+    Make(RingAsk),
+    /// a ring made and not taken (its stream gone or changed): unmapped here
+    Drop(RenderOut),
+}
+
+/// Render rings made off the tick (Y5): memfd_create, ftruncate and an mmap of up to 3 s of
+/// the stream's format (9.2 MB for 7.1 IEC at 192 kHz) ran on the SCHED_FIFO tick at VS On and
+/// at each stream's start on the renderer route, and every fresh page then faulted in on the
+/// tick at its first write. A thread at normal priority makes the ring and touches all its
+/// pages; the tick asks, and takes it at a later tick (its caller is called again each tick
+/// until then). The channels are bounded: their slots are allocated once, here
+pub struct RingMaker {
+    tx: std::sync::mpsc::SyncSender<RingJob>,
+    rx: std::sync::mpsc::Receiver<(RingAsk, io::Result<RenderOut>)>,
+    asked: [Option<RingAsk>; MAX_STREAMS],
+    ready: [Option<(RingAsk, io::Result<RenderOut>)>; MAX_STREAMS],
+}
+
+impl RingMaker {
+    pub fn start() -> RingMaker {
+        let (tx, jobs) = std::sync::mpsc::sync_channel::<RingJob>(2 * MAX_STREAMS);
+        let (done, rx) = std::sync::mpsc::sync_channel(MAX_STREAMS);
+        std::thread::Builder::new()
+            .name("yse-rings".into())
+            .spawn(move || {
+                crate::log::off_the_tick();
+                for j in jobs {
+                    match j {
+                        RingJob::Make(a) => {
+                            let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns).inspect(|ro| ro.prefault());
+                            if done.send((a, r)).is_err() {
+                                return;
+                            }
+                        }
+                        RingJob::Drop(ro) => drop(ro),
+                    }
+                }
+            })
+            .expect("the ring maker thread");
+        RingMaker { tx, rx, asked: Default::default(), ready: Default::default() }
+    }
+
+    /// The ring asked for, if it is made; asked now (once) if not. None until it is there
+    pub fn take(&mut self, a: RingAsk) -> Option<io::Result<RenderOut>> {
+        while let Ok((got, r)) = self.rx.try_recv() {
+            let k = got.slot as usize % MAX_STREAMS;
+            if let Some((_, Ok(old))) = self.ready[k].replace((got, r)) {
+                let _ = self.tx.try_send(RingJob::Drop(old));
+            }
+        }
+        let k = a.slot as usize % MAX_STREAMS;
+        match self.ready[k].take() {
+            Some((got, r)) if got == a => {
+                self.asked[k] = None;
+                return Some(r);
+            }
+            // made for what is no longer asked (the stream gone, its format or the renderer's
+            // lead changed): unmapped off the tick
+            Some((_, Ok(old))) => {
+                let _ = self.tx.try_send(RingJob::Drop(old));
+            }
+            Some((_, Err(_))) | None => {}
+        }
+        if self.asked[k] != Some(a) && self.tx.try_send(RingJob::Make(a)).is_ok() {
+            self.asked[k] = Some(a);
+        }
+        None
+    }
+}
+
+impl crate::pump::Output for RenderOut {
+    /// written and not yet released: the pump keeps its target ahead of the release
+    fn fill(&self) -> u64 {
+        self.core_w - self.rel
+    }
+    /// the ring keeps what the renderer has not read, and what it read and
+    /// has not played out (a replay onto a backend starts there)
+    fn room(&self) -> u64 {
+        let read = if self.orphan { self.rel.max(self.read_pos()) } else { self.read_pos() };
+        let keep = match self.heard_at(crate::shm::now_raw_ns()) {
+            Some(x) => (x.max(0.0) as u64).min(read),
+            None => read,
+        };
+        self.ring_frames.saturating_sub(self.core_w - keep.min(self.core_w))
+    }
+    fn written(&self) -> u64 {
+        self.core_w
+    }
+    fn write(&mut self, b: &[u8]) {
+        let frames = (b.len() / self.fb) as u64;
+        if self.iec {
+            self.ub.push_back(self.core_w);
+            while self.ub.len() > 4096 || self.ub.front().is_some_and(|&u| u < self.oldest()) {
+                self.ub.pop_front();
+            }
+        }
+        let mut done = 0u64;
+        while done < frames {
+            let pos = (self.core_w + done) % self.ring_frames;
+            let k = (frames - done).min(self.ring_frames - pos);
+            unsafe { std::ptr::copy_nonoverlapping(b.as_ptr().add(done as usize * self.fb), self.ring.add(pos as usize * self.fb), k as usize * self.fb) };
+            done += k;
+        }
+        self.core_w += frames;
+    }
+    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>) {
+        self.c_e = c_e;
+        self.generation = generation;
+        self.applied = latch_applied;
+        if let Some(f) = cut_from {
+            // the tail before the cut goes, in the renderer too: it reads on from f
+            self.cut_seq = self.cut_seq.wrapping_add(1);
+            // the header through its pointer: it lives as long as the mapping, not a borrow of self
+            let h = unsafe { &*self.hdr };
+            h.cut_to.store(f, Ordering::Relaxed);
+            h.cut_seq.store(self.cut_seq, Ordering::Release);
+            self.cut_pending = true;
+            self.fit = None;
+            self.samples.clear();
+            self.merged = 0;
+            self.forget_declared();
+            self.fit_epoch += 1;
+            self.last_running_off = None;
+            self.settled_off = None;
+            self.rel = self.rel.max(f).min(self.core_w.max(f));
+            // the renderer starts over from f: the lead again, its holding measured
+            // again; the two clocks' rate (eps) is unchanged by a seek and kept
+            self.clock = None;
+            self.lead_to = None;
+            self.held = None;
+            self.held_target = None;
+            (self.extra_to, self.extra_from) = (None, None);
+            self.held_before = None;
+            h.rel.store(self.rel, Ordering::Release);
+        }
+        self.h().w.store(self.core_w, Ordering::Release);
+    }
+}
+
+/// the timeline the player's delay reads, published by the core on the
+/// renderer route: stream frames are render-ring content frames
+///
+/// # Safety
+///
+/// `st` must point to a live, mapped stream page (a `Stream` at the start of
+/// its map) for the whole call. Its timeline is written under its seqlock, so
+/// readers in other processes may map it meanwhile; no other writer may
+/// publish to the same timeline concurrently (the core is its only writer).
+pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
+    if let Some(p) = ro.vs {
+        // SAFETY: the caller's contract on `st`, passed on unchanged
+        unsafe { publish_paused(st, ro, &p) };
+        return;
+    }
+    if let Some(h) = ro.hold {
+        // SAFETY: the caller's contract on `st`, passed on unchanged
+        unsafe { publish_held(st, ro, &h, now) };
+        return;
+    }
+    let (x, running) = match (ro.fit, ro.heard_at(now)) {
+        (Some(f), Some(x)) if !ro.cut_pending => (x, f.running),
+        // its renderer lost and no mapping kept: behind what is released, at
+        // the release clock (nobody reads; the player goes on at the output's pace)
+        _ if ro.orphan => (ro.rel as f64 - ro.declared as f64, true),
+        // no mapping yet (or a cut not taken): its reads at the renderer's
+        // declared latency, running; before any read, held at the declared
+        // latency behind what it read
+        _ => ro.told_at(now),
+    };
+    let fl = x.floor();
+    let x0 = fl as i64;
+    let t0 = now.saturating_sub(((x - fl) * ro.npf) as u64);
+    let pub_ns = crate::shm::now_raw_ns();
+    // SAFETY: the caller's contract on `st`, passed on unchanged
+    unsafe { crate::timeline::publish(st, |tl| {
+        std::ptr::write_volatile(&mut (*tl).running, running as u32);
+        std::ptr::write_volatile(&mut (*tl).generation, ro.generation);
+        std::ptr::write_volatile(&mut (*tl).latch_applied, ro.applied);
+        std::ptr::write_volatile(&mut (*tl).x0, x0);
+        std::ptr::write_volatile(&mut (*tl).t0_ns, t0);
+        std::ptr::write_volatile(&mut (*tl).ns_per_frame_q32, (ro.npf * 4294967296.0) as u64);
+        std::ptr::write_volatile(&mut (*tl).e, ro.core_w as i64);
+        std::ptr::write_volatile(&mut (*tl).c_e, ro.c_e);
+        std::ptr::write_volatile(&mut (*tl).e_client, ro.core_w as i64);
+        std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
+        std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
+    }) };
+}
+
+/// The timeline of a pause hold: the clock stopped, the driver point stands
+/// (running 2, as the holder's soft hold says it: no promise is kept across
+/// it), at the content frame that was there at the stop; everything written
+/// to the ring lies ahead of it, so the frame the player writes next is told
+/// what it takes on the stopped clock to be heard.
+///
+/// # Safety
+///
+/// As [`publish_timeline`]: `st` points to a live stream page, the core its
+/// only timeline writer.
+unsafe fn publish_paused(st: *mut Stream, ro: &RenderOut, p: &Paused) {
+    let x0 = p.x_stop.round() as i64;
+    let pub_ns = crate::shm::now_raw_ns();
+    // SAFETY: the caller's contract on `st`, passed on unchanged
+    unsafe { crate::timeline::publish(st, |tl| {
+        std::ptr::write_volatile(&mut (*tl).running, 2);
+        std::ptr::write_volatile(&mut (*tl).generation, ro.generation);
+        std::ptr::write_volatile(&mut (*tl).latch_applied, ro.applied);
+        std::ptr::write_volatile(&mut (*tl).x0, x0);
+        std::ptr::write_volatile(&mut (*tl).t0_ns, p.t_stop);
+        std::ptr::write_volatile(&mut (*tl).ns_per_frame_q32, (ro.npf * 4294967296.0) as u64);
+        std::ptr::write_volatile(&mut (*tl).e, ro.core_w as i64);
+        std::ptr::write_volatile(&mut (*tl).c_e, ro.c_e);
+        std::ptr::write_volatile(&mut (*tl).e_client, ro.core_w as i64);
+        std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
+        std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
+    }) };
+}
+
+/// The timeline of a held switch: the player's next frame wpos plays at
+/// t0 + (wpos - c_sw) frames, as promised, whatever the renderer does
+/// meanwhile. X runs at the nominal rate to reach e at t0; once t0 has passed,
+/// e and c_e step on together, so e - X never goes below 0 (the plugin clamps
+/// it there) and the told delay stays (t0 - now) + wpos - c_sw. (c_e moves
+/// on with e: the frames it passes are the ones told for the switch's gap,
+/// dropped when the content starts.)
+///
+/// # Safety
+///
+/// As [`publish_timeline`]: `st` points to a live stream page, the core its
+/// only timeline writer.
+unsafe fn publish_held(st: *mut Stream, ro: &RenderOut, h: &Hold, now: u64) {
+    let late = (now as f64 - h.t0 as f64) / ro.npf;
+    // ahead by 10 ms: the plugin runs X on between two publishes, and e - X
+    // must not reach 0 before the next
+    let d = (late + ro.rate as f64 / 100.0).ceil().max(0.0) as u64;
+    let e = d as i64;
+    let x = late; // X(now), with X(t0) = 0
+    let fl = x.floor();
+    let x0 = fl as i64;
+    let t0 = now.saturating_sub(((x - fl) * ro.npf) as u64);
+    let pub_ns = crate::shm::now_raw_ns();
+    // SAFETY: the caller's contract on `st`, passed on unchanged
+    unsafe { crate::timeline::publish(st, |tl| {
+        std::ptr::write_volatile(&mut (*tl).running, 1);
+        std::ptr::write_volatile(&mut (*tl).generation, ro.generation);
+        std::ptr::write_volatile(&mut (*tl).latch_applied, ro.applied);
+        std::ptr::write_volatile(&mut (*tl).x0, x0);
+        std::ptr::write_volatile(&mut (*tl).t0_ns, t0);
+        std::ptr::write_volatile(&mut (*tl).ns_per_frame_q32, (ro.npf * 4294967296.0) as u64);
+        std::ptr::write_volatile(&mut (*tl).e, e);
+        std::ptr::write_volatile(&mut (*tl).c_e, h.c_sw + d);
+        std::ptr::write_volatile(&mut (*tl).e_client, e);
+        std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
+        std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
+    }) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pump::Output;
+    use crate::route::StreamFormat;
+
+    fn ro() -> RenderOut {
+        let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
+        RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000).unwrap()
+    }
+
+    fn map(r: &mut RenderOut, k: i64, t_k: u64, running: bool) {
+        map_at(r, k, t_k, running, t_k);
+    }
+
+    fn map_at(r: &mut RenderOut, k: i64, t_k: u64, running: bool, now: u64) {
+        let h = r.hdr;
+        seq_write(unsafe { &(*h).mseq }, || unsafe {
+            (*h).valid = 1;
+            (*h).running = running as u32;
+            (*h).k = k;
+            (*h).t_k = t_k;
+        });
+        r.read_mapping(now);
+    }
+
+    /// A renderer whose reads stand still tells the same frame's departure again at each
+    /// publish, each estimate jittered (the rig at a deepened pause hold's release: 735 of
+    /// them in 100 ms, spread over +-40 us). They are one sample of the fit, not hundreds:
+    /// otherwise they outweigh the window's running samples and pull the line (the told
+    /// delay 0.4 frame long over the window, a deepened release over the 1.5 frames it is
+    /// exact to). An output 30 ppm slow, published every ms, then 700 estimates of one frame
+    /// (late to early, as on the rig): the fit stays on the output's line within a tenth of a
+    /// frame.
+    #[test]
+    fn a_frame_told_again_and_again_is_one_sample_of_the_fit() {
+        let mut r = ro();
+        let npf = r.npf;
+        let (base, off0, ppm) = (1_000_000_000u64, 500_000_000.0f64, -30e-6);
+        let truth = |t: f64| off0 + ppm * (t - base as f64);
+        let at = |k: i64| {
+            // t(k) = off(t) + k npf, solved for t on the drifting line
+            ((off0 - ppm * base as f64 + k as f64 * npf) / (1.0 - ppm)) as u64
+        };
+        let mut k = 0i64;
+        for _ in 0..1500 {
+            map(&mut r, k, at(k), true);
+            k += 48;
+        }
+        // reads stand still: frame k told 700 times, as the rig's were, from 45 us late to
+        // 8 us early (each a little nearer its instant, as the device's delay settles), with
+        // 2 us of jitter
+        let t = at(k);
+        for i in 0..700i64 {
+            let j = 45_000 - i * 53_000 / 700 + ((i * 7919) % 5 - 2) * 1000;
+            map(&mut r, k, (t as i64 + j) as u64, true);
+        }
+        let mut worst = 0.0f64;
+        for _ in 0..1000 {
+            k += 48;
+            let t = at(k);
+            map(&mut r, k, t, true);
+            let f = r.fit.unwrap();
+            worst = worst.max((f.off_at(t as f64) - truth(t as f64)).abs() / npf);
+        }
+        eprintln!("the fit off the output's line by {worst:.3} frames at most");
+        assert!(worst < 0.1, "the fit off the output's line by {worst:.3} frames");
+    }
+
+    /// Before its mapping, a renderer reading 256-frame blocks as its output
+    /// plays them (a block every 5.33 ms, the core looking every 1 ms): the
+    /// driver point runs on its reads at the declared latency (80 ms), never
+    /// standing at the last read frame between two reads (before, it sawed
+    /// by the block); a read's mean frame heard 80 ms after it, the line is
+    /// exact to a tick. Once the mapping is there it takes over
+    #[test]
+    fn before_its_mapping_the_renderers_reads_run_at_its_declared_latency() {
+        let mut r = ro();
+        let base = 1_000_000_000u64;
+        let (mut worst, mut read) = (0.0f64, 0u64);
+        for ms in 0..2000u64 {
+            let now = base + ms * 1_000_000;
+            // block k read at k x 256 / 48 ms, seen at the core's next look
+            let due = (ms * 48 / 256) * 256;
+            if due > read {
+                read = due;
+                r.h().r.store(read, Ordering::Release);
+            }
+            r.read_mapping(now);
+            if ms >= 100 {
+                let (x, running) = r.told_at(now);
+                assert!(running, "a renderer reading runs");
+                // the frame at the driver point: what was read 80 ms ago, at the block's mean
+                let truth = (ms as f64 - 80.0) * 48.0 - 128.0;
+                worst = worst.max((x - truth).abs());
+            }
+        }
+        eprintln!("before the mapping: {worst:.1} frames off the declared latency at most");
+        assert!(worst <= 48.0, "{worst:.1} frames off the declared latency");
+        map(&mut r, 50_000, base + 2_100_000_000, true);
+        assert!(r.declared_fit.is_none(), "the mapping takes over");
+        assert!((r.told_at(base + 2_100_000_000).0 - 50_000.0).abs() < 1.0);
+    }
+
+    /// A pause hold's release moves the release clock past now (the
+    /// renderer's held output and its lead-in play first): a mapping then
+    /// places the next frame read that much later, and is no level of what
+    /// the renderer holds. On the rig, after a withdrawn deepening (its level
+    /// measured again from nothing), the first such sample (26338 frames)
+    /// seeded the level the release clock holds it at
+    #[test]
+    fn a_mapping_before_the_release_clock_runs_is_no_level_of_the_renderers_holding() {
+        let mut r = ro();
+        r.write(&vec![0u8; 48000 * 4]);
+        r.release(1_000_000_000);
+        r.unpause(1_000_000_000.0);
+        // the clock runs from 2 s: a mapping at 1.5 s says frame 480 is heard 549 ms on
+        map_at(&mut r, 480, 2_049_000_000, true, 1_500_000_000);
+        map_at(&mut r, 480, 2_049_000_000 + 1_000, true, 1_500_001_000);
+        assert_eq!(r.held, None, "a level measured before the clock runs");
+        r.release(2_010_000_000);
+        map_at(&mut r, 960, 2_040_000_000, true, 2_010_000_000);
+        assert!(r.held.is_some(), "measured once it runs");
+    }
+
+    /// A deepening withdrawn (the hold ended before it was granted) changed
+    /// nothing the renderer holds: what was measured of it before stands
+    #[test]
+    fn a_withdrawn_deepening_keeps_the_level_measured_before_it() {
+        let mut r = ro();
+        r.write(&vec![0u8; 48000 * 4]);
+        r.release(1_000_000_000);
+        (r.held, r.held_since, r.held_at, r.held_target) = (Some(560.0), 7, 900_000_000, Some(558.0));
+        r.deepen(5312);
+        assert_eq!((r.held, r.held_target), (None, None), "measured again from where it is");
+        assert!(r.withdraw());
+        assert_eq!((r.held, r.held_since, r.held_at, r.held_target), (Some(560.0), 7, 900_000_000, Some(558.0)));
+    }
+
+    #[test]
+    fn before_a_mapping_content_is_released_as_a_capture_clock_would() {
+        let mut r = ro();
+        r.write(&vec![0u8; 48000 * 4]);
+        r.release(1_000_000_000);
+        assert_eq!(r.h().rel.load(Ordering::Acquire), 480); // the 10 ms lead
+        r.release(1_010_000_000);
+        assert_eq!(r.h().rel.load(Ordering::Acquire), 960);
+    }
+
+    /// The lead at the clock's start is owed until its content is there: content written
+    /// a little at a time after the first tick (the seek's hold writes its silence a few ms
+    /// ahead) is released up to the lead as it comes, the clock waiting at the lead, then on
+    /// at the nominal rate from there; before, the first tick clamped the clock to what was
+    /// written and the lead was never released.
+    #[test]
+    fn the_lead_is_released_as_its_content_comes_never_lost() {
+        let mut r = ro();
+        let t0 = 1_000_000_000u64;
+        // 96 frames written at the clock's start, 240 more each ms (the hold's silence, its
+        // fill kept 5 ms ahead of the release)
+        r.write(&vec![0u8; 96 * 4]);
+        r.release(t0);
+        assert_eq!(r.h().rel.load(Ordering::Acquire), 96, "what is there");
+        for ms in 1..=3u64 {
+            r.write(&vec![0u8; 240 * 4]);
+            r.release(t0 + ms * 1_000_000);
+        }
+        // the lead's content in by 2 ms: the clock waited at the lead (480, 10 ms) until 1 ms,
+        // then on at the nominal rate
+        assert_eq!(r.h().rel.load(Ordering::Acquire), 480 + 2 * 48, "the lead, and the clock's frames since it waited");
+        r.write(&vec![0u8; 48000 * 4]);
+        r.release(t0 + 13_000_000);
+        assert_eq!(r.h().rel.load(Ordering::Acquire), 480 + 12 * 48);
+        // a player late later is released as it comes (no burst): the lead is not owed again
+        let w = r.core_w;
+        r.release(t0 + 2_000_000_000);
+        assert_eq!(r.h().rel.load(Ordering::Acquire), w);
+        r.write(&vec![0u8; 4800 * 4]);
+        r.release(t0 + 2_001_000_000);
+        assert_eq!(r.h().rel.load(Ordering::Acquire), w + 48, "the late content at the nominal rate from where it came");
+    }
+
+    #[test]
+    fn a_renderer_on_a_fast_clock_is_fed_at_its_clock_and_never_runs_dry() {
+        // the renderer's output runs 100 ppm fast against CLOCK_MONOTONIC_RAW; it reads
+        // all that is released, publishes where its last read frame plays, every 2 ms
+        let mut r = ro();
+        let rate_out = 48000.0 * (1.0 + 100e-6);
+        let (mut t, mut read, mut heard) = (1_000_000_000u64, 0f64, 0f64);
+        let mut playing = false;
+        let mut lowest = f64::MAX;
+        for step in 0..60_000 {
+            // the pump keeps 2000 frames written ahead of the release
+            let w = r.h().rel.load(Ordering::Acquire) + 2000;
+            if w > r.core_w {
+                r.write(&vec![0u8; (w - r.core_w) as usize * 4]);
+            }
+            r.release(t);
+            read = r.h().rel.load(Ordering::Acquire) as f64;
+            r.h().r.store(read as u64, Ordering::Release);
+            // it starts playing once it holds 10 ms
+            playing |= read >= 480.0;
+            if playing {
+                heard += 0.002 * rate_out;
+            }
+            let held = read - heard;
+            if step > 1000 {
+                lowest = lowest.min(held);
+            }
+            map_at(&mut r, read as i64, t + (held / rate_out * 1e9) as u64, playing, t);
+            t += 2_000_000;
+        }
+        let target = r.held_target.expect("settled");
+        let held = read - heard;
+        eprintln!("after 120 s: eps {:+.1} ppm, held {held:.1} frames, target {target:.1}, lowest {lowest:.1}", r.eps * 1e6);
+        assert!((r.eps * 1e6 - 100.0).abs() < 10.0, "the release runs at the renderer's clock: {} ppm", r.eps * 1e6);
+        assert!((held - target).abs() < 48.0, "held at what it settled at, within a millisecond: {held} vs {target}");
+        assert!(lowest > 0.0, "never dry");
+    }
+
+    /// The renderer's latency moves at once some time after its mapping started (the renderer on
+    /// the ring Kodi opened before its programme: the first mappings its PCM idle, nothing
+    /// released, then an AC-3 start holding its prime and lump, 800 frames more, 1.8 s in):
+    /// what it holds is measured again from the new latency, as the fit is (`FIT_JUMP_NS`).
+    /// Its target taken at 2 s from the first mapping instead was a level still on its way up,
+    /// and the release walked the renderer's queue down to it (box pc-502: the read's latency
+    /// told 128.9 ms falling to 112 ms over 40 s, 0.42 ms a second, within HELD_PPM).
+    #[test]
+    fn a_new_renderer_latency_measures_its_holding_again() {
+        let mut r = ro();
+        let (mut t, mut read, mut heard) = (1_000_000_000u64, 0f64, 0f64);
+        let mut playing = false;
+        let (mut jumped, mut after) = (false, None);
+        let t0 = t;
+        for _ in 0..30_000 {
+            let w = r.h().rel.load(Ordering::Acquire) + 4000;
+            if w > r.core_w {
+                r.write(&vec![0u8; (w - r.core_w) as usize * 4]);
+            }
+            r.release(t);
+            read = r.h().rel.load(Ordering::Acquire) as f64;
+            r.h().r.store(read as u64, Ordering::Release);
+            playing |= read >= 480.0;
+            if playing {
+                heard += 0.002 * 48000.0;
+            }
+            // the start: 800 frames more held (its prime and lump), its frames heard that much later
+            if !jumped && t >= t0 + 1_800_000_000 {
+                jumped = true;
+                heard -= 800.0;
+            }
+            let held = read - heard;
+            if jumped && after.is_none() && t >= t0 + 4_000_000_000 {
+                after = Some(held);
+            }
+            map_at(&mut r, read as i64, t + (held / 48000.0 * 1e9) as u64, playing, t);
+            t += 2_000_000;
+        }
+        let (start, end) = (after.unwrap(), read - heard);
+        eprintln!("held 4 s in {start:.1} frames, 60 s in {end:.1}, target {:?}", r.held_target);
+        assert!((end - start).abs() < 48.0, "held where the new latency settled, within a ms: {start:.1} then {end:.1}");
+    }
+
+    #[test]
+    fn the_fit_takes_out_the_renderers_per_read_jitter() {
+        let mut r = ro();
+        for i in 0..200u64 {
+            let k = (i * 48) as i64;
+            let jitter = ((i * 7919) % 11) as f64 * 100_000.0 - 500_000.0; // +-0.5 ms
+            let t = (2_000_000_000.0 + k as f64 * r.npf + jitter) as u64;
+            map(&mut r, k, t, true);
+        }
+        let x = r.heard_at(2_000_000_000).unwrap();
+        assert!(x.abs() < 48.0 * 0.15, "{x}"); // within 0.15 ms of the truth
+    }
+
+    /// the renderer's output clock 30 ppm fast (the rig's fake, a card's
+    /// ppm): the offset drifts, and a mean of the window lags it by half
+    /// the window; the line follows it
+    #[test]
+    fn a_drifting_output_clock_is_followed() {
+        // a mapping every 10 ms, and every millisecond (the rig's stub)
+        for step in [10_000_000u64, 1_000_000] {
+            let mut r = ro();
+            let ppm = 30e-6;
+            let n = 3_000_000_000 / step;
+            let mut last = 0;
+            for i in 0..n {
+                let t0 = 2_000_000_000 + i * step;
+                let k = (i * step) as f64 / r.npf;
+                // frame k leaves at t0, the output running fast: the offset falls
+                let t = t0 as f64 - (t0 - 2_000_000_000) as f64 * ppm;
+                map(&mut r, k as i64, t as u64, true);
+                last = t as u64;
+            }
+            let k_last = ((n - 1) * step) as f64 / r.npf;
+            let x = r.heard_at(last).unwrap();
+            assert!((x - k_last).abs() < 0.1, "step {step}: heard {x} want {k_last}");
+        }
+    }
+
+    /// the same output read with publish jitter (each mapping up to half a
+    /// frame off, as a delay in whole frames reads), half a second in: the
+    /// drift is taken once its uncertainty is within budget, not after a
+    /// fixed span; and three jittery samples a millisecond apart make no slope
+    #[test]
+    fn a_drift_is_taken_once_known_and_jitter_is_no_drift() {
+        let mut r = ro();
+        let ppm = 30e-6;
+        let step = 1_000_000u64;
+        let jitter = |i: u64| ((i * 7919 % 21) as f64 - 10.0) * 1000.0; // within +-10 us
+        let mut last = 0;
+        let n = 500u64;
+        for i in 0..n {
+            let t0 = 2_000_000_000 + i * step;
+            let k = (i * step) as f64 / r.npf;
+            let t = t0 as f64 - (t0 - 2_000_000_000) as f64 * ppm + jitter(i);
+            map(&mut r, k as i64, t as u64, true);
+            last = t0 - ((t0 - 2_000_000_000) as f64 * ppm) as u64;
+        }
+        let k_last = ((n - 1) * step) as f64 / r.npf;
+        let x = r.heard_at(last).unwrap();
+        assert!(r.fit.unwrap().slope != 0.0);
+        assert!((x - k_last).abs() < 0.2, "heard {x} want {k_last}");
+        let mut q = ro();
+        for i in 0..3u64 {
+            let t0 = 2_000_000_000 + i * step;
+            let k = ((i * step) as f64 / q.npf) as i64;
+            map(&mut q, k, (t0 as f64 + jitter(i)) as u64, true);
+        }
+        assert_eq!(q.fit.unwrap().slope, 0.0, "{:?}", q.fit);
+    }
+
+    /// The renderer's output ran dry 35 frames (the rig: the holder 9 ms late on a 10 ms lead),
+    /// under `FIT_JUMP_NS`: told as a gap, the fit takes it whole at the first mapping that shows
+    /// it, not before (a mapping published before the gap and read after the count stays on the
+    /// old line), and never averages it in over the window: the heard frame exact from that
+    /// sample on (unmoved, it was 34 frames off a window later on the rig)
+    #[test]
+    fn an_output_run_dry_moves_the_fit_by_the_gap_at_once() {
+        let mut r = ro();
+        let npf = r.npf;
+        let step = 8_000_000u64; // the rig's stand-in: a block of 384 frames
+        let gap = 35.0 * npf;
+        let at = |i: u64| 2_000_000_000 + i * step;
+        let k = |i: u64| ((i * step) as f64 / npf) as i64;
+        for i in 0..300 {
+            map(&mut r, k(i), at(i), true);
+        }
+        r.output_gap(gap);
+        // published before the gap, read after it was counted: the old line
+        map(&mut r, k(300), at(300), true);
+        let x = r.heard_at(at(300)).unwrap();
+        assert!((x - k(300) as f64).abs() < 0.01, "before the gap showed: heard {x}, {}", k(300));
+        // every frame from here leaves the gap later
+        for i in 301..310 {
+            map(&mut r, k(i), at(i) + gap as u64, true);
+            let x = r.heard_at(at(i) + gap as u64).unwrap();
+            assert!((x - k(i) as f64).abs() < 0.05, "sample {i}: heard {x}, {}", k(i));
+        }
+        assert!((r.displacement_ns().unwrap() - gap).abs() < 1_000.0, "{:?}", r.displacement_ns());
+    }
+
+    /// A run dry counted over several ticks (7 runs, 320 frames on the rig, a core 15 ms
+    /// late): the mapping shows it in steps, its samples in between part of the way. They are
+    /// left out until the whole gap shows, then the gap is taken: the heard frame exact after
+    #[test]
+    fn a_gap_shown_in_steps_is_taken_whole_and_its_partial_samples_left_out() {
+        let mut r = ro();
+        let npf = r.npf;
+        let step = 8_000_000u64;
+        let at = |i: u64| 2_000_000_000 + i * step;
+        let k = |i: u64| ((i * step) as f64 / npf) as i64;
+        for i in 0..300 {
+            map(&mut r, k(i), at(i), true);
+        }
+        // told as the holder counted it (before the renderer's mapping shows any of it), then
+        // shown in the mapping in steps
+        let pieces = [48.0, 48.0, 48.0, 48.0, 48.0, 48.0, 32.0];
+        for p in pieces {
+            r.output_gap(p * npf);
+        }
+        let mut shown = 0.0;
+        for (j, p) in pieces.iter().enumerate() {
+            shown += p;
+            let i = 300 + j as u64;
+            map(&mut r, k(i), at(i) + (shown * npf) as u64, true);
+        }
+        // the whole gap (320) from here: exact
+        for i in 307..320 {
+            map(&mut r, k(i), at(i) + (320.0 * npf) as u64, true);
+            let x = r.heard_at(at(i) + (320.0 * npf) as u64).unwrap();
+            assert!((x - k(i) as f64).abs() < 0.05, "sample {i}: heard {x}, {}", k(i));
+        }
+    }
+
+    #[test]
+    fn a_new_renderer_latency_restarts_the_fit() {
+        let mut r = ro();
+        map(&mut r, 0, 2_000_000_000, true);
+        map(&mut r, 48, 2_000_000_000 + 1_000_000 + 20_000_000, true); // 20 ms later than before
+        assert!((r.fit.unwrap().off - (2_020_000_000.0)).abs() < 1.0);
+    }
+
+    /// The pause hold: nothing is released while held and no mapping is
+    /// read; at the release the release clock runs on from where it stood,
+    /// `shift` later, and the fit moves by as much (the frame heard at the
+    /// stop is heard `shift` later); the renderer's mappings are read again
+    /// only once the gate opens, and then only one published after it, which
+    /// the moved fit agrees with
+    #[test]
+    fn a_pause_holds_the_release_and_moves_the_timing_by_the_time_it_stood() {
+        let mut r = ro();
+        r.write(&vec![0u8; 48000 * 4]);
+        for i in 0..40u64 {
+            let t = 2_000_000_000 + i * 1_000_000;
+            r.release(t);
+            map_at(&mut r, (i * 48) as i64, t + 20_000_000, true, t);
+        }
+        let t_stop = 2_040_000_000u64;
+        let heard = r.heard_at(t_stop).unwrap();
+        let rel = r.released();
+        let n_samples = r.samples.len();
+        r.pause(t_stop, t_stop + 1_000_000, 0);
+        assert!(r.vs.is_some_and(|p| (p.x_stop - heard).abs() < 1e-9) && r.map_blocked);
+        // a mapping published while held (its delay counted on the stopped clock) is not read
+        map_at(&mut r, 1920, 5_000_000_000, true, t_stop + 2_000_000);
+        assert_eq!((r.heard_at(t_stop), r.samples.len()), (Some(heard), n_samples));
+        let shift = 600_000_000.0;
+        r.unpause(shift);
+        assert!(r.vs.is_none());
+        assert!((r.heard_at(t_stop + 600_000_000).unwrap() - heard).abs() < 1e-6, "the frame at the stop is heard the time it stood later");
+        // the release clock stood: nothing before its time comes, then as before
+        r.release(t_stop + 300_000_000);
+        assert_eq!(r.released(), rel);
+        r.release(2_039_000_000 + 600_000_000 + 10_000_000);
+        assert_eq!(r.released(), rel + 480);
+        // the gate: still blocked, then open, the stale mapping (published while held) never read
+        r.read_mapping(t_stop + 700_000_000);
+        assert_eq!(r.samples.len(), n_samples);
+        r.open_mapping();
+        r.read_mapping(t_stop + 701_000_000);
+        assert_eq!(r.samples.len(), n_samples, "the mapping published while held is not read");
+        // the renderer's next mapping, its timing moved by the pause: the fit agrees (not restarted)
+        let t = 2_040_000_000 + 600_000_000;
+        map_at(&mut r, 40 * 48, t + 20_000_000, true, t);
+        assert_eq!(r.samples.len(), n_samples + 1, "taken into the fit, not a new latency");
+        assert!((r.heard_at(t + 20_000_000).unwrap() - 40.0 * 48.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn a_cut_waits_for_the_renderer_then_starts_over() {
+        let mut r = ro();
+        r.write(&vec![0u8; 4800 * 4]);
+        map(&mut r, 100, 2_000_000_000, true);
+        r.commit(4800, 2, 1, Some(4000));
+        assert!(r.cut_pending && r.fit.is_none());
+        map(&mut r, 200, 2_100_000_000, true);
+        assert!(r.cut_pending, "the renderer has not acknowledged");
+        r.h().cut_ack.store(1, Ordering::Release);
+        map(&mut r, 4000, 2_200_000_000, true);
+        assert!(!r.cut_pending);
+        map(&mut r, 4048, 2_201_000_000, true);
+        assert!(r.fit.is_some());
+        assert!(r.h().rel.load(Ordering::Acquire) >= 4000);
+    }
+}
