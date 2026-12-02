@@ -197,6 +197,8 @@ struct hstream {
 	/* no backend: a virtual output clock */
 	uint64_t virt_t0, virt_r0;
 	int virt_running;
+	/* the last timeline published was a backend's (publish) */
+	int tl_backend;
 };
 
 struct hbe {
@@ -2816,8 +2818,36 @@ static void publish(int s)
 			gen = v.c_gen;
 			applied = v.latch_applied;
 		}
+		x->tl_backend = 1;
+	} else if (st->role == YSE_ROLE_RENDER && x->tl_backend && atomic_load(&st->owner) != YSE_OWNER_HOLDER) {
+		/* The renderer's own output let go of its backend (its renderer
+		 * gone: the core's let_render_out_go): what it committed plays out
+		 * there on the line last published, and what it writes after is
+		 * taken and never played (the core moves rpos to wpos). So that line
+		 * stands, run on up to its last client frame (frames the core had
+		 * committed and this holder not yet copied at that publish go in
+		 * next, after the frames before them), its client frame the one after
+		 * what was taken, in the generation the core acknowledged with every
+		 * latch it took applied (core_takeover's rule for a stream with no
+		 * backend). Published as from no backend, its generation was the one
+		 * the holder last owned the stream in (the hand-over's): the plugin
+		 * then took c_e for 0, told every frame written since the open (49664
+		 * on the rig), and a drain never saw its end and waited out its bound
+		 * (1042 ms) */
+		const struct yse_timeline *o = &st->tl;
+		running = o->running;
+		x0 = o->x0;
+		t0 = o->t0_ns;
+		npf = (double)o->ns_per_frame_q32 / 4294967296.0;
+		x_end = o->x_end > o->e_client ? o->x_end : o->e_client;
+		e = o->e;
+		e_client = o->e_client;
+		c_e = atomic_load(&st->rpos);
+		gen = atomic_load(&st->ack_gen);
+		applied = atomic_load(&st->latch_done);
 	} else {
 		/* no backend: the holder's virtual output clock */
+		x->tl_backend = 0;
 		uint64_t r = atomic_load(&st->rpos);
 		x0 = (int64_t)r;
 		e = (int64_t)r;

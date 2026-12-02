@@ -8,7 +8,8 @@
  * the core behind it) take them at the output clock. snd_pcm_delay() is
  * answered from the holder's timeline at the driver point (yse_shm.h):
  *   told = max(e - X(now), 0) + (wpos - c_e) - hide + pending,
- * never failing, never below one period + 2 ms.
+ * never below one period + 2 ms; past the client's underrun (its last frame
+ * heard, its stop threshold reached) -EPIPE, as a hardware PCM in XRUN.
  */
 /* the stall bound: no read for this long from a running stream with frames
  * waiting is the engine's defect; the timer that wakes a waiting poll */
@@ -434,6 +435,8 @@ static int64_t told_frames(struct yse *y)
 	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
 }
 
+static int client_xrun(struct yse *y, snd_pcm_ioplug_t *io);
+
 static int yse_delay(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp)
 {
 	struct yse *y = io->private_data;
@@ -449,6 +452,20 @@ static int yse_delay(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp)
 		 * where the pause left it, as a hardware PCM's does */
 		*delayp = y->paused_delay;
 		return 0;
+	}
+	/* The client's underrun (client_xrun: its last frame heard, its stop
+	 * threshold within the buffer): a hardware PCM is in XRUN there and its
+	 * delay call returns -EPIPE (the kernel's snd_pcm_delay: do_pcm_hwsync),
+	 * the state moved by the call that found it. alsa-lib's ioplug hands
+	 * snd_pcm_delay straight to this callback, with no state check of its
+	 * own, so it is said here. The timeline would tell the card's silence
+	 * fill past the last frame (e - X: 24 to 26 frames on the rig, moving
+	 * with the fill), never 0, and a client polling the delay for its end
+	 * never saw it. Kodi's sink ignores the return (its delay stays 0) and
+	 * recovers at its next write, as from the pointer's -EPIPE */
+	if (client_xrun(y, io)) {
+		snd_pcm_ioplug_set_state(io, SND_PCM_STATE_XRUN);
+		return -EPIPE;
 	}
 	int64_t d = told_frames(y);
 	if (d < (int64_t)y->clamp_frames)

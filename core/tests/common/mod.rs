@@ -344,6 +344,25 @@ impl Rig {
         at
     }
 
+    /// A test tool of build/ (`exe`) run to its end as a client is: under `timeout`, real-time
+    /// and gated, with the rig's alsa configuration; its stdout and stderr returned
+    pub fn tool(&self, tag: &str, exe: &str, args: &[&str]) -> Output {
+        let mut c = Command::new("timeout");
+        c.args(["--kill-after=5", &CLIENT_LIMIT_S.to_string()]).arg(build_dir().join(exe)).args(args);
+        c.die_with_parent();
+        let c = c
+            .env("ALSA_CONFIG_PATH", self.alsa_path())
+            .envs(self.go_env(tag))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        self.client_rt(&c, tag);
+        let out = c.wait_with_output().unwrap();
+        fs::write(self.dir.join(format!("{tag}.stderr")), &out.stderr).unwrap();
+        out
+    }
+
     /// the client in the background, under `timeout`; killed when the guard
     /// goes, a test that panics included
     pub fn client_spawn(&self, tag: &str, args: &[&str]) -> ClientGuard {
