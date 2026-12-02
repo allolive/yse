@@ -121,9 +121,9 @@ pub enum Event {
     /// it stopped rendering (BYE: Virtual Sound Off)
     Detached,
     /// its socket went without a BYE (it died): Virtual Sound stays on, its
-    /// streams stay on the renderer route, their output held silent, until it
-    /// is back or Virtual Sound is turned off (a BYE, from the add-on if the
-    /// renderer cannot say it)
+    /// streams play direct until it is back (On again, make before break) or
+    /// Virtual Sound is turned off (a BYE, from the add-on if the renderer
+    /// cannot say it)
     Lost,
     /// a renderer said HELLO again after it was lost: its streams go to it
     Returned,
@@ -256,7 +256,7 @@ impl Renderer {
                         // died: no BYE. Today's Virtual Sound went silent until its
                         // daemon was back; so does this, never the bitstream direct
                         self.lost = true;
-                        log!("renderer lost ({e}): Virtual Sound stays on, its output held silent until it is back or turned off");
+                        log!("renderer lost ({e}): Virtual Sound stays on, its streams play direct until it is back or turned off");
                         ev.push(Event::Lost);
                     } else if !self.attached {
                         self.detach(&format!("{e}"));
@@ -466,6 +466,9 @@ pub struct RenderOut {
     held_at: u64,
     pub held_target: Option<f64>,
     lead: u64,
+    /// how far past now the release reaches (`set_release_ahead`), ns: the core's
+    /// tick and its worst lateness measured, until which nothing moves `rel` again
+    ahead_ns: u64,
     /// (t_k, offset, the output running) of the mapping samples in the fit
     samples: VecDeque<(f64, f64, bool)>,
     last_t_k: u64,
@@ -686,6 +689,7 @@ impl RenderOut {
             held_at: 0,
             held_target: None,
             lead,
+            ahead_ns: 0,
             samples: VecDeque::new(),
             last_t_k: 0,
             same_k: None,
@@ -997,7 +1001,9 @@ impl RenderOut {
     /// `dry_frames`): every frame it plays from then on leaves that much later, so its mapping
     /// steps by it. Averaged into the fit's window as any other sample, a step under
     /// `FIT_JUMP_NS` moved the told delay over the window's 2.5 s (the rig: 35 frames dry after
-    /// a holder tick 9 ms late, the told delay up to 32 frames short for 3 s)
+    /// a holder tick 9 ms late, the told delay up to 32 frames short for 3 s). Told as it shows
+    /// (`Engine::render_out_gaps`), in parts; a negative part takes back what was told over
+    /// what the holder counted
     pub fn output_gap(&mut self, ns: f64) {
         if self.fit.is_some() {
             self.out_gap_ns += ns;
@@ -1179,6 +1185,19 @@ impl RenderOut {
         self.clock.is_some()
     }
 
+    /// The release reaches `ns` past now (`release`): the time until the
+    /// core's next tick at worst, a tick and the worst lateness measured
+    /// (`Config::core_late_ns`, only grows). `rel` moves only at a tick: a
+    /// release that said the clock's value at the tick was behind the clock
+    /// until the next one, by as much as a late tick stood (on the rig a 7 ms
+    /// stand, the core tick 6 ms late, left a renderer paced by its output
+    /// reading at its floor 9 frames from short, and under load 2 short: a
+    /// zero run inside the programme). Said this far ahead, `rel` is never
+    /// behind the renderer's clock at any instant a tick can stand
+    pub fn set_release_ahead(&mut self, ns: u64) {
+        self.ahead_ns = ns;
+    }
+
     pub fn release(&mut self, now: u64) {
         self.release_extra();
         let (t, mut f) = match self.clock {
@@ -1195,7 +1214,9 @@ impl RenderOut {
         let owed = self.lead_to.filter(|&l| l > self.core_w).unwrap_or(0);
         f = f.min(self.core_w.max(owed) as f64);
         self.clock = Some((now, f));
-        let r = (f.floor().max(0.0) as u64).min(self.core_w).max(self.rel);
+        // the clock's value at the next tick at worst (`set_release_ahead`), at its rate
+        let reach = f + self.ahead_ns as f64 * self.rate as f64 / 1e9 * (1.0 + self.eps);
+        let r = (reach.floor().max(0.0) as u64).min(self.core_w).max(self.rel);
         if r != self.rel {
             self.rel = r;
             self.h().rel.store(r, Ordering::Release);
@@ -1271,6 +1292,20 @@ impl RenderOut {
     pub fn deepen_stands(&mut self) {
         self.extra_from = None;
         self.held_before = None;
+    }
+
+    /// The lead not released yet: all of it before the release clock starts (its first
+    /// content after a start or a cut), what of it is still owed after (`lead_to`). The
+    /// pump takes this much more of the player's content past the release, so the lead
+    /// is there at the clock's first tick, whole: filled only its target ahead of the
+    /// release (a tick and the lateness allowed, 240 frames), the 960-frame lead came in
+    /// over four ticks, and the rig's stand-in, whose first block read fell 2 ms after
+    /// the clock's start, found 480 frames of its 512 (a 32-frame zero run at the start)
+    pub fn lead_owed(&self) -> u64 {
+        match self.clock {
+            None => self.lead,
+            Some(_) => self.lead_to.map_or(0, |l| l.saturating_sub(self.rel)),
+        }
     }
 
     /// frames of a deepening not released yet (the player has not written them)
@@ -1815,6 +1850,94 @@ mod tests {
         assert_eq!((r.held, r.held_since, r.held_at, r.held_target), (Some(560.0), 7, 900_000_000, Some(558.0)));
     }
 
+    /// A renderer paced by its output (as on the box, and the rig's stand-in at its floor):
+    /// a block of 256 read each time its output is down to 128 frames, the output playing
+    /// 48 frames a millisecond; it reads 2 ms (96 frames) inside the release clock. The core
+    /// ticks every 1 ms, one tick 6 ms late (a 7 ms stand), at every phase against the
+    /// reads. Each read finds its whole block released: `rel` reaches the clock's value at
+    /// the next tick at worst (`set_release_ahead`, the tick and the lateness measured).
+    /// Released at the clock's value at the tick, the read inside the stand came up to
+    /// 224 frames short (on the rig: 2 frames short, a zero run in the programme)
+    #[test]
+    fn a_late_core_tick_never_leaves_a_renderer_paced_by_its_output_short() {
+        let (block, floor) = (256u64, 128u64);
+        for ahead in [7_000_000u64, 0] {
+            let mut worst_short = 0u64;
+            for phase in 0..200u64 {
+                let mut r = ro();
+                r.set_release_ahead(ahead);
+                r.write(&vec![0u8; 48000 * 4]);
+                let t0 = 1_000_000_000u64;
+                // the late tick: the one due at 100 ms + phase x 50 us comes 6 ms after it was due
+                let stand_from = t0 + 100_000_000 + phase * 50_000;
+                let (mut next_tick, mut t) = (t0, t0);
+                let (mut read, mut q, mut started) = (0u64, 0f64, false);
+                while t < t0 + 300_000_000 {
+                    if t >= next_tick {
+                        r.release(t);
+                        next_tick += 1_000_000;
+                        if next_tick > stand_from && next_tick <= stand_from + 1_000_000 {
+                            next_tick += 6_000_000;
+                        }
+                    }
+                    let rel = r.h().rel.load(Ordering::Acquire);
+                    if !started && rel >= block {
+                        // its first block at the release's first tick, its output starting
+                        started = true;
+                        (read, q) = (block, block as f64);
+                    } else if started {
+                        q -= 4.8;
+                        if q <= floor as f64 {
+                            worst_short = worst_short.max((read + block).saturating_sub(rel));
+                            read += block;
+                            q += block as f64;
+                        }
+                    }
+                    t += 100_000;
+                }
+            }
+            eprintln!("released {} ms past the tick: the worst read {worst_short} frames short", ahead / 1_000_000);
+            if ahead > 0 {
+                assert_eq!(worst_short, 0, "a read short by {worst_short} frames with the release reaching past the late tick");
+            } else {
+                // the old release (the clock's value at the tick): what the test is for
+                assert!(worst_short > 0, "the late tick never left a read short at the clock's value: the test does not reach it");
+            }
+        }
+    }
+
+    /// The engine's order each tick (vs.rs): the pump takes the player's content to its fill
+    /// target past the release, then the release moves. With the lead still owed in that
+    /// target (`lead_owed`), the clock's first tick releases the whole lead (480 frames
+    /// here), and a renderer's first block read any time after it finds it. Filled only the
+    /// target ahead of the release (240 frames, a tick and 4 ms allowed), the lead came in a
+    /// target a tick: a read in the first ticks found 240, then 480 (on the rig: 480 of the
+    /// stand-in's 512, a 32-frame zero run at the start)
+    #[test]
+    fn the_lead_is_there_whole_at_the_release_clocks_first_tick() {
+        let target = 240u64;
+        for with_lead in [true, false] {
+            let mut r = ro();
+            r.set_release_ahead(5_000_000);
+            let mut low = u64::MAX;
+            for tick in 0..10u64 {
+                // the player's content is all there: the pump fills to what it is asked
+                let fill = target + if with_lead { r.lead_owed() } else { 0 };
+                let want = r.released() + fill;
+                if want > r.core_w {
+                    r.write(&vec![0u8; (want - r.core_w) as usize * 4]);
+                }
+                r.release(1_000_000_000 + tick * 1_000_000);
+                low = low.min(r.h().rel.load(Ordering::Acquire));
+            }
+            if with_lead {
+                assert!(low >= 480, "the clock's first tick released {low} frames of its 480-frame lead");
+            } else {
+                assert_eq!(low, 240, "filled only its target ahead, the first tick released a target's worth");
+            }
+        }
+    }
+
     #[test]
     fn before_a_mapping_content_is_released_as_a_capture_clock_would() {
         let mut r = ro();
@@ -2069,6 +2192,53 @@ mod tests {
             map(&mut r, k(i), at(i) + (320.0 * npf) as u64, true);
             let x = r.heard_at(at(i) + (320.0 * npf) as u64).unwrap();
             assert!((x - k(i) as f64).abs() < 0.05, "sample {i}: heard {x}, {}", k(i));
+        }
+    }
+
+    /// A holder late past what its DMA holds: the renderer's mapping shows the run dry as the
+    /// time runs on past the last frame on the backend (0.69 ms, then 2 ms, then all 267
+    /// frames: on the rig, loaded), and the engine tells it as it shows (the count comes 4 ms
+    /// later, at its whole). Each sample moves the line by what it shows, none restarts the
+    /// fit as a new latency, the drift (30 ppm) is kept and the heard frame exact. Before, told
+    /// only at the count, the second sample (over `FIT_JUMP_NS`) restarted the fit, its drift
+    /// unknown, and the count was told against the new line: 1.95 frames off 3 s on.
+    /// Swept over where in the run dry each publish falls
+    #[test]
+    fn a_run_dry_told_as_it_shows_keeps_the_fit_and_its_drift() {
+        for phase in 0..8u64 {
+            let mut r = ro();
+            let npf = r.npf;
+            let step = 8_000_000u64;
+            let drift = -30e-6;
+            let at = |i: u64| 2_000_000_000 + i * step;
+            let k = |i: u64| ((i * step) as f64 / npf) as i64;
+            let t_of = |i: u64, shift: f64| (at(i) as f64 + (at(i) - at(0)) as f64 * drift + shift) as u64;
+            for i in 0..300 {
+                map(&mut r, k(i), t_of(i, 0.0), true);
+            }
+            let slope0 = r.fit.unwrap().slope;
+            let d0 = r.displacement_ns().unwrap();
+            // shown, then told, in pieces summing to 267 frames, the first `phase` frames apart
+            let total = 267.0 * npf;
+            let pieces = [0.69e6 + phase as f64 * npf, 1.4e6, total - 0.69e6 - phase as f64 * npf - 1.4e6];
+            let mut shown = 0.0;
+            for (j, p) in pieces.iter().enumerate() {
+                shown += p;
+                // told before the mapping is read (render_out_gaps before read_mapping)
+                r.output_gap(*p);
+                map(&mut r, k(300 + j as u64), t_of(300 + j as u64, shown), true);
+            }
+            for i in 303..700 {
+                let t = t_of(i, total);
+                map(&mut r, k(i), t, true);
+                let x = r.heard_at(t).unwrap();
+                assert!((x - k(i) as f64).abs() < 0.1, "phase {phase} sample {i}: heard {x}, {}", k(i));
+            }
+            let f = r.fit.unwrap();
+            assert!((f.slope - slope0).abs() < 2e-6, "phase {phase}: drift {} against {slope0}", f.slope);
+            // the displacement counts the gap whole, beside the drift's own
+            let moved = r.displacement_ns().unwrap() - d0 - drift * (at(699) - at(299)) as f64;
+            assert!((moved - total).abs() < npf, "phase {phase}: moved {moved}, the gap {total}");
         }
     }
 

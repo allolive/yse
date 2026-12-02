@@ -43,8 +43,15 @@ fn idle_virtual_sound_off_and_on_five_times_is_no_defect() {
     let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "1.5", "--script", "0.5:starve:9000"]].concat());
     std::thread::sleep(Duration::from_millis(1000));
     for k in 1..=5 {
-        // On, and Off (the renderer's bye) 0.7 s later; all within the 9 s the sink writes nothing
-        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "700"]);
+        // On, and Off (the renderer's bye) 0.7 s later; all within the 9 s the sink writes nothing.
+        // The renderer paced by its output as on the box: with Kodi's ring read empty it pumps
+        // its output whole blocks all the same (the read, then a block computed and written
+        // whenever the queue is under its set point, a starved one too). A renderer that writes only what it is given runs
+        // its own output dry under an idle player: its defect, said as the renderer's
+        // (`an_idle_player_starves_only_a_renderer_that_writes_only_its_input`). Since the On is
+        // make before break (engine/mbb.rs) the latency is measured within this 0.7 s, and such a
+        // stand-in starved its output after the landing
+        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "700", "--paced", "384", "--block", "512"]);
         wait_for(&rig, "core.log", "to the renderer", k, 5);
         wait_for(&rig, "core.log", "from the renderer: its next frame plays", k, 5);
         let _ = stub.wait();
@@ -57,4 +64,27 @@ fn idle_virtual_sound_off_and_on_five_times_is_no_defect() {
     eprintln!("idle VS Off/On x5: {said:#?}");
     assert_eq!(core.matches("from the renderer: its next frame plays").count(), 5, "five Offs landed on the backend: {core}");
     assert!(!holder.contains("DEFECT"), "the player's underrun taken for the engine's defect: {holder}");
+}
+
+/// The renderer's output starved by a renderer that writes only what it is given (not
+/// the box's renderer's way: it renders its blocks whole) under an idle player: the holder says it as the
+/// renderer's output empty, never as the engine's core late, and the player's own underrun
+/// stays the player's
+#[test]
+fn an_idle_player_starves_only_a_renderer_that_writes_only_its_input() {
+    let Some(mut rig) = Rig::new("idle_vs_unpaced", &fakes(), CORE).rt() else { return };
+    let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "1.5", "--script", "0.5:starve:9000"]].concat());
+    std::thread::sleep(Duration::from_millis(1000));
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "2000"]);
+    wait_for(&rig, "core.log", "to the renderer", 1, 5);
+    wait_for(&rig, "core.log", "from the renderer", 1, 8);
+    let _ = stub.wait();
+    assert!(c.wait().unwrap().success());
+    let holder = rig.read("holder.log");
+    rig.stop();
+    let renderer: Vec<&str> = holder.lines().filter(|l| l.contains("DEFECT") && l.contains("the renderer's output empty")).collect();
+    let other: Vec<&str> = holder.lines().filter(|l| l.contains("DEFECT") && !l.contains("the renderer's output empty")).collect();
+    eprintln!("idle, a renderer writing only its input: {} renderer starvation(s), other DEFECTs {other:#?}", renderer.len());
+    assert!(!renderer.is_empty(), "its starvation said: {holder}");
+    assert!(other.is_empty(), "said as the engine's: {other:#?}");
 }

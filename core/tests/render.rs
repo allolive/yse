@@ -102,9 +102,14 @@ fn heard_gaps(p: &Played) -> Vec<Gap> {
 /// An Off in the renderer's own format takes its backend over (make before break): no Off
 /// hole and no Off gap, the On's alone (Off 0)
 fn switch_gaps(tag: &str, inst: &[Instance], at: &[(u32, u64)], gaps: &[Gap]) -> (f64, f64) {
-    assert!(at.len() == gaps.len() && (1..=2).contains(&at.len()), "{tag}: {at:?} {gaps:?}");
+    assert!(at.len() == gaps.len() && at.len() <= 2, "{tag}: {at:?} {gaps:?}");
     for (h, g) in at.iter().zip(gaps) {
         assert!((h.1 as f64 - g.frames).abs() <= 2.0, "{tag}: hole {h:?} against its heard gap {g:?}");
+    }
+    if at.is_empty() {
+        // On and Off both make before break (engine/mbb.rs, the takeover): no gap at either
+        eprintln!("{tag}: On spliced and Off taken over: no gap");
+        return (0.0, 0.0);
     }
     if at.len() == 1 {
         let on = gaps[0];
@@ -233,7 +238,10 @@ fn virtual_sound_on_and_off_mid_stream_keep_the_timeline() {
     // takeover's instant. That told frame is exact to RENDER_EXACT_FRAMES against what the
     // renderer's output really played, so the content may step by at most one whole frame
     // there (measured: 0 in 2 of 4 runs, 1 in 2)
-    assert!(at.len() == 1 || (at.len() == 2 && at[1].1 <= 1), "the Off left a hole: {at:?}");
+    // and the On in the renderer's own format is make before break too (engine/mbb.rs): the
+    // player plays direct until the renderer's output carries it, then the splice, a step of a
+    // frame at most there as well
+    assert!(at.iter().all(|h| h.1 <= 1), "a switch left a hole: {at:?}");
     let at: Vec<(u32, u64)> = at.iter().copied().filter(|h| h.1 > 1).collect();
     // (and the heard-time step of that frame, none: under a frame, its content's step is not one)
     // (the takeover's instant stays one of the switches the samples across it are judged at)
@@ -263,12 +271,11 @@ fn virtual_sound_on_and_off_mid_stream_keep_the_timeline() {
 
 /// Virtual Sound On mid-stream with a renderer slow to say when it plays (the
 /// box, batch 2: 3.0 s from the renderer's first read to its latency measured).
-/// The switch holds the player's ring until the latency is measured, and
-/// tells the player its frames play from the switch on: with Kodi's 200 ms
-/// buffer every frame it wrote is told played 0.2 s later. The player is told
-/// the underrun then, as hardware would tell it, instead of waiting in its
-/// write for room until the measurement (on the box Kodi's write waited 3.5 s,
-/// its audio player timed out and resynchronised by -2268 ms)
+/// Before the make-before-break On the switch held the player's ring until the
+/// latency was measured (on the box Kodi's write waited 3.5 s, its audio player
+/// timed out and resynchronised by -2268 ms; later an underrun said instead).
+/// Now the player plays direct all that time (engine/mbb.rs): it writes on at
+/// its pace, no underrun, nothing held
 #[test]
 fn a_switch_to_a_renderer_slow_to_measure_never_holds_the_players_write() {
     let Some(mut rig) = Rig::new("render_slow_map", &fakes(), CORE).rt() else { return };
@@ -298,11 +305,10 @@ fn a_switch_to_a_renderer_slow_to_measure_never_holds_the_players_write() {
         log.xruns,
         core.lines().filter(|l| l.contains("renderer")).collect::<Vec<_>>().join("\n")
     );
-    assert!(core.contains("to the renderer ("), "{core}");
-    // the buffer (200 ms) told played, the wake, the recovery: never the
-    // 3 s the renderer took to say when it plays
+    assert!(core.contains("make before break"), "{core}");
+    // its writes at its own pace, never the 3 s the renderer took to say when it plays
     assert!(gap < 600_000_000, "a write waited {:.1} ms", gap as f64 / 1e6);
-    assert!(!log.xruns.is_empty(), "the hold ran past what the player wrote: its underrun is said");
+    assert!(log.xruns.is_empty(), "the player direct while the renderer is measured: no underrun: {:?}", log.xruns);
 }
 
 /// the raw instant a test saw `what` appear in a log (polled every 5 ms)
@@ -320,11 +326,6 @@ fn content_heard(p: &Played, from: u64, to: u64) -> u64 {
     p.runs.iter().map(|r| (r.2..r.2 + r.3).filter(|&g| p.time_of(g).is_some_and(|t| t >= from as f64 && t < to as f64)).count() as u64).sum()
 }
 
-/// A renderer that dies (no BYE) mid-stream. As today's Virtual
-/// Sound, the sound stops until it is back: the stream stays on the renderer
-/// route, its output's carrier held with digital silence, never the stream
-/// direct to the receiver; the player never stalls; when a renderer is back
-/// it takes the stream again
 /// an instant the stub stamped in its own log ("dies at <raw ns>", "attached
 /// at <raw ns>"): when it happened, not when the test read a log line about
 /// it (the core's log is written by a thread at normal priority, and the test
@@ -343,8 +344,12 @@ fn heard_while_gone(dir: &std::path::Path, played: &Played) -> (u64, u64) {
     (content_heard(played, died + 60_000_000, back), content_heard(played, back, u64::MAX))
 }
 
+/// A renderer that dies (no BYE) mid-stream. Never silence while the content can play
+/// (12-01): the stream goes direct at once, the dead output's backend taken over from
+/// its last frame, until a renderer is back, which takes it again make before break; the
+/// player never stalls
 #[test]
-fn a_renderer_that_dies_holds_the_carrier_silent_until_it_is_back() {
+fn a_renderer_that_dies_sends_the_stream_direct_until_it_is_back() {
     let Some(mut rig) = Rig::new("render_dies", &fakes(), CORE).rt() else { return };
     let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
@@ -365,13 +370,13 @@ fn a_renderer_that_dies_holds_the_carrier_silent_until_it_is_back() {
     let core = rig.read("core.log");
     let log = rig.client_log("c");
     rig.stop();
-    assert!(!core.contains("from the renderer"), "the stream was not handed to a backend: {core}");
+    assert!(core.contains("from the renderer"), "the stream went direct: {core}");
     assert!(!core.contains("renderer detached"), "{core}");
     let played = Played::new(&rig.output());
     let (during, after) = heard_while_gone(&rig.dir, &played);
     let stall = log.samples.windows(2).map(|w| (w[1].t1 - w[0].t2) as f64 / 1e6).fold(0.0, f64::max);
     eprintln!("renderer dies: content heard while it was gone {during}, after it was back {after}; the client's longest stall {stall:.1} ms");
-    assert_eq!(during, 0, "nothing of the stream heard while the renderer was gone");
+    assert!(during > 24_000, "the stream heard direct while the renderer was gone: {during}");
     assert!(after > 48_000, "it plays again once a renderer is back: {after}");
     assert!(stall < 200.0, "the player never stalled: {stall}");
     assert_eq!((log.write_errors, log.negative), (0, 0));
@@ -606,10 +611,10 @@ fn virtual_sound_off_with_a_cut_untaken_moves_the_stream_to_a_backend() {
             assert!(core.contains("from the renderer"), "{tag}: the stream went to a backend: {core}");
             assert!(after > 48_000, "{tag}: it plays after the flush: {after}");
         } else {
-            // lost (died, Virtual Sound still On): as today, silent on the
-            // renderer route until a renderer is back, the player running on
-            assert!(!core.contains("from the renderer"), "{tag}: {core}");
-            assert_eq!(after, 0, "{tag}: nothing direct while Virtual Sound is On");
+            // lost (died, Virtual Sound still On): direct until a renderer is back, never
+            // silence while the content can play
+            assert!(core.contains("from the renderer"), "{tag}: {core}");
+            assert!(after > 48_000, "{tag}: it plays direct after the flush: {after}");
         }
     }
 }

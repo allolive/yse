@@ -416,6 +416,35 @@ impl Output for BeOut {
     }
 }
 
+/// YSE_CORE_RELEASE_TRACE: every release of a renderer ring (the tick's instant, `rel`,
+/// what the player has written into the core ring, what the renderer has read). Off unless
+/// set; handed to a writer thread as `notify_trace` does (never a file write in the tick)
+pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
+    use std::io::Write;
+    type Tx = std::sync::mpsc::SyncSender<(u64, u64, u64, u64)>;
+    static Q: std::sync::OnceLock<Option<Tx>> = std::sync::OnceLock::new();
+    let q = Q.get_or_init(|| {
+        let path = std::env::var_os("YSE_CORE_RELEASE_TRACE")?;
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64, u64, u64)>(1 << 16);
+        std::thread::Builder::new()
+            .name("yse-trace".into())
+            .spawn(move || {
+                while let Ok((t, rel, w, r)) = rx.recv() {
+                    let _ = writeln!(f, "rel {t} {rel} w {w} r {r}");
+                    if rx.try_recv().is_err() {
+                        let _ = f.flush();
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    });
+    if let Some(tx) = q {
+        let _ = tx.try_send((now, rel, w, r));
+    }
+}
+
 /// YSE_CORE_NOTIFY_TRACE: every wakeup the core gives a writer (stream slot,
 /// instant before the write, rpos). Off unless set. The tick only hands the
 /// line to a writer thread (a bounded queue, never waiting, a full queue
@@ -661,6 +690,15 @@ struct Ctx {
     fill_wait_ns: u64,
     /// --trace-reads: what the last traced tick saw
     trace: ReadTrace,
+    /// the renderer's own output let go of its backend after its renderer left
+    /// (`let_render_out_go`): what it writes is read and not played
+    left: bool,
+    /// Virtual Sound On, make before break: the render ring while the player plays direct
+    pre: Option<mbb::Pre>,
+    /// the renderer's own output taken at a direct backend's clock until the splice
+    shadow: Option<mbb::Shadow>,
+    /// the renderer's output came in another format: this stream switches as before
+    no_mbb: bool,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -759,6 +797,11 @@ pub struct Engine {
     pub(crate) render_by_trim: Option<bool>,
     /// the renderer's own output seen off the engine since (render_correction)
     pub(crate) render_out_away: Option<u64>,
+    /// the backend a renderer's output stream was on when it went this tick (its process gone:
+    /// `fast_takeover` once the renderer is seen lost)
+    dead_out: Option<(usize, u64)>,
+    /// deepenings read with the renderer's messages in a stream's service (`render_out_drops`)
+    late_deepens: Vec<(usize, u32, u64)>,
     /// the driver's picture starts (verbose: the δ_drv diagnostic)
     pic: Option<crate::picprobe::Latest>,
     /// requests posted to the holder and not answered yet, per backend: the
@@ -783,9 +826,9 @@ pub struct Engine {
     holder_late0: u64,
     /// the lateness report said while streams played (one more at their end)
     lateness_told: bool,
-    /// the backend the renderer's own output plays on and its dry frames counted so far
-    /// (`render_out_gaps`)
-    render_dry: Option<(usize, u64)>,
+    /// the backend the renderer's own output plays on, its dry frames counted when it came,
+    /// and the run dry told since (counted and shown: `render_out_gaps`)
+    render_dry: Option<(usize, u64, f64)>,
     /// a re-probe of the card's channel maps in progress: never waited on
     map_probe: Option<MapProbe>,
     /// the page publish the last δ_drv was reported from
@@ -925,6 +968,8 @@ impl Engine {
             route_switched: false,
             render_by_trim: None,
             render_out_away: None,
+            dead_out: None,
+            late_deepens: Vec::new(),
             pic: None,
             posted: [None; MAX_BACKENDS],
             reap: Vec::new(),
@@ -1619,7 +1664,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default() },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false },
         );
     }
 
@@ -1639,6 +1684,11 @@ impl Engine {
                         && c.id == m.b as u32
                     {
                         let mut c = self.streams.remove(&(m.a as usize)).unwrap();
+                        // the renderer's own output gone (its process too if its renderer is
+                        // seen lost this tick: `fast_takeover`)
+                        if c.role == role::RENDER && c.soft.is_none() && !c.left && c.out.is_some() {
+                            self.dead_out = Some((self.slot(m.a as usize).backend.load(Ordering::Acquire) as usize, self.ticks));
+                        }
                         // closed soft-held: what was held never plays
                         c.vs_soft = false;
                         if c.soft.take().is_some()
@@ -1781,13 +1831,38 @@ impl Engine {
             if self.streams[&s].claim_asked {
                 return;
             }
-            // the renderer route needs no backend; any other a placed one
-            if !self.wants_render(s) {
+            // the renderer route needs no backend; any other a placed one. The renderer's own
+            // output while a player waits for it direct in its format: none either (it is taken
+            // at that player's clock, engine/mbb.rs); in another format the player switches as
+            // before and the output is placed
+            let mbb = if self.streams[&s].role == role::RENDER { self.shadow_for(s) } else { None };
+            if let Some(Err(p)) = mbb {
+                self.cancel_pre(p, "the renderer's output is in another format");
+                self.streams.get_mut(&p).unwrap().no_mbb = true;
+                self.to_render(p, now);
+            }
+            if !self.wants_render(s) && !matches!(mbb, Some(Ok(_))) {
                 let Some(i) = self.place(s) else { return };
                 self.trim_route(i);
             }
             self.slot(s).owner_req.store(1, Ordering::Release);
             self.streams.get_mut(&s).unwrap().claim_asked = true;
+            return;
+        }
+        if self.streams[&s].left {
+            return self.service_left(s);
+        }
+        if self.streams[&s].shadow.is_some() {
+            return self.service_shadow(s, now);
+        }
+        if self.streams[&s].role == role::RENDER
+            && self.streams[&s].pump.is_none()
+            && (self.slot(s).backend.load(Ordering::Acquire) as usize) >= MAX_BACKENDS
+            && let Some(Ok(p)) = self.shadow_for(s)
+        {
+            return self.start_shadow(s, p, now);
+        }
+        if self.streams[&s].role == role::RENDER && (self.render_out_drops(s) || self.render_out_ends(s)) {
             return;
         }
         if self.streams[&s].pump.is_none() {
@@ -1803,6 +1878,9 @@ impl Engine {
             }
         }
         self.reconcile(s, now);
+        if self.streams[&s].pre.is_some() && self.service_pre(s, now) {
+            return;
+        }
         if self.streams[&s].rout.is_some() {
             return self.service_render(s, now);
         }
@@ -2285,29 +2363,56 @@ impl Engine {
         }
     }
 
-    /// The holder's silence fill under the renderer's own output (its DMA ran dry under it,
-    /// `dry_frames` of its backend): every frame the renderer plays after it is heard that much
-    /// later, so each renderer route's mapping steps by it, told to their fits as a step
-    /// (`RenderOut::output_gap`) the moment the count moves
+    /// The holder's silence fill under the renderer's own output (its DMA ran dry under it):
+    /// every frame the renderer plays after it is heard that much later, so each renderer
+    /// route's mapping steps by it, told to their fits as a step (`RenderOut::output_gap`).
+    /// Told as it shows in the mapping, not when the holder counts it: a holder late past what
+    /// its DMA holds leaves the timeline it published running past `x_end` (the last frame on
+    /// the backend), where the renderer's told delay stands still while the time runs on, so
+    /// its mapping moves by the run dry before the holder wakes to count it (`dry_frames`).
+    /// On the rig, a holder tick 9 ms late (loaded): 0.69 ms shown, then more than
+    /// `FIT_JUMP_NS`, then 4 ms later the count (267 frames); the fit had taken the first as
+    /// a sample and restarted on the second as a new latency, its drift lost and the count
+    /// told against the new line, and the told delay was 1.95 frames off 3 s later. What is
+    /// told is the count since the renderer's output came, plus the run dry the timeline shows
+    /// now (its driver point past `x_end` at the nominal rate); a count that turns out under
+    /// what was shown is told back (the told gap signed). Called at the tick's start and again
+    /// right before each read of a mapping, so what is told is never behind what it shows
     fn render_out_gaps(&mut self) {
-        let Some((i, rate)) = self.streams.values().find(|c| c.role == role::RENDER).and_then(|c| c.out.as_ref()).map(|o| {
+        let Some((i, st)) = self.streams.values().find(|c| c.role == role::RENDER).and_then(|c| c.out.as_ref().map(|o| (o, c.st))).map(|(o, st)| {
             let base = unsafe { std::ptr::addr_of!((*self.sess).be) } as usize;
-            ((o.be as usize - base) / std::mem::size_of::<Backend>(), o.rate)
+            ((o.be as usize - base) / std::mem::size_of::<Backend>(), st)
         }) else {
             self.render_dry = None;
             return;
         };
         let frames = unsafe { (*self.sess).dry_frames[i].load(Ordering::Acquire) };
-        let last = self.render_dry.replace((i, frames));
-        let Some((_, before)) = last.filter(|l| l.0 == i) else { return };
-        if frames > before && rate > 0 {
-            let ns = (frames - before) as f64 * 1e9 / rate as f64;
+        let showing = crate::timeline::Snapshot::read(unsafe { &*st }).map_or(0.0, |t| Self::dry_showing(&t, now_raw_ns()));
+        let Some((_, base, told)) = self.render_dry.filter(|l| l.0 == i) else {
+            // what ran dry before is in the mapping the fits already have
+            self.render_dry = Some((i, frames, showing));
+            return;
+        };
+        let shown = frames.saturating_sub(base) as f64 + showing;
+        self.render_dry = Some((i, base, shown));
+        let d = shown - told;
+        if d != 0.0 {
             for c in self.streams.values_mut() {
                 if let Some(ro) = c.rout.as_mut() {
-                    ro.output_gap(ns);
+                    ro.output_gap(d * ro.npf);
                 }
             }
         }
+    }
+
+    /// The run dry a timeline shows at `t`, frames: its driver point at the nominal rate past
+    /// `x_end` (the last frame on the backend: past it only the hardware's silence fill plays),
+    /// which the holder has not counted yet (counting it, it publishes the timeline again)
+    fn dry_showing(t: &crate::timeline::Snapshot, now: u64) -> f64 {
+        if !t.running || t.ns_per_frame <= 0.0 || t.x_end == i64::MAX || now <= t.t0_ns {
+            return 0.0;
+        }
+        (t.x0 as f64 + (now - t.t0_ns) as f64 / t.ns_per_frame - t.x_end as f64).max(0.0)
     }
 
     /// the backend the renderer's own output (role RENDER) plays on, and
@@ -2771,24 +2876,20 @@ impl Engine {
             self.beat();
             self.messages()?;
             let mut deepens = Vec::new();
-            if let Some(r) = self.renderer.as_mut() {
-                // attach and detach act through each stream's reconciliation;
-                // a lost renderer's rings run on, and go to it when it is back
-                for ev in r.poll() {
-                    match ev {
-                        crate::render::Event::Lost => {
-                            for c in self.streams.values_mut() {
-                                if let Some(ro) = c.rout.as_mut() {
-                                    ro.orphan = true;
-                                }
-                            }
-                        }
-                        crate::render::Event::Returned => self.render_returned(),
-                        crate::render::Event::Deepen { slot, id, frames } => deepens.push((slot as usize, id, frames)),
-                        _ => {}
-                    }
+            deepens.extend(self.renderer_events());
+            // a renderer gone with its output (its BYE and its close together, or killed): its
+            // players' streams take the output's backend over now, from its last committed
+            // frame, not a placement later (its BYE or its socket's end seen within two ticks of
+            // its stream's, or the output closed for itself: a reopen)
+            if let Some((i, t)) = self.dead_out {
+                if self.renderer_gone() {
+                    self.dead_out = None;
+                    self.fast_takeover(i, now);
+                } else if self.ticks > t + 2 {
+                    self.dead_out = None;
                 }
             }
+            deepens.append(&mut self.late_deepens);
             for (s, id, frames) in deepens {
                 self.vs_deepen(s, id, frames);
             }
@@ -2862,6 +2963,19 @@ impl Pump {
 mod tests {
     use super::*;
 
+    /// The run dry a timeline shows before the holder counts it: none while its driver point
+    /// is short of `x_end`, then the frames its nominal rate has run past it; none on a
+    /// timeline that stands or has no end
+    #[test]
+    fn a_timeline_past_its_last_frame_on_the_backend_shows_the_run_dry() {
+        let t = crate::timeline::Snapshot { running: true, x0: 1000, t0_ns: 1_000_000_000, ns_per_frame: 1e9 / 48000.0, x_end: 1480, ..Default::default() };
+        assert_eq!(Engine::dry_showing(&t, 1_000_000_000), 0.0);
+        assert_eq!(Engine::dry_showing(&t, 1_010_000_000), 0.0, "10 ms: 480 frames, at x_end");
+        assert!((Engine::dry_showing(&t, 1_014_000_000) - 192.0).abs() < 1e-6, "4 ms past it");
+        assert_eq!(Engine::dry_showing(&crate::timeline::Snapshot { running: false, ..t }, 1_014_000_000), 0.0);
+        assert_eq!(Engine::dry_showing(&crate::timeline::Snapshot { x_end: i64::MAX, ..t }, 1_014_000_000), 0.0);
+    }
+
     /// A pointer sequence left odd (a holder killed between
     /// its two increments) never holds the core: the fill comes back, from
     /// the last consistent reading
@@ -2881,6 +2995,7 @@ mod tests {
 }
 
 // the renderer route (Virtual Sound): after the macros above, which it uses
+mod mbb;
 mod vs;
 mod vscaps;
 pub(crate) mod vshold;

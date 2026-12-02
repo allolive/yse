@@ -2085,6 +2085,12 @@ static void be_service(int i)
 				 * each, idle VS Offs among them); said once per run, its frames at its end */
 				atomic_fetch_add(&S->dry_frames[i], (uint64_t)f);
 				int role = ring_empty_role(i);
+				/* a player's own underrun runs until its frames are copied again ("writes
+				 * again"): a forward in the tick its first frames came, before the core took
+				 * them, is the end of that underrun, not the core late (the rig: a 1-frame
+				 * DEFECT as an idle player wrote again after 9 s of nothing, 1 run in 4) */
+				if (role < 0 && h->player_dry)
+					role = YSE_ROLE_PLAYER;
 				if (role == YSE_ROLE_PLAYER) {
 					if (!h->player_dry)
 						LOG("backend %d: the player writes nothing under its running stream: the hardware's silence fill plays until it does (its underrun, no engine defect)", i);

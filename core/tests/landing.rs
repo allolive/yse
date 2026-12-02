@@ -636,7 +636,9 @@ fn delta_prev_is_kept_across_a_reboot_in_its_file() {
     let (n, worst) = h_late(&played, &log, 1, 25e-3 * 48000.0);
     eprintln!("after the reboot: {n} samples, worst |told - true + H| {worst:.3} frames");
     assert!(n > 10);
-    assert!(worst < 1.0, "{worst}");
+    // (failed twice by exactly H, 1200.4 frames, their rigs not kept: what it landed with said)
+    let said: Vec<&str> = text.lines().filter(|l| l.contains("δ_prev") || l.contains("landed with") || l.contains("settled at")).collect();
+    assert!(worst < 1.0, "{worst}: {said:#?}");
     // a file of another version: ignored
     std::fs::write(&file, "yse-delta-prev 0\n7 1e9\n").unwrap();
     let Some(mut rig) = Rig::new("delta_file_3", &fakes(), &core).rt() else { return };

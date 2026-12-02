@@ -11,6 +11,7 @@
  *   yse-render-stub --sock @S --out PCM [--lead-ms N] [--declared-ms N]
  *                   [--codecs MASK] [--offset-ms N] [--bye-after-ms N]
  *                   [--die-after-ms N] [--freeze-after-ms N] [--log FILE]
+ *                   [--linger-ms N] [--quit-after-ms N]
  *                   [--no-pause] [--follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N]
  *
@@ -151,6 +152,8 @@ struct ring {
 	uint64_t next_read;
 	/* this second's numbers, and all of them */
 	uint64_t sec_at, s_writes, s_conc, s_under, s_starve, s_topup, s_reads;
+	/* the written count a starve last read all of (said once for each) */
+	uint64_t end_w;
 	int64_t s_qsum, s_qlow, s_qtop;
 	uint64_t t_conc, t_under, t_starve, t_topup, t_reads, t_writes;
 	/* the latency told: this second's reads, the last ten seconds' means */
@@ -491,6 +494,13 @@ static void cap_pace(struct ring *g, uint64_t n)
 		if (have < (uint64_t)cap_b) {
 			g->s_starve++;
 			g->t_starve++;
+			uint64_t w = atomic_load_explicit(&g->h->w, memory_order_acquire);
+			if (g->r >= w && g->end_w != w) {
+				/* all that was written read: the player late, or its stream's end (nothing
+				 * written after it: the capture seconds' w says which) */
+				g->end_w = w;
+				LOG("capture: all written read at %llu: w %llu", (unsigned long long)now_raw(), (unsigned long long)w);
+			}
 			/* routed, the block's input is the player's: silence padded into it is a gap
 			 * (before, an idle top-up's blocks are all silence) */
 			if (g->routed)
@@ -601,10 +611,10 @@ static void cap_pass(struct ring *g)
 	}
 	if (now >= g->sec_at + 1000000000ull) {
 		if (g->s_writes)
-			LOG("capture second: writes %llu q mean %lld low %lld top %lld concealed %llu underruns %llu starves %llu topups %llu reads %llu told %.3f ms at %llu",
+			LOG("capture second: writes %llu q mean %lld low %lld top %lld concealed %llu underruns %llu starves %llu topups %llu reads %llu told %.3f ms w %llu at %llu",
 			    (unsigned long long)g->s_writes, (long long)(g->s_qsum / (int64_t)g->s_writes), (long long)g->s_qlow, (long long)g->s_qtop,
 			    (unsigned long long)g->s_conc, (unsigned long long)g->s_under, (unsigned long long)g->s_starve, (unsigned long long)g->s_topup,
-			    (unsigned long long)g->s_reads, g->told / 1e6, (unsigned long long)now);
+			    (unsigned long long)g->s_reads, g->told / 1e6, (unsigned long long)atomic_load_explicit(&h->w, memory_order_acquire), (unsigned long long)now);
 		/* the latency told: the mean of the last ten seconds' (as the renderer's) */
 		if (g->lat_n) {
 			g->lat_means[g->lat_k % 10] = g->lat_sum / g->lat_n;
@@ -812,7 +822,8 @@ static void pass(struct ring *g)
 			/* the input short: what there is, then silence (the renderer's starve
 			 * pads its block): the output's pace is never the input's */
 			uint64_t have = rel - g->r < (uint64_t)paced_b ? rel - g->r : (uint64_t)paced_b;
-			uint64_t left = have;
+			uint64_t left = have, r_at = g->r, t_at = now_raw();
+			uint64_t rel_at = trace_writes ? atomic_load_explicit(&h->rel, memory_order_acquire) : 0;
 			while (left) {
 				uint64_t pos = g->r % h->ring_frames, n = left;
 				if (n > h->ring_frames - pos)
@@ -867,7 +878,8 @@ static void pass(struct ring *g)
 				after_cut = 0;
 			}
 			if (trace_writes)
-				LOG("wrote %ld at %llu delay %ld starves %llu", paced_b, (unsigned long long)now_raw(), (long)q, (unsigned long long)g->starves);
+				LOG("wrote %ld at %llu delay %ld starves %llu r %llu have %llu rel %llu rel_now %llu t_now %ld", paced_b, (unsigned long long)t_at, (long)q,
+				    (unsigned long long)g->starves, (unsigned long long)r_at, (unsigned long long)have, (unsigned long long)rel, (unsigned long long)rel_at, t_now);
 		}
 		rel = g->r;
 	}
@@ -967,6 +979,7 @@ int main(int argc, char **argv)
 	trace_writes = getenv("YSE_STUB_TRACE") != NULL;
 	const char *sock_path = NULL, *log_path = NULL;
 	double lead_ms = 10, declared_ms = 20, offset_ms = 0;
+	long linger_ms = 0, quit_after = -1;
 	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0;
 	double declare_ms = 0;
 	unsigned codecs = 0;
@@ -1001,6 +1014,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--offset-ms")) offset_ms = atof(v);
 		else if (!strcmp(a, "--codecs")) codecs = strtoul(v, NULL, 0);
 		else if (!strcmp(a, "--bye-after-ms")) bye_after = atol(v);
+		else if (!strcmp(a, "--linger-ms")) linger_ms = atol(v);
+		else if (!strcmp(a, "--quit-after-ms")) quit_after = atol(v);
 		else if (!strcmp(a, "--die-after-ms")) die_after = atol(v);
 		else if (!strcmp(a, "--freeze-after-ms")) freeze_after = atol(v);
 		else if (!strcmp(a, "--gap-at-ms")) gap_at = atol(v);
@@ -1111,10 +1126,28 @@ int main(int argc, char **argv)
 			LOG("dies at %llu", (unsigned long long)now_raw());
 			_exit(3);
 		}
+		/* --quit-after-ms T: as a renderer stopping before its BYE was sent first (SIGTERM):
+		 * it stops writing, its output left open and running --linger-ms (its player torn
+		 * down before its PCM closes), then closes it and exits with no BYE (the socket goes) */
+		if (quit_after >= 0 && (long)ms >= quit_after) {
+			LOG("quits at %llu", (unsigned long long)now_raw());
+			if (linger_ms > 0)
+				usleep((useconds_t)linger_ms * 1000);
+			for (int s = 0; s < YSE_MAX_STREAMS; s++)
+				if (rings[s].out)
+					snd_pcm_close(rings[s].out);
+			LOG("closed at %llu", (unsigned long long)now_raw());
+			_exit(0);
+		}
 		if (bye_after >= 0 && (long)ms >= bye_after) {
 			struct yse_rmsg b = { .type = YSE_RMSG_BYE, .proto = YSE_PROTO };
 			send(sock, &b, sizeof(b), MSG_NOSIGNAL);
 			LOG("bye at %llu", (unsigned long long)now_raw());
+			/* --linger-ms N: as a renderer after its BYE: it writes nothing more and its output
+			 * stays open and running N ms (its fade heard, its player torn down before its PCM
+			 * closes) */
+			if (linger_ms > 0)
+				usleep((useconds_t)linger_ms * 1000);
 			for (int s = 0; s < YSE_MAX_STREAMS; s++)
 				if (rings[s].out)
 					snd_pcm_close(rings[s].out);

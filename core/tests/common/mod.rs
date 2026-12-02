@@ -819,9 +819,11 @@ impl Drop for Rig {
         // a failed test keeps its rig (logs, client log, what the fakes
         // played) beside the next run's, which starts by clearing its own:
         // a failure is never lost to a re-run
-        if std::thread::panicking() {
+        // YSE_RIG_KEEP: a passing one too (`.kept-<time>`), its traces read after
+        let keep = std::env::var_os("YSE_RIG_KEEP").is_some();
+        if std::thread::panicking() || keep {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
-            let kept = rig_base().join(format!("{}.failed-{t}", self.test));
+            let kept = rig_base().join(format!("{}.{}-{t}", self.test, if std::thread::panicking() { "failed" } else { "kept" }));
             let _ = fs::rename(&self.dir, &kept);
             eprintln!("rig kept: {}", kept.display());
         }

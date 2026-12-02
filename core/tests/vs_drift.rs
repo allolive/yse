@@ -36,15 +36,17 @@ fn wait_for(rig: &Rig, file: &str, what: &str, n: usize, secs: u64) {
 
 /// (heard at, lead) every 100 ms of content: when the frame was heard less
 /// its index at the nominal rate, ns (an offset of its own: what matters is
-/// how it moves)
-fn leads(p: &Played) -> Vec<(f64, f64)> {
+/// how it moves), less `fill`'s silence fill played before it ((began at, frames):
+/// none, or the runs dry `out_dry` found)
+fn leads(p: &Played, fill: &[(f64, u64)]) -> Vec<(f64, f64)> {
     let npf = 1e9 / 48000.0;
     let mut v = Vec::new();
     for r in &p.runs {
         let mut i = 0u64;
         while i < r.3 {
             if let Some(t) = p.time_of(r.2 + i) {
-                v.push((t, t - (r.1 as f64 + i as f64) * npf));
+                let before: u64 = fill.iter().filter(|f| f.0 < t).map(|f| f.1).sum();
+                v.push((t, t - (r.1 as f64 + i as f64) * npf - before as f64 * npf));
             }
             i += 4800;
         }
@@ -72,11 +74,27 @@ struct Run {
     /// content frames left out and said twice (the stub's resampler)
     lost: u64,
     dup: u64,
+    /// the runs dry under the renderer's output (the fake's silence fill: began at, frames)
+    dry: Vec<(f64, u64)>,
 }
 
-fn run(tag: &str, ppm: f64, follow: bool) -> Option<Run> {
+/// The runs dry under the renderer's output, as the fake played them: (began at, frames).
+/// A core or holder tick later than the engine's lead (the rig's scheduler under load, 15 ms)
+/// plays the hardware's silence fill there; every frame after it is heard that much later
+fn out_dry(out: &[Instance]) -> Vec<(f64, u64)> {
+    out.iter().filter(|i| i.fake == "yfake_a").flat_map(|i| i.under.iter().map(move |&(k, n)| (i.time_of(k), n))).collect()
+}
+
+/// `fill_out`: the lead with the runs dry taken out (a renderer that ignores the rate: its
+/// drift alone; one that follows it walks a run dry out, which is its lead's move)
+fn run(tag: &str, ppm: f64, follow: bool, fill_out: bool) -> Option<Run> {
+    run_holder_env(tag, ppm, follow, fill_out, &[])
+}
+
+/// `run`, the holder given `env` (the late shim)
+fn run_holder_env(tag: &str, ppm: f64, follow: bool, fill_out: bool, env: &[(&str, &str)]) -> Option<Run> {
     let fakes = [Fake { name: "yfake_a", ppm, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }];
-    let mut rig = Rig::new(tag, &fakes, CORE).rt()?;
+    let mut rig = Rig::new_with_holder_env(tag, &fakes, CORE, env).rt()?;
     let mut args = vec!["--lead-ms", "10", "--declared-ms", "20"];
     if follow {
         args.push("--follow-rate");
@@ -92,8 +110,10 @@ fn run(tag: &str, ppm: f64, follow: bool) -> Option<Run> {
     let core = rig.read("core.log");
     assert!(core.contains("on the renderer route"), "{core}");
     rig.stop();
-    let played = Played::new(&rig.output());
-    let v = leads(&played);
+    let out = rig.output();
+    let played = Played::new(&out);
+    let dry = out_dry(&out);
+    let v = leads(&played, if fill_out { &dry } else { &[] });
     assert!(v.len() > 100, "{}", v.len());
     let t0 = v[0].0;
     // the lead at the landing: the content's first second heard on the renderer
@@ -118,7 +138,11 @@ fn run(tag: &str, ppm: f64, follow: bool) -> Option<Run> {
     eprintln!("{tag}: the first 5 s: {early}");
     let lead_line = late.iter().step_by(late.len() / 8 + 1).map(|x| format!("{:.0}s {:+.3}", (x.0 - t0) / 1e9, (x.1 - l0) / 1e6)).collect::<Vec<_>>().join(", ");
     eprintln!("{tag}: output {ppm:+.0} ppm, rate followed {follow}: the lead from the landing (ms) {lead_line}; slope {slope:+.2} ppm, worst {worst_ms:.3} ms; content left out {lost}, said twice {dup}\n  core: {report}");
-    Some(Run { slope, worst_ms, report, lost, dup })
+    // (the silence fill after its last frame is the stream's end)
+    let t_end = v.last().map_or(0.0, |x| x.0);
+    let dry: Vec<(f64, u64)> = dry.into_iter().filter(|d| d.0 < t_end).collect();
+    eprintln!("{tag}: run dry under the output while it played {dry:?}");
+    Some(Run { slope, worst_ms, report, lost, dup, dry })
 }
 
 /// An output 30 ppm fast and one 40 ppm slow: the renderer's rate holds the
@@ -128,7 +152,7 @@ fn run(tag: &str, ppm: f64, follow: bool) -> Option<Run> {
 #[test]
 fn the_renderers_rate_holds_a_drifting_output_on_the_picture() {
     for (tag, ppm) in [("vs_drift_fast", 30.0), ("vs_drift_slow", -40.0)] {
-        let Some(r) = run(tag, ppm, true) else { return };
+        let Some(r) = run(tag, ppm, true, false) else { return };
         assert!(r.worst_ms <= DEADBAND_MS + HEARD_EXACT_MS, "{tag}: {} ms", r.worst_ms);
         assert!(r.slope.abs() < 3.0, "{tag}: {} ppm", r.slope);
         assert!(r.report.contains("by the renderer's rate"), "{tag}: {}", r.report);
@@ -140,11 +164,29 @@ fn the_renderers_rate_holds_a_drifting_output_on_the_picture() {
 }
 
 /// Without it (a renderer that does not play the rate) the lead walks off at
-/// the output's drift: what the fix takes out
+/// the output's drift: what the fix takes out. Its drift is the lead's slope with the runs dry
+/// under the output taken out: a core or holder tick later than the lead (the rig's scheduler
+/// under load) plays silence fill there, which moves every later frame by its length, and a
+/// renderer that ignores the rate never walks it back (a full suite on an idle rig: the lead
+/// up 2.8 ms between 21 and 32 s, its slope +43.76 ppm, its rig not kept; a core tick made
+/// 15 ms late at 27 s: 297 frames run dry, the lead up 6.0 ms, +130.19 ppm)
 #[test]
 fn a_renderer_that_ignores_the_rate_drifts_off_the_picture() {
-    let Some(r) = run("vs_drift_ignored", 30.0, false) else { return };
+    let Some(r) = run("vs_drift_ignored", 30.0, false, true) else { return };
     assert!((r.slope.abs() - 30.0).abs() < 3.0, "{} ppm", r.slope);
     assert!(r.worst_ms > 1.0, "{} ms", r.worst_ms);
+    assert_eq!((r.lost, r.dup), (0, 0));
+}
+
+/// The same through a run dry made at a known instant: the holder woken 15 ms late once, some
+/// 20 s in. The fake plays silence fill under the renderer's output, every later frame heard
+/// that much later; less it, the lead's slope is the output's drift alone, as without it
+#[test]
+fn a_renderer_that_ignores_the_rate_drifts_by_its_clock_alone_through_a_run_dry() {
+    let shim = build_dir().join("late_shim.so").display().to_string();
+    let env = [("LD_PRELOAD", shim.as_str()), ("YSE_LATE_HOLDER_TICK_US", "15000"), ("YSE_LATE_HOLDER_TICK_EVERY", "25000"), ("YSE_LATE_HOLDER_TICK_UNTIL", "25000")];
+    let Some(r) = run_holder_env("vs_drift_ignored_dry", 30.0, false, true, &env) else { return };
+    assert!(r.dry.iter().map(|d| d.1).sum::<u64>() > 48, "no run dry: {:?}", r.dry);
+    assert!((r.slope.abs() - 30.0).abs() < 3.0, "{} ppm", r.slope);
     assert_eq!((r.lost, r.dup), (0, 0));
 }

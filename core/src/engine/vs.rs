@@ -29,8 +29,8 @@ use crate::render::{self, RenderOut};
 /// tick thread, so no publish of its own is in flight then; the core publishes from that
 /// acknowledgement on, never from a time guessed (Y10: 5 ms, which a holder preempted mid-write
 /// for longer under load outlasted, the two writers' sequences interleaved)
-const CORE_TL_ASKED: u32 = 1;
-const CORE_TL_OWNED: u32 = 2;
+pub(super) const CORE_TL_ASKED: u32 = 1;
+pub(super) const CORE_TL_OWNED: u32 = 2;
 /// the renderer's own output off the engine this long (its backend reopened
 /// meanwhile) before its clock is taken for one the trim does not reach
 const RENDER_OUT_AWAY_NS: u64 = 2_000_000_000;
@@ -40,7 +40,9 @@ impl Engine {
     pub(super) fn wants_render(&self, s: usize) -> bool {
         let (Some(r), Some(c)) = (self.renderer.as_ref(), self.streams.get(&s)) else { return false };
         let f = c.format();
-        c.role == role::PLAYER && r.renders(f.iec, f.codec)
+        // a lost renderer (its socket gone without a BYE: it died) renders nothing: the stream
+        // plays direct until a renderer is back, never silence while its content can play
+        c.role == role::PLAYER && !r.lost && r.renders(f.iec, f.codec)
     }
 
     /// the pump's codec for a format (the plugin's codec, else the PCM layout's)
@@ -50,7 +52,7 @@ impl Engine {
 
     /// the stream's render ring, made off the tick (`RingMaker`): None until it is there (the
     /// callers, `start_render` and `to_render`, come again each tick), or when it failed
-    fn new_render(&mut self, s: usize) -> Option<RenderOut> {
+    pub(super) fn new_render(&mut self, s: usize) -> Option<RenderOut> {
         let r = self.renderer.as_ref()?;
         let c = self.streams.get(&s)?;
         let mut f = c.format();
@@ -182,6 +184,27 @@ impl Engine {
         // the PCM the stream goes to still carries another stream (the
         // renderer's output, closing): one PCM opens once on the box, so wait
         let Some(class) = self.route_for(&self.streams[&s], None) else { return false };
+        // The renderer gone (its BYE), its output still on the PCM this stream goes to and in
+        // this stream's own format: let go of now, make before break. Waiting for its stream to
+        // close left it running with nothing written while the renderer tore down (its
+        // fade heard, then its player dropped before its PCM closed), the DMA dry under it:
+        // 43 to 53 DEFECTs of 64 frames, 57 to 71 ms of the hardware's silence fill, at every
+        // Off and restart on the box (12-01). Let go, what it committed plays, and this stream's
+        // content follows it in the same DMA at the instant the renderer route told (`off_land`)
+        if self.renderer_gone() {
+            let key = (class.pcm.clone(), class.format, class.rate, class.channels, class.codec, class.iec as u32);
+            let chmap = self.stream_chmap(self.streams[&s].st, self.streams[&s].role);
+            for i in 0..MAX_BACKENDS {
+                if !matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING) || name_str(&rd!(self.be(i), pcm)) != class.pcm {
+                    continue;
+                }
+                let Some(k) = self.carriers(i).filter(|&k| k != s) else { continue };
+                let out = self.streams.get(&k).is_some_and(|c| c.role == role::RENDER && c.out.is_some() && !c.left);
+                if out && self.class_of(i) == key && (class.iec || (rd!(self.be(i), chmap_n) == chmap.0 && rd!(self.be(i), chmap) == chmap.1)) {
+                    self.let_render_out_go(k, false, "the player's stream takes its backend over");
+                }
+            }
+        }
         if (0..MAX_BACKENDS).any(|i| {
             matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING)
                 && name_str(&rd!(self.be(i), pcm)) == class.pcm
@@ -232,6 +255,7 @@ impl Engine {
         let ro = c.rout.as_mut().unwrap();
         ro.off_hold = true;
         ro.takeover = kept == Some(i);
+        c.no_mbb = false;
         log!("stream {s}: to backend {i} from the renderer: fed silence until it runs");
         let _ = now;
         true
@@ -363,6 +387,197 @@ impl Engine {
         );
     }
 
+    /// The renderer's output stream gone with its renderer (killed: its socket gone too; or its
+    /// BYE and its close together, the close seen first): a player's stream on its route takes
+    /// the output's backend over in this tick, as `to_backend` and `off_land` do at an Off,
+    /// without waiting a tick for the holder's ASSIGN. Waiting, the output's DMA ran out first:
+    /// 38 to 46 frames of the carrier's silence heard on the rig, the content stepping as much. Its first frame goes right after the output's last
+    /// committed one, at the instant the renderer route told
+    pub(super) fn fast_takeover(&mut self, i: usize, now: u64) {
+        if i >= MAX_BACKENDS || !matches!(self.hstate(i), bstate::RUNNING) || self.carriers(i).is_some() || self.busy(i) {
+            return;
+        }
+        let key = self.class_of(i);
+        let mut slots = [usize::MAX; MAX_STREAMS];
+        let mut n = 0;
+        for (&s, c) in &self.streams {
+            if c.rout.is_some() && c.out.is_none() && c.pump.is_some() && c.switching.is_none() && c.placing.is_none() && n < MAX_STREAMS {
+                slots[n] = s;
+                n += 1;
+            }
+        }
+        for &s in &slots[..n] {
+            let Some(class) = self.route_for(&self.streams[&s], None) else { continue };
+            let chmap = self.stream_chmap(self.streams[&s].st, self.streams[&s].role);
+            let be = self.be(i);
+            if (class.pcm.clone(), class.format, class.rate, class.channels, class.codec, class.iec as u32) != key
+                || !(class.iec || (rd!(be, chmap_n) == chmap.0 && rd!(be, chmap) == chmap.1))
+                || self.carriers(i).is_some()
+            {
+                continue;
+            }
+            // no ASSIGN: the holder's answer to one marks what its DMA holds as the stream's end
+            // (appl_core_end), the carrier's pads written since the output went with it, and
+            // they played before this stream's first frame (36 frames on the rig, 1 run in 3).
+            // Its frames follow the output's last core frame, the pads past it cut
+            wr!(be, s as u32, stream_slot);
+            wr!(be, u32::MAX, prev_backend);
+            self.slot(s).backend.store(i as u32, Ordering::Release);
+            self.route_switched = true;
+            self.trim_route(i);
+            let c = self.streams.get_mut(&s).unwrap();
+            let fb = rd!(c.st, frame_bytes) as usize;
+            let mut out = BeOut::new(self.sess_map.ptr, be, fb);
+            let pump = c.pump.as_ref().unwrap();
+            crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None);
+            c.out = Some(out);
+            let ro = c.rout.as_mut().unwrap();
+            ro.off_hold = true;
+            ro.takeover = true;
+            c.no_mbb = false;
+            log!("stream {s}: to backend {i} from the renderer, gone with its output: taken over at once");
+            self.off_land(s, now);
+            break;
+        }
+    }
+
+    /// the renderer's messages, acted on; the deepenings asked returned
+    pub(super) fn renderer_events(&mut self) -> Vec<(usize, u32, u64)> {
+        let mut deepens = Vec::new();
+        let Some(r) = self.renderer.as_mut() else { return deepens };
+        // attach and detach act through each stream's reconciliation
+        for ev in r.poll() {
+            match ev {
+                crate::render::Event::Lost => {
+                    for c in self.streams.values_mut() {
+                        if let Some(ro) = c.rout.as_mut() {
+                            ro.orphan = true;
+                        }
+                    }
+                }
+                crate::render::Event::Returned => self.render_returned(),
+                crate::render::Event::Attached => self.render_outs_back(),
+                crate::render::Event::Deepen { slot, id, frames } => deepens.push((slot as usize, id, frames)),
+                _ => {}
+            }
+        }
+        deepens
+    }
+
+    /// The renderer's output dropped (its PCM closed) with its renderer's BYE sent: let go, not
+    /// cut. A drop cuts what the DMA holds past the driver point, as hardware's does; after a
+    /// BYE that is the renderer's last output, which the player's stream continues in the same
+    /// DMA (the takeover) or which plays out whole (another format). The BYE and the close come
+    /// together (a renderer says BYE and closes its output at once): its message read again
+    /// here, a BYE the tick's first read missed was seen after the close, the drop applied and
+    /// 38 to 46 frames of the renderer's last output cut, the content skipping as much (the rig,
+    /// 4 runs in 5). True when it let go
+    pub(super) fn render_out_drops(&mut self, k: usize) -> bool {
+        let Some(c) = self.streams.get(&k) else { return false };
+        let (Some(p), Some(_)) = (c.pump.as_ref(), c.out.as_ref()) else { return false };
+        let inp = c.input();
+        let mut q = p.latch_done.wrapping_add(1);
+        let mut drop = false;
+        while (inp.latch_seq().wrapping_sub(q) as i32) >= 0 {
+            drop |= inp.latch(q).kind == latch::DROP;
+            q = q.wrapping_add(1);
+        }
+        if !drop {
+            return false;
+        }
+        if !self.renderer_gone() {
+            let d = self.renderer_events();
+            self.late_deepens.extend(d);
+        }
+        if !self.renderer_gone() {
+            return false;
+        }
+        let i = self.slot(k).backend.load(Ordering::Acquire) as usize;
+        let cls = if i < MAX_BACKENDS { Some(self.class_of(i)) } else { None };
+        let taken = self.streams.values().filter(|p| p.rout.is_some()).any(|p| self.route_for(p, None).is_some_and(|r| Some((r.pcm, r.format, r.rate, r.channels, r.codec, r.iec as u32)) == cls));
+        self.let_render_out_go(k, !taken, "its output closed after its BYE: let go, not cut");
+        true
+    }
+
+    /// the renderer said BYE, or its socket went: nothing renders the player's streams now
+    pub(super) fn renderer_gone(&self) -> bool {
+        self.renderer.as_ref().is_none_or(|r| !r.attached || r.lost)
+    }
+
+    /// The renderer's own output `k` lets go of its backend: what it committed plays, what it
+    /// writes after is read and not played (`service_left`). `close`: the backend is
+    /// write-closed too, so it plays out what it holds and closes (another format follows: the
+    /// gap); else it is held, a carrier the player's stream takes over in the same DMA
+    pub(super) fn let_render_out_go(&mut self, k: usize, close: bool, why: &str) {
+        let Some(c) = self.streams.get_mut(&k) else { return };
+        let Some(out) = c.out.take() else { return };
+        c.left = true;
+        let be = out.be;
+        let i = self.slot(k).backend.load(Ordering::Acquire);
+        if close {
+            seq_write(unsafe { &(*be).cseq }, || wr!(be, 1u32, write_closed));
+        }
+        let _ = self.slot(k).backend.compare_exchange(i, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
+        log!("stream {k}: the renderer's output lets go of backend {i}, its renderer gone: {why}");
+    }
+
+    /// A renderer's output whose renderer has gone, still on its backend: at its end it lets go.
+    /// The end is its ring empty with the pipeline down to a tick's target (it would run dry
+    /// by the holder's next copies): the backend is write-closed then and plays out what it
+    /// holds. Nothing it wrote is cut (its fade-out plays whole), and nothing runs dry under it
+    /// while its renderer tears down. Not while a player's stream on the renderer route can take
+    /// its backend over in its own format (`to_backend`: let go at once, make before break).
+    /// True when it let go this tick
+    pub(super) fn render_out_ends(&mut self, k: usize) -> bool {
+        if !self.renderer_gone() {
+            return false;
+        }
+        let i = self.slot(k).backend.load(Ordering::Acquire) as usize;
+        let Some(c) = self.streams.get(&k) else { return false };
+        let (Some(out), Some(pump)) = (c.out.as_ref(), c.pump.as_ref()) else { return false };
+        if i >= MAX_BACKENDS || c.input().wpos() != pump.rd {
+            return false;
+        }
+        let rate = rd!(c.st, rate);
+        if crate::pump::Output::fill(out) > Self::target_frames(&self.cfg, rate) {
+            return false;
+        }
+        // a player's stream that takes this backend over in its format lets it go itself
+        let cls = self.class_of(i);
+        let taken = self.streams.values().filter(|p| p.rout.is_some()).any(|p| self.route_for(p, None).is_some_and(|r| (r.pcm, r.format, r.rate, r.channels, r.codec, r.iec as u32) == cls));
+        if taken {
+            return false;
+        }
+        self.let_render_out_go(k, true, "its last frame written, its backend plays out and closes");
+        true
+    }
+
+    /// a renderer's output let go of its backend: what it writes is taken and not played, so
+    /// its writes and its drain go on (its delay told from what is taken: none held)
+    pub(super) fn service_left(&mut self, k: usize) {
+        let Some(c) = self.streams.get(&k) else { return };
+        let inp = c.input();
+        let w = inp.wpos();
+        unsafe {
+            (*c.st).rpos.store(w, Ordering::Release);
+            (*c.st).latch_done.store(inp.latch_seq(), Ordering::Release);
+        }
+        let notified = unsafe { (*c.st).notified.load(Ordering::Relaxed) };
+        if notified != w {
+            unsafe { (*c.st).notified.store(w, Ordering::Relaxed) };
+            let one = 1u64;
+            unsafe { libc::write(c.evfd.as_raw_fd(), &one as *const u64 as *const libc::c_void, 8) };
+        }
+    }
+
+    /// a renderer attached again: an output of its that was let go is placed again
+    pub(super) fn render_outs_back(&mut self) {
+        for c in self.streams.values_mut().filter(|c| c.left) {
+            c.left = false;
+            c.pump = None;
+        }
+    }
+
     /// a renderer back after it was lost: each stream on the renderer route
     /// goes to it, reading on from what is released now
     pub(super) fn render_returned(&mut self) {
@@ -479,6 +694,8 @@ impl Engine {
             return self.off_land(s, now);
         }
         let tl_owned = self.slot(s).core_tl.load(Ordering::Acquire) == CORE_TL_OWNED;
+        // the run dry under the renderer's output told up to now, before its mapping is read
+        self.render_out_gaps();
         let c = self.streams.get_mut(&s).unwrap();
         let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut()) else { return };
         ro.read_mapping(now);
@@ -581,7 +798,8 @@ impl Engine {
                 unsafe { libc::write(c.evfd.as_raw_fd(), &one as *const u64 as *const libc::c_void, 8) };
             }
         } else {
-            let owed = ro.extra_owed() + target;
+            // a deepening's frames and the release's lead still owed, past the target
+            let owed = ro.extra_owed() + ro.lead_owed() + target;
             pump.step(&inp, ro, target.max(c.keep_fill.filter(|k| k.1 == pump.stats.cuts).map_or(0, |k| k.0)).max(owed));
         }
         if c.keep_fill.is_some_and(|k| k.1 != pump.stats.cuts) {
@@ -594,7 +812,10 @@ impl Engine {
         // took for the programme, and the H that belonged before the first frame played out
         // in the pause (the rig, cap_seek_paused with δ_prev 12 ms). It starts at the restart
         if ro.vs.is_none() && (ro.release_running() || !clock_stopped) {
+            // `rel` moves at the next tick, a tick and the worst lateness measured away at worst
+            ro.set_release_ahead(target_ns);
             ro.release(now);
+            crate::engine::release_trace(now, ro.released(), ro.core_w, ro.read_pos());
         }
         unsafe {
             (*st).rpos.store(pump.rd, Ordering::Release);
@@ -720,8 +941,19 @@ impl Engine {
         if p.pending_fill.is_some() {
             return; // a landing in progress finishes on its route
         }
+        // On, make before break (engine/mbb.rs): the player stays direct meanwhile
+        if c.pre.is_some() {
+            if !want {
+                self.cancel_pre(s, "the renderer went before its output carried the stream");
+            }
+            return;
+        }
         if want && c.rout.is_none() && c.out.is_some() {
-            self.to_render(s, now);
+            if self.mbb_eligible(s) && !c.no_mbb {
+                self.start_pre(s, now);
+            } else {
+                self.to_render(s, now);
+            }
         } else if !want && c.rout.is_some() {
             self.to_backend(s, now);
         }

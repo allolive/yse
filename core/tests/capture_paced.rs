@@ -60,9 +60,24 @@ fn seconds(stub: &str) -> Vec<Second> {
         .collect()
 }
 
+/// When the stand-in read the stream's last frame (raw ns): its first read of all that was
+/// written once the player had written all it would (the capture seconds' last `w`)
+fn text_end(stub: &str) -> Option<u64> {
+    let last_w = stub.lines().filter(|l| l.starts_with("capture second: ")).filter_map(|l| l.split(" w ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()).max()?;
+    stub.lines().find_map(|l| {
+        let (t, w) = l.strip_prefix("capture: all written read at ")?.split_once(": w ")?;
+        (w.trim().parse::<u64>().ok()? == last_w).then(|| t.trim().parse().ok()).flatten()
+    })
+}
+
 /// The stand-in, then the player: (rig, the player's log, its text, the stand-in's seconds)
 fn run(tag: &str, secs: &str, script: &str, stub: &[&str]) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
-    let mut rig = Rig::new(tag, &fakes(), CORE).rt()?;
+    run_holder_env(tag, secs, script, stub, &[])
+}
+
+/// `run`, the holder given `env` (the late shim)
+fn run_holder_env(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&str, &str)]) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
+    let mut rig = Rig::new_with_holder_env(tag, &fakes(), CORE, env).rt()?;
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
     let mut s = rig.stub_spawn("r", &[&["--codecs", "0x1bc"], stub].concat());
@@ -140,14 +155,26 @@ fn windows(text: &str) -> Vec<(u64, u64)> {
     v
 }
 
+/// The runs dry under the renderer's output, as its backend's fake played them: (when the
+/// silence fill began, raw ns, frames). Each moves every frame the renderer wrote after it
+/// that much later, its queue (its output's told delay) up by it, until its rate walks the
+/// displacement out (`RenderOut::output_gap`)
+fn out_dry(rig: &Rig) -> Vec<(u64, u64)> {
+    rig.output().iter().filter(|i| i.fake == "yfake_a").flat_map(|i| i.under.iter().map(move |&(k, n)| (i.time_of(k) as u64, n))).collect()
+}
+
 /// (concealed, underruns, the seconds outside the windows, the told delays' samples, p99 and
 /// worst outside them, from 3 s on)
 fn assess(tag: &str, rig: &Rig, log: &ClientLog, text: &str, s: &[Second]) -> (u64, u64, Vec<Second>, (usize, f64, f64)) {
     let (c, u) = summary(tag, s);
     let w = windows(text);
     let inside = |t: u64| w.iter().any(|&(a, b)| t >= a && t <= b);
-    // a second [at - 1 s, at] touching a window is the window's
-    let calm: Vec<Second> = s.iter().skip(2).filter(|x| !inside(x.at) && !inside(x.at.saturating_sub(1_000_000_000))).copied().collect();
+    // a second [at - 1 s, at] touching a window is the window's; the one the stream ended in
+    // (the stand-in's first read of all the player wrote) is its end, no level: its
+    // reads find the last frames and then nothing (on the rig the end fell 3 ms before a
+    // second's report: that second's low 246 frames, its reads 385 of a block, then none)
+    let end = text_end(&rig.read("r.stub"));
+    let calm: Vec<Second> = s.iter().skip(2).filter(|x| !end.is_some_and(|e| e <= x.at) && !inside(x.at) && !inside(x.at.saturating_sub(1_000_000_000))).copied().collect();
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |x| x.t1);
     // the first landing has no δ_prev (none learned yet); the stream learns its picture's 12 ms
@@ -181,7 +208,7 @@ fn a_capture_paced_renderer_holds_its_set_point() {
     drop(rig);
     let Some((rig, log, text, s)) = run("cap_after", "90", "", AFTER) else { return };
     let (c, u, calm, told) = assess("after", &rig, &log, &text, &s);
-    held_at_set_point("after", c, u, &calm);
+    held_at_set_point("after", c, u, &calm, &out_dry(&rig), stall_frames(&rig.read("core.log")));
     let g = gaps(&rig, &log);
     assert!(g.is_empty(), "the renderer padded silence into the programme: {g:?}");
     assert!(told.0 > 1000 && told.1 <= RENDER_EXACT_FRAMES && told.2 <= RENDER_EXACT_FRAMES, "told delays {told:?}");
@@ -189,20 +216,46 @@ fn a_capture_paced_renderer_holds_its_set_point() {
 
 /// The level's checks: nothing concealed or run dry; each second's low at least the queue's
 /// low, its mean within a read of the set point's (the queue before a write: the set point
-/// less up to a read), none moving more than a read from the first.
-fn held_at_set_point(tag: &str, c: u64, u: u64, calm: &[Second]) {
+/// less up to a read), none moving more than a read from the first; but after a stall.
+///
+/// A core or holder tick later than the engine's lead (the rig's scheduler: a core tick
+/// 15 ms late on an idle rig in a full suite) runs the DMA dry under the renderer's output
+/// (`out_dry`, a defect the holder says; the lead then grows to allow for it). Every frame the
+/// renderer wrote is then heard later, and its queue (its output's told delay) stands higher:
+/// measured, a holder 15 ms late raised it by the 327 frames run dry, a core 15 ms late (the
+/// release stood with it, then caught up) by 824 with 323 run dry; never by more than the
+/// stall and the run dry together. The release clock walks that holding error out at
+/// `render::HELD_PPM` (500 ppm: 24 frames a second at 48 kHz; measured 25 in both). So
+/// after each run dry the level may stand above the first by up to the stall's frames (the
+/// longest lateness the core logged) and the run dry, less that walk from a second after it.
+fn held_at_set_point(tag: &str, c: u64, u: u64, calm: &[Second], dry: &[(u64, u64)], stall: u64) {
     assert_eq!((c, u), (0, 0), "{tag}: concealed writes, underruns");
     assert!(calm.len() >= 10, "{tag}: {} seconds", calm.len());
+    const WALK_PER_S: f64 = 500e-6 * 48000.0;
     // (each stretch between two events on its own: a seek starts the queue again from its lead)
     let mut first = calm[0];
     for (j, x) in calm.iter().enumerate() {
         if j > 0 && x.at - calm[j - 1].at > 1_500_000_000 {
             first = *x;
         }
+        // what the runs dry since the stretch's first second may still hold the level up by
+        let up: f64 = dry
+            .iter()
+            .filter(|d| d.0 + 1_000_000_000 > first.at && d.0 <= x.at)
+            .map(|d| ((stall + d.1) as f64 - WALK_PER_S * ((x.at - d.0) as f64 / 1e9 - 1.0).max(0.0)).max(0.0))
+            .sum();
+        let up = up.ceil() as i64;
         assert!(x.low >= TARGET_LOW, "{tag}: a second's low {} under {TARGET_LOW}: {x:?}", x.low);
-        assert!(x.mean >= SET_POINT - READ - 2 * READ && x.mean <= SET_POINT + 3 * READ, "{tag}: a second's mean {} off the set point {SET_POINT}: {x:?}", x.mean);
-        assert!((x.mean - first.mean).abs() <= READ, "{tag}: the queue moved from {} to {}: {x:?}", first.mean, x.mean);
+        assert!(x.mean >= SET_POINT - READ - 2 * READ && x.mean <= SET_POINT + 3 * READ + up, "{tag}: a second's mean {} off the set point {SET_POINT} (up to {up} after a run dry): {x:?}", x.mean);
+        assert!((x.mean - first.mean) >= -READ && (x.mean - first.mean) <= READ + up, "{tag}: the queue moved from {} to {} (up to {up} after a run dry): {x:?}", first.mean, x.mean);
     }
+}
+
+/// The longest tick lateness the core logged that grew its lead (frames at 48 kHz): a core
+/// or a holder tick, whichever stood
+fn stall_frames(core: &str) -> u64 {
+    let ms = core.lines().filter(|l| l.contains("now allows for it")).filter_map(|l| l.split(" ms late").next()?.rsplit(' ').next()?.parse::<f64>().ok()).fold(0.0, f64::max);
+    (ms * 48.0).ceil() as u64
 }
 
 /// The same after two seeks, each landing the picture's offset by leaving frames out (the
@@ -221,7 +274,7 @@ fn a_capture_paced_renderer_holds_its_set_point_after_a_landing_skip_a_pause_and
             assert_eq!(core.contains("the pause hold cut"), tag == "cap_seek_paused", "{tag}: {core}");
         }
         let (c, u, calm, told) = assess(tag, &rig, &log, &text, &s);
-        held_at_set_point(tag, c, u, &calm);
+        held_at_set_point(tag, c, u, &calm, &out_dry(&rig), stall_frames(&core));
         let g = gaps(&rig, &log);
         assert!(g.is_empty(), "{tag}: the renderer padded silence into the programme: {g:?}");
         // NOT YET EXACT, measured and said, not asserted: after a seek the told delays came back
@@ -232,6 +285,41 @@ fn a_capture_paced_renderer_holds_its_set_point_after_a_landing_skip_a_pause_and
         // sample 36083 frames off (before and after that change), its cause not established
         eprintln!("{tag}: told delays outside the events' windows: {} samples, p99 {:.2}, worst {:.2} frames (exact to {RENDER_EXACT_FRAMES} in steady play)", told.0, told.1, told.2);
     }
+}
+
+/// A lead grown while a capture-paced renderer plays: the holder woken 15 ms late once, some
+/// 20 s in (a full suite on an idle rig had the core 15.3 ms late at a cap_flush's 28 s: the
+/// queue up from 1347 to 2110, the test failed). Its DMA runs dry under the renderer's output
+/// and the engine's lead grows to allow for it: the queue stands higher by no more than the
+/// stall and the run dry, walked out at the release clock's rate (`held_at_set_point`);
+/// nothing is concealed or run dry in the renderer, nothing padded into the programme, and
+/// every delay told is exact but those told before the run dry ended of a frame heard after
+/// it began (on the rig, those were short by the 333 frames run dry: a stall still to come).
+#[test]
+fn a_capture_paced_renderer_holds_its_level_through_a_lead_grown() {
+    let shim = build_dir().join("late_shim.so").display().to_string();
+    let env = [("LD_PRELOAD", shim.as_str()), ("YSE_LATE_HOLDER_TICK_US", "15000"), ("YSE_LATE_HOLDER_TICK_EVERY", "25000"), ("YSE_LATE_HOLDER_TICK_UNTIL", "25000")];
+    let Some((rig, log, text, s)) = run_holder_env("cap_grown", "40", "", AFTER, &env) else { return };
+    let core = rig.read("core.log");
+    let grown: Vec<&str> = core.lines().filter(|l| l.contains("now allows for it")).collect();
+    assert!(grown.iter().any(|l| l.contains("the holder ticked")), "no lead grown: {core}");
+    let dry = out_dry(&rig);
+    let (c, u, calm, _) = assess("grown", &rig, &log, &text, &s);
+    eprintln!("grown: {grown:?}; run dry {dry:?}");
+    held_at_set_point("grown", c, u, &calm, &dry, stall_frames(&core));
+    let g = gaps(&rig, &log);
+    assert!(g.is_empty(), "the renderer padded silence into the programme: {g:?}");
+    // the told delays from 3 s on, but those told before the run dry ended of a frame heard
+    // after it began: a delay told then cannot hold a stall still to come
+    let (stall, n) = *dry.first().expect("the holder's stall ran the output dry");
+    let stall_end = stall + n * 1_000_000_000 / 48000;
+    let longest = log.samples.iter().map(|x| x.delay).max().unwrap_or(0).max(0) as u64 * 1_000_000_000 / 48000;
+    let played = Played::new(&rig.output());
+    let t0 = log.samples.first().map_or(0, |x| x.t1);
+    let told = common::hold::time_errors(&played, &log, |t| t > t0 + 3_000_000_000 && !(t <= stall_end && t + longest >= stall));
+    let all = common::hold::time_errors(&played, &log, |t| t > t0 + 3_000_000_000);
+    eprintln!("grown: told delays {told:?}, with those told across the run dry {all:?}");
+    assert!(told.0 > 500 && told.1 <= RENDER_EXACT_FRAMES && told.2 <= RENDER_EXACT_FRAMES, "told delays {told:?}");
 }
 
 /// The gaps the stand-in played in the player's programme: blocks computed with less input than
