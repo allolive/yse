@@ -22,14 +22,18 @@ fn a_route_change_before_the_stream_started_lets_it_start() {
     rig.start_core_env(&[("YSE_CORE_SWITCH", "claim")]);
     let t0 = Instant::now();
     let (out, log) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--seconds", "1"]);
-    let took = t0.elapsed();
+    // the client's own time: less what its start waited for rtkit's burst limit (the rig's,
+    // before the client may open anything; 4.5 s of one such run's 5.55, the stream's own 1.0 s
+    // and its 0.21 s drain on time, with other suites asking rtkit too)
+    let (all, rt) = (t0.elapsed().as_secs_f64(), rig.rt_waited("c").max(0.0));
+    let took = all - rt;
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let core = rig.read("core.log");
     rig.stop();
-    eprintln!("switch at claim: the client took {:.2} s; {} route change(s)", took.as_secs_f64(), core.matches("route change").count());
+    eprintln!("switch at claim: the client took {took:.2} s ({rt:.1} more waiting for rtkit); {} route change(s)", core.matches("route change").count());
     assert!(!stderr.contains("no acknowledgement"), "{stderr}");
     assert!(out.status.success(), "{stderr}");
-    assert!(took.as_secs_f64() < 3.0, "{took:?}");
+    assert!(took < 3.0, "{took:.2} s ({rt:.1} more waiting for rtkit)");
     assert!(core.contains("route change"), "the switch happened: {core}");
     assert!(!core.contains("route change backend 0 -> 0") && !core.lines().any(|l| l.contains("route change backend") && {
         let w: Vec<&str> = l.split_whitespace().collect();
@@ -135,15 +139,17 @@ fn a_new_stream_on_a_backend_still_playing_out_plays() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let t0 = Instant::now();
     let (out, log) = rig.client("c1", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--seconds", "1.5", "--seg", "1", "--first-write-after-ms", "600"]);
-    let took = t0.elapsed();
+    // less what its start waited for rtkit's burst limit (the rig's, as above)
+    let (all, rt) = (t0.elapsed().as_secs_f64(), rig.rt_waited("c1").max(0.0));
+    let took = all - rt;
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let core = rig.read("core.log");
     rig.stop();
     let reused = core.lines().filter(|l| l.contains("continues on backend")).collect::<Vec<_>>();
-    eprintln!("new stream after a switch: the second client took {:.2} s; {reused:?}", took.as_secs_f64());
+    eprintln!("new stream after a switch: the second client took {took:.2} s ({rt:.1} more waiting for rtkit); {reused:?}");
     assert!(!stderr.contains("no acknowledgement"), "{stderr}");
     assert!(out.status.success(), "{stderr}");
-    assert!(took.as_secs_f64() < 3.0, "{took:?}");
+    assert!(took < 3.0, "{took:.2} s ({rt:.1} more waiting for rtkit)");
     let played = Played::new(&rig.output());
     let e = delay_errors(&played, &log, clamp_of(&log));
     // (the silence between the two streams on the backend they share is the
