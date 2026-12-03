@@ -531,11 +531,30 @@ impl Engine {
     /// The renderer's own output `k` lets go of its backend: what it committed plays, what it
     /// writes after is read and not played (`service_left`). `close`: the backend is
     /// write-closed too, so it plays out what it holds and closes (another format follows: the
-    /// gap); else it is held, a carrier the player's stream takes over in the same DMA
+    /// gap); else it is held, a carrier the player's stream takes over in the same DMA.
+    ///
+    /// Soft-held (the pause hold ended with its renderer gone, `vs_gone`): what the hold took
+    /// back never plays, so it is cut and the backend's hold released here, as at its close
+    /// (`STREAM_GONE`). Let go with the hold standing, the backend stayed held for a stream no
+    /// longer on it: the player's stream that took it over posted its own hold onto the one in
+    /// force (the holder took no DMA tail back for it), and the release at the restart played
+    /// what the renderer's output had held, then the player's stream from its first frame not
+    /// heard: 383 to 432 frames twice (the rig, whenever the BYE is read before the close)
     pub(super) fn let_render_out_go(&mut self, k: usize, close: bool, why: &str) {
+        let sock = self.sock.as_raw_fd();
         let Some(c) = self.streams.get_mut(&k) else { return };
-        let Some(out) = c.out.take() else { return };
+        let Some(mut out) = c.out.take() else { return };
         c.left = true;
+        c.vs_soft = false;
+        if c.soft.take().is_some()
+            && let Some(p) = c.pump.as_ref()
+        {
+            let w = out.written();
+            crate::pump::Output::commit(&mut out, p.c_e, p.generation, p.latch_applied, Some(w), p.hide_shift);
+            post_hold(out.be, false, now_raw_ns(), 0);
+            kick(sock);
+            log!("stream {k}: let go soft-held: what was held is cut");
+        }
         let be = out.be;
         let i = self.slot(k).backend.load(Ordering::Acquire);
         if close {

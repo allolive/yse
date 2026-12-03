@@ -627,10 +627,15 @@ fn virtual_sound_off_with_a_cut_untaken_moves_the_stream_to_a_backend() {
 /// goes to a backend and plays, the player never stalls, no safety net fires.
 #[test]
 fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_player_waiting() {
-    // (tag, the player's pause: at s, for ms, then a timed restart; the renderer's bye, ms after it started)
-    for (tag, script, bye) in [("render_off_held", "1.5:stopt:900", "1900"), ("render_off_tstart", "1.0:stopt:300", "1500")] {
+    // (tag, the player's pause: at s, for ms, then a timed restart; the renderer's bye, ms after
+    // it started; how long its output stays open after its BYE)
+    for (tag, script, bye, linger) in [
+        ("render_off_held", "1.5:stopt:900", "1900", "0"),
+        ("render_off_held_linger", "1.5:stopt:900", "1900", "30"),
+        ("render_off_tstart", "1.0:stopt:300", "1500", "0"),
+    ] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
-        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", bye]);
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", bye, "--linger-ms", linger]);
         wait_for(&rig, "core.log", "renderer attached", 1, 5);
         let page = rig.page.display().to_string();
         let start = rig.start_file().display().to_string();
@@ -650,7 +655,7 @@ fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_playe
         // the moment asked for was the moment reached: Off while the pause hold
         // holds the renderer's output (the stream then held on the backend
         // before the restart), or after the timed start
-        if tag == "render_off_held" {
+        if tag.starts_with("render_off_held") {
             assert!(stopped < detached && detached < started, "{tag}: Off came while paused: {core}");
             assert!(core.contains("the pause hold ends (the renderer detached)"), "{tag}: {core}");
             assert!(core.rfind("held at the clock's stop").is_some_and(|h| h > detached && h < started), "{tag}: held on the backend before the restart: {core}");
@@ -665,7 +670,7 @@ fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_playe
         // switch's design: vs.rs), so every lead-in frame is heard twice but
         // those the gap skipped
         let leadin: u64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "leadin").nth(1)?.parse().ok()).unwrap_or(0);
-        if tag == "render_off_held" {
+        if tag.starts_with("render_off_held") {
             assert_eq!((lost, dup), (0, 0), "{tag}: content lost or played twice at the move");
         } else {
             // taken over in the same format (make before break): the lead-in twice, and no gap;
@@ -763,6 +768,9 @@ fn a_drain_on_the_renderer_route_ends_when_the_last_frame_is_heard() {
 /// reached (its read-to-heard latency that much longer, up to half a pass of
 /// its 1 ms either side of its mean)
 const READ_TICK_FRAMES: f64 = 48.0;
+/// the core's tick and the lateness it is allowed (engine.rs Config: tick_ns, core_late_ns):
+/// a mapping the renderer published is in the told delay from this long after at the latest
+const MAP_TAKEN_NS: u64 = 1_000_000 + 4_000_000;
 
 /// The told delay's steps, sample to sample: the instant the next frame is
 /// told heard (the delay call's middle plus the delay) moves by the frames
@@ -821,12 +829,19 @@ fn a_start_on_a_renderer_slow_to_map_tells_a_continuous_delay() {
     rig.stop();
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |s| s.t1);
-    // a delay read before the mapping reads the reads' line; one read after it, the mapping
-    let exact = |t: u64| if t < t_map { RENDER_EXACT_FRAMES + READ_TICK_FRAMES } else { RENDER_EXACT_FRAMES };
+    // A delay read before the mapping reads the reads' line; one read after the core took it,
+    // the mapping. The core reads the stand-in's mapping at its next tick, which comes within a
+    // tick and the lateness it is allowed (MAP_TAKEN_NS) after the stand-in published it: a
+    // delay read in between still reads the line. Given the mapping's exactness from the
+    // instant it was published, the step from the last read on the line (a read 30 us after
+    // it, the core not ticked yet) to the first on the mapping was bound to 3.02 frames where
+    // the line's own exactness allows 51: +3.76 failed it, whenever one of the delay reads, 50 ms
+    // apart, fell into that window
+    let exact = |t: u64| if t < t_map + MAP_TAKEN_NS { RENDER_EXACT_FRAMES + READ_TICK_FRAMES } else { RENDER_EXACT_FRAMES };
     let steps = told_steps(&log, t0 + 30_000_000, t0 + 3_000_000_000, exact);
     let worst = steps.iter().copied().max_by(|a, b| (a.1.abs() - a.2).partial_cmp(&(b.1.abs() - b.2)).unwrap()).unwrap();
     let part = |f: &dyn Fn(u64) -> bool| ClientLog { samples: log.samples.iter().copied().filter(|s| s.t1 > t0 + 30_000_000 && f(s.t1)).collect(), opens: log.opens.clone(), ..Default::default() };
-    let (before, after) = (part(&|t| t < t_map), part(&|t| t >= t_map));
+    let (before, after) = (part(&|t| t < t_map + MAP_TAKEN_NS), part(&|t| t >= t_map + MAP_TAKEN_NS));
     let (eb, ea) = (delay_errors(&played, &before, clamp_of(&before)), delay_errors(&played, &after, clamp_of(&after)));
     let (lost, dup, at) = holes(&played);
     eprintln!(
