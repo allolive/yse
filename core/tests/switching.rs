@@ -155,14 +155,56 @@ fn a_new_stream_on_a_backend_still_playing_out_plays() {
     // (the silence between the two streams on the backend they share is the
     // kernel's fill of a DMA nothing was written to, as at any switch's gap)
     assert_eq!(content_holes(&played), (0, 0));
-    // OPEN (reported, not yet fixed): the player's first writes, before the
-    // backend took the stream, are told up to 19 frames off here: the backend
-    // stays write-closed and unpadded while dry. Once the stream plays the
-    // told delay is exact; this says it with figures until it is fixed
-    let late: Vec<_> = log.samples.iter().filter(|s| s.written > 9600).copied().collect();
-    let after = delay_errors(&played, &ClientLog { samples: late, opens: log.opens.clone(), ..Default::default() }, clamp_of(&log));
-    eprintln!("new stream after a switch: prefill samples |error| max {:.1} frames ({} over one); after them max {:.3}", e.max_abs, e.over_one_frame, after.max_abs);
-    assert_eq!(after.over_one_frame, 0, "{:?}", after.worst);
+    eprintln!("new stream after a switch: |error| max {:.3} frames ({} over one)", e.max_abs, e.over_one_frame);
+    // its end too plays out on the backend it continued on (the route change at its drain
+    // leaves it there): to its last frame. The holder's play-out start from the stream before
+    // stood (drain_t), so this play-out closed the backend at once, the FIFO's 28 last frames
+    // (of 32) never heard
+    let heard_to = played.runs.iter().filter(|r| r.0 == 1).map(|r| r.1 as u64 + r.3).max().unwrap_or(0);
+    assert_eq!(heard_to, 72_000, "the second stream heard to its last frame");
+    assert!(e.n > 10, "{}", e.n);
+    assert_eq!(e.over_one_frame, 0, "{:?}", e.worst);
+}
+
+/// The stream of D writes at once (Kodi's sink with its data ready): its
+/// prefill is told while the backend it continues on (the carrier kept)
+/// plays out the stream before or runs on in the hardware's silence fill
+/// after it, write-closed, nothing padded. Its floor goes in when the core
+/// lands it, behind the pointer: the holder first moves appl past the fill
+/// (snd_pcm_forward). The prefill reads were told the fill still in the
+/// FIFO as frames to play before the stream's first (the driver point run
+/// through it): 25 to 30 frames on yfake_a (FIFO 32), 10 to 12 on yfake_b
+/// (16), the random-switch run up to 19. No frame plays in that fill, so
+/// the told delay holds over it: exact from the first read. The play-out's
+/// close is held long enough (YSE_HOLDER_FAULT=slow-playout) that the second
+/// stream always finds the backend still open, whatever the rig's wait for
+/// rtkit before it opens
+#[test]
+fn a_stream_continued_on_a_kept_carrier_is_told_exactly_from_its_first_write() {
+    for (fake, ch) in [("yfake_a", "2"), ("yfake_b", "8")] {
+        let tag = format!("kept_carrier_{fake}");
+        let Some(mut rig) = Rig::new(&tag, &fakes(), CORE).rt() else { return };
+        rig.reap_core();
+        rig.kill_holder();
+        rig.start_holder_env(&[("YSE_HOLDER_FAULT", "slow-playout:60000")]);
+        rig.start_core_env(&[("YSE_CORE_SWITCH", "drained")]);
+        let (out, _) = rig.client("c0", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", ch, "--seconds", "0.6", "--seg", "0"]);
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let (out, log) = rig.client("c1", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", ch, "--seconds", "1.5", "--seg", "1"]);
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let core = rig.read("core.log");
+        rig.stop();
+        let played = Played::new(&rig.output());
+        let e = delay_errors(&played, &log, clamp_of(&log));
+        let prefill: Vec<_> = log.samples.iter().filter(|s| s.written <= 9600).copied().collect();
+        let pre = delay_errors(&played, &ClientLog { samples: prefill, opens: log.opens.clone(), ..Default::default() }, clamp_of(&log));
+        eprintln!("{tag}: {} prefill samples |error| max {:.3}; all {} samples max {:.3} frames, {} at or over one", pre.n, pre.max_abs, e.n, e.max_abs, e.over_one_frame);
+        assert!(core.contains("continues on backend"), "{tag}: the stream continued on the kept carrier: {core}");
+        assert!(pre.n >= 3, "{tag}: the prefill was told: {}", pre.n);
+        assert_eq!(pre.over_one_frame, 0, "{tag}: prefill {:?}", pre.worst);
+        assert_eq!(e.over_one_frame, 0, "{tag}: {:?}", e.worst);
+        assert_eq!(content_holes(&played), (0, 0), "{tag}");
+    }
 }
 
 /// A route change the holder meets between its read of the core's view of

@@ -222,6 +222,11 @@ struct hbe {
 	int assigned;
 	int64_t base;         /* stream frame of this backend's hw frame 0 */
 	int base_fixed;
+	/* the end of the silence fill a forward skipped with no core stream
+	 * playing on the backend (between two streams: a kept carrier that had
+	 * played out). No frame plays there, so the driver point holds at its
+	 * end until the pointer gets there (publish) */
+	uint64_t sil_to;
 	uint64_t ub_r;        /* next core unit boundary to translate */
 	uint64_t hw_ub[HW_UB];
 	uint64_t hw_ub_phase[HW_UB]; /* the pad pattern's phase at each boundary */
@@ -1294,6 +1299,7 @@ static int be_open_finish(int i)
 	h->placed_end = 0;
 	h->base_fixed = 0;
 	h->base = 0;
+	h->sil_to = 0;
 	atomic_store(&b->hw_appl, 0);
 	atomic_store(&b->hw_core_end, 0);
 	atomic_fetch_add(&b->hw_seq, 1);
@@ -2076,6 +2082,8 @@ static void be_service(int i)
 				fprintf(trace, "forward %d t %llu by %lld at %llu\n", i, (unsigned long long)now_raw(), (long long)f, (unsigned long long)h->appl);
 			h->appl += f; /* silence fill, not client frames: appl_core_end stays */
 			h->tail_open = 0;
+			if (!core_stream_running(i))
+				h->sil_to = h->appl;
 			atomic_store(&b->hw_appl, h->appl);
 			/* the DMA ran dry under a stream that plays: silence inside the
 			 * programme, a defect of the engine's lead, said loudly */
@@ -2396,6 +2404,7 @@ static void be_request(int i)
 		hb[i].base_fixed = 1;
 		hb[i].appl_core_end = hb[i].appl;
 		hb[i].assigned = 1;
+		hb[i].drain_t = 0; /* its play-out's, if it was write-closed: a later one starts anew */
 		err = hb[i].pcm ? 0 : -EBADFD;
 		break;
 	}
@@ -2764,6 +2773,18 @@ static void publish(int s)
 			xs -= fifo_frames_now(d);
 			if (xs < 0)
 				xs = 0;
+			uint64_t t_at = h->t_stamp;
+			/* silence fill a forward skipped between two streams (sil_to):
+			 * no frame passes in it, the position holds at its end until
+			 * the pointer's driver point gets there (a t0 ahead: the plugin
+			 * runs X from it). Run through it, the told delay counted the
+			 * fill in the FIFO as frames still to play before the next
+			 * stream's first (up to the FIFO; a stream continued on a
+			 * backend that had played out) */
+			if (xs < (double)h->sil_to) {
+				t_at += (uint64_t)(((double)h->sil_to - xs) * p);
+				xs = (double)h->sil_to;
+			}
 			/* past the last committed frame the DMA plays silence fill: no
 			 * committed frame passes, so the position holds (the
 			 * delay grows by the gap) */
@@ -2781,7 +2802,7 @@ static void publish(int s)
 			 * until the next publish held it (the told delay up to a tick
 			 * of frames short in the gap, where nothing passes) */
 			x_end = be_base(d) + (int64_t)h->appl;
-			t0 = h->t_stamp - (uint64_t)((xs - fl) * p);
+			t0 = t_at - (uint64_t)((xs - fl) * p);
 			npf = p;
 			running = !running_cap;
 		} else {
