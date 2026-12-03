@@ -317,6 +317,24 @@ pub(crate) fn hw_pair(be: *mut Backend) -> (u64, u64) {
     (0, 0)
 }
 
+/// a backend's pointer at its instant as the holder's driver line puts it, to a fraction of a
+/// frame (the integer pointer and its line's fraction past it), and that instant: 0 while
+/// stopped (hw_pair's)
+pub(crate) fn hw_line(be: *mut Backend) -> (f64, u64) {
+    let be = unsafe { &*be };
+    for _ in 0..64 {
+        let q = be.hw_seq.load(Ordering::Acquire);
+        let hw = be.hw_total.load(Ordering::Acquire);
+        let ns = be.hw_ns.load(Ordering::Acquire);
+        let m = be.hw_frac_mframes.load(Ordering::Acquire);
+        if q & 1 == 0 && be.hw_seq.load(Ordering::Acquire) == q {
+            return (hw as f64 + m as f64 / 1000.0, ns);
+        }
+        std::hint::spin_loop();
+    }
+    (0.0, 0)
+}
+
 /// a backend's core read position and the DMA position after its last core frame, the pair
 /// the holder publishes under hw_seq (`pub_core_pos`); None if it is mid-write throughout
 pub(crate) fn core_pos(be: *mut Backend) -> Option<(u64, u64)> {
@@ -868,6 +886,8 @@ pub struct Engine {
     pub(crate) vs_stop: u64,
     /// its release waiting to take effect
     pub(crate) vs_gate: Option<vshold::VsGate>,
+    /// the release taken effect: where it placed the stop's frame, measured again until it plays
+    pub(crate) vs_place: Option<vshold::VsPlace>,
     /// what is advertised is the renderer's (engine/vscaps.rs)
     advertised_vs: bool,
 }
@@ -1020,6 +1040,7 @@ impl Engine {
             vs: None,
             vs_stop: 0,
             vs_gate: None,
+            vs_place: None,
         };
         e.beat();
         let mut e = e;

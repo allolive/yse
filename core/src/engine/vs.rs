@@ -322,7 +322,13 @@ impl Engine {
         let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
         let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
         let npf = 1e9 / rate as f64;
-        let t_next = ns as f64 + (dma as f64 - hw as f64 + fifo) * npf;
+        // the pointer to a fraction (the holder's line), as the timelines count the driver point:
+        // the integer pointer is up to a frame short of it, the frame placed that much late
+        let (x_hw, ns) = hw_line(be);
+        if ns == 0 {
+            return;
+        }
+        let t_next = ns as f64 + (dma as f64 - x_hw + fifo) * npf;
         let fb = ro.fb;
         // the content frame the player was told plays at t_next: the timeline
         // last published to it (render::publish_timeline), not the renderer's

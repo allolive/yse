@@ -359,6 +359,8 @@ pub struct Backend {
     pub hold_lead: AtomicI64,
     /// core-written with an off: the timed start's lead-in (core frames)
     pub hold_replay: u64,
+    /// holder-written under hw_seq: the pointer's line past hw_total at hw_ns, in thousandths
+    pub hw_frac_mframes: AtomicU32,
 }
 
 /// a card control the holder sets before a backend's prepare

@@ -381,7 +381,7 @@ struct yse_backend {
 	struct yse_probe probe;
 	YSE_ATOMIC(uint64_t) core_r; /* core frames taken */
 	YSE_ATOMIC(uint32_t) cut_done;
-	YSE_ATOMIC(uint32_t) hw_seq; /* seqlock over hw_total and hw_ns */
+	YSE_ATOMIC(uint32_t) hw_seq; /* seqlock over hw_total, hw_ns and hw_frac_mframes */
 	YSE_ATOMIC(uint64_t) pads;       /* holder pad units */
 	YSE_ATOMIC(uint64_t) pad_total;  /* holder pad frames */
 	YSE_ATOMIC(uint64_t) hw_appl;    /* frames committed to the PCM */
@@ -445,6 +445,12 @@ struct yse_backend {
 	 * the first held frame played again (the engine's history, still in the
 	 * core ring); they go at the release's place, the held frames after them */
 	uint64_t hold_replay;
+	/* holder-written with hw_total and hw_ns, under hw_seq: the fraction of a
+	 * frame (thousandths, 0 to 1000) the pointer's line (the holder's driver
+	 * line, its fit through the pointer's samples) lies past hw_total at
+	 * hw_ns. The pointer is an integer: the position it says lies anywhere
+	 * in [hw_total, hw_total + 1) */
+	YSE_ATOMIC(uint32_t) hw_frac_mframes;
 };
 
 struct yse_stream_slot {

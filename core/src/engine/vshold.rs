@@ -60,7 +60,7 @@ pub(crate) struct VsHold {
     /// the renderer's output frame (its client frame) that was at the driver
     /// point at the stop, from its timeline before the hold: where the
     /// release placed it is read back once it took effect (`VsGate`)
-    k_stop: Option<f64>,
+    k_stop: Option<KStop>,
     /// frames of the renderer's output heard past its driver point at the
     /// stop (the holder's hold lead: what played before its tail was taken
     /// back), as last read: in ns
@@ -74,12 +74,68 @@ pub(crate) struct VsGate {
     players: Vec<(usize, u32)>,
     outs: Vec<(usize, u32)>,
     t_stop: u64,
-    k_stop: Option<f64>,
+    k_stop: Option<KStop>,
     /// the shift the ring's timing was moved by at the release
     shift: f64,
     /// when every output's release was seen acted on
     acted: u64,
     since: u64,
+}
+
+/// The release taken effect (`VsGate`), its place measured again at every tick until the
+/// stop's frame plays (`vs_place_tick`). The gate reads where that frame lies on the output's
+/// timeline as soon as the release is placed: a timed start's lead-in (500 ms) ahead of the
+/// driver point. Run on that far, the holder's line moves with any error in its rate, and the
+/// told delay with it, until the frame plays; read again as the frame comes nearer, the line
+/// runs on over less and less. A Virtual Sound Off in the lead-in places the player's next
+/// frame from the told delay at that tick (vs.rs `off_land`), on the line of that tick too
+pub(crate) struct VsPlace {
+    players: Vec<(usize, u32)>,
+    out: (usize, u32),
+    /// the output's cuts at the release: a cut since makes its client frames no place of the stop's
+    cuts: u64,
+    t_stop: u64,
+    k_stop: KStop,
+    /// ns after the stop the stop's frame plays at, as the ring's timing has it now
+    at: f64,
+}
+
+/// The output frame at the driver point at the stop (`k`), and a point of the line its
+/// timeline had then: frame `x0` of the output stream at `t0` (the holder's line, its integer
+/// frame at an instant moved back by the fraction)
+#[derive(Clone, Copy)]
+pub(crate) struct KStop {
+    k: f64,
+    x0: i64,
+    t0: u64,
+}
+
+/// the span of the holder's pointer fit (holder FIT_N samples, one a tick): its line's slope is
+/// read over this
+const HOLDER_FIT_NS: u64 = 200 * HOLDER_TICK_NS;
+
+/// The instant (ns after `t_stop`) the stop's output frame plays at, on the output stream's
+/// timeline as its holder last published it: its line run on to the frame. The line's own rate
+/// is the slope of the holder's fit through the pointer's last HOLDER_FIT_NS of samples, and
+/// the pointer's integer steps beat with the holder's tick: on the rig that slope ran from
+/// -20 to +24 ppm of the fake's clock within one lead-in, the stop's frame placed up to 0.6
+/// frame off over its 24400 frames. Through the line's point at the stop and its point now, the
+/// rate is read over all the time between them (each point to a fraction of a frame, as the
+/// line is), which is better once that time is longer than the fit's span. A rate further off
+/// the nominal than the holder takes for a clock (1e-3: a stall or a jump between the two
+/// points) is none
+fn placed(st: *mut Stream, k: KStop, t_stop: u64) -> Option<f64> {
+    let t = crate::timeline::Snapshot::read(unsafe { &*st }).filter(|t| t.running && t.ns_per_frame > 0.0)?;
+    let rate = rd!(st, rate) as f64;
+    let span = t.t0_ns.saturating_sub(k.t0);
+    let npf = if span > HOLDER_FIT_NS && t.x0 > k.x0 {
+        let npf = span as f64 / (t.x0 - k.x0) as f64;
+        if (npf * rate / 1e9 - 1.0).abs() < 1e-3 { npf } else { t.ns_per_frame }
+    } else {
+        t.ns_per_frame
+    };
+    let p = t.e as f64 - (t.c_e as f64 - k.k);
+    Some(t.t0_ns as f64 + (p - t.x0 as f64) * npf - t_stop as f64)
 }
 
 /// a gate not open after this is opened anyway, said (a holder that does
@@ -103,6 +159,9 @@ enum End {
 impl Engine {
     /// once a tick, before the streams' service
     pub(super) fn vs_hold(&mut self, now: u64) {
+        if self.vs_place.is_some() {
+            self.vs_place_tick(now);
+        }
         if self.vs_gate.is_some() {
             self.vs_gate_tick(now);
         }
@@ -180,6 +239,8 @@ impl Engine {
         if players.is_empty() {
             return;
         }
+        // a stop before the last release's frame played: this hold tells from the stop
+        self.vs_place = None;
         if !r.pauses {
             log!("the clock stopped: the renderer does not pause (no YSE_RFLAG_PAUSES): no pause hold on the renderer route");
             return;
@@ -198,7 +259,7 @@ impl Engine {
             .get(&outs[0].0)
             .and_then(|c| crate::timeline::Snapshot::read(unsafe { &*c.st }))
             .filter(|t| t.running && t.ns_per_frame > 0.0)
-            .map(|t| t.c_e as f64 - (t.e as f64 - (t.x0 as f64 + (t_stop as f64 - t.t0_ns as f64) / t.ns_per_frame)));
+            .map(|t| KStop { k: t.c_e as f64 - (t.e as f64 - (t.x0 as f64 + (t_stop as f64 - t.t0_ns as f64) / t.ns_per_frame)), x0: t.x0, t0: t.t0_ns });
         for &(s, _) in &outs {
             let c = self.streams.get_mut(&s).unwrap();
             let rate = rd!(c.st, rate);
@@ -623,17 +684,20 @@ impl Engine {
         // player's publish) was placed later than asked: the ring's timing
         // moves by the difference, so the renderer is fed as before the stop
         // relative to what it plays, and the told delay follows it at once
-        let measured = g.k_stop.zip(g.outs.first().and_then(|(s, _)| self.streams.get(s))).and_then(|(k, c)| {
-            let t = crate::timeline::Snapshot::read(unsafe { &*c.st }).filter(|t| t.running && t.ns_per_frame > 0.0)?;
-            let p = t.e as f64 - (t.c_e as f64 - k);
-            Some(t.t0_ns as f64 + (p - t.x0 as f64) * t.ns_per_frame - g.t_stop as f64)
-        });
+        let out = g.outs.first().and_then(|&(s, id)| self.streams.get(&s).filter(|c| c.id == id).map(|c| (s, id, c)));
+        let measured = g.k_stop.zip(out.as_ref()).and_then(|(k, (_, _, c))| placed(c.st, k, g.t_stop));
         let corr = if late { None } else { measured.map(|m| m - g.shift) };
         if let Some(c) = corr
             && c.abs() > 100_000.0
         {
             log!("renderer route: the release took effect {:+.2} ms from where it was asked: the ring's timing moves with it", c / 1e6);
         }
+        // measured again until the stop's frame plays (`VsPlace`)
+        let place = (!late)
+            .then_some(())
+            .and(g.k_stop.zip(measured).zip(out.map(|(s, id, c)| (s, id, c.pump.as_ref().map_or(0, |p| p.stats.cuts)))))
+            .map(|((k_stop, at), (s, id, cuts))| VsPlace { players: g.players.clone(), out: (s, id), cuts, t_stop: g.t_stop, k_stop, at });
+        self.vs_place = place;
         for (s, id) in g.players {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()) {
                 if let Some(c) = corr {
@@ -641,6 +705,34 @@ impl Engine {
                 }
                 ro.open_mapping();
             }
+        }
+    }
+
+    /// the release's place measured again (`VsPlace`): the ring's timing moves by what the
+    /// measure moved since, so the told delay follows it; done once the stop's frame plays
+    fn vs_place_tick(&mut self, now: u64) {
+        let r = self.vs_place.as_ref().unwrap();
+        let (s, id) = r.out;
+        let measured = self
+            .streams
+            .get(&s)
+            .filter(|c| c.id == id && c.pump.as_ref().is_some_and(|p| p.stats.cuts == r.cuts))
+            .and_then(|c| placed(c.st, r.k_stop, r.t_stop));
+        let Some(m) = measured else {
+            self.vs_place = None;
+            return;
+        };
+        let d = m - r.at;
+        let (players, done) = (r.players.clone(), r.t_stop as f64 + m <= now as f64);
+        for (s, id) in players {
+            if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).filter(|ro| ro.vs.is_none()) {
+                ro.shift_timing(d);
+            }
+        }
+        let r = self.vs_place.as_mut().unwrap();
+        r.at = m;
+        if done {
+            self.vs_place = None;
         }
     }
 }

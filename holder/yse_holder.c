@@ -1877,11 +1877,6 @@ static void status_update(int i)
 	h->t_stamp = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 	if (!h->t_stamp)
 		h->t_stamp = now_raw();
-	/* the pointer and its instant, for the core's view of the DMA fill */
-	atomic_fetch_add(&S->be[i].hw_seq, 1);
-	atomic_store(&S->be[i].hw_total, h->hw_total);
-	atomic_store(&S->be[i].hw_ns, h->started && snd_pcm_status_get_state(s) == SND_PCM_STATE_RUNNING ? h->t_stamp : 0);
-	atomic_fetch_add(&S->be[i].hw_seq, 1);
 	if (h->started) {
 		if (!h->fit_n)
 			h->fit_t_base = h->t_stamp;
@@ -1891,6 +1886,19 @@ static void status_update(int i)
 		if (h->fit_n < FIT_N)
 			h->fit_n++;
 	}
+	/* where in its frame the pointer's line puts it at the stamp: the core
+	 * places frames from this pair (vs.rs off_land), and the integer alone
+	 * is up to a frame short of the position the timelines tell */
+	double xs, npf;
+	driver_line(i, &xs, &npf);
+	double frac = xs - (double)h->hw_total;
+	uint32_t frac_m = frac <= 0 ? 0 : frac >= 1 ? 1000 : (uint32_t)llround(frac * 1000.0);
+	/* the pointer and its instant, for the core's view of the DMA fill */
+	atomic_fetch_add(&S->be[i].hw_seq, 1);
+	atomic_store(&S->be[i].hw_total, h->hw_total);
+	atomic_store(&S->be[i].hw_ns, h->started && snd_pcm_status_get_state(s) == SND_PCM_STATE_RUNNING ? h->t_stamp : 0);
+	atomic_store(&S->be[i].hw_frac_mframes, frac_m);
+	atomic_fetch_add(&S->be[i].hw_seq, 1);
 	if (h->hw_total > h->appl)
 		atomic_store(&S->be[i].xruns, h->hw_total - h->appl); /* frames of silence fill past appl */
 	hw_ub_prune(h);
