@@ -194,6 +194,7 @@ struct hstream {
 	uint64_t c_e;
 	uint32_t c_gen;
 	uint32_t latch_applied;
+	int64_t hide_shift; /* proto 5: the live re-lands' shift, as the core last committed it */
 	/* no backend: a virtual output clock */
 	uint64_t virt_t0, virt_r0;
 	int virt_running;
@@ -383,6 +384,7 @@ static void session_create(void)
 struct cview {
 	uint32_t c_gen, latch_applied, cut_seq, write_closed, any_boundary;
 	uint64_t core_w, c_e, cut_from;
+	int64_t hide_shift;
 };
 
 /* the last consistent view of each backend: a reader never gets a torn one */
@@ -411,6 +413,7 @@ static int cview_read(struct yse_backend *b, struct cview *v)
 		t.core_w = b->core_w;
 		t.c_e = b->c_e;
 		t.cut_from = b->cut_from;
+		t.hide_shift = b->hide_shift;
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&b->cseq, memory_order_relaxed) == s1) {
 			*v = t;
@@ -423,7 +426,7 @@ static int cview_read(struct yse_backend *b, struct cview *v)
 }
 
 /* the holder writes the same fields while it owns the stream */
-static void cview_write(struct yse_backend *b, uint64_t c_e, uint32_t c_gen, uint32_t latch_applied)
+static void cview_write(struct yse_backend *b, uint64_t c_e, uint32_t c_gen, uint32_t latch_applied, int64_t hide_shift)
 {
 	/* an odd sequence here was left by a writer killed inside its commit
 	 * (the holder writes only once that writer is gone): taken as this
@@ -434,6 +437,7 @@ static void cview_write(struct yse_backend *b, uint64_t c_e, uint32_t c_gen, uin
 	b->c_e = c_e;
 	b->c_gen = c_gen;
 	b->latch_applied = latch_applied;
+	b->hide_shift = hide_shift;
 	atomic_store_explicit(&b->cseq, s + 1, memory_order_release);
 }
 
@@ -2628,6 +2632,7 @@ static void holder_latches(int s)
 			atomic_store(&st->rpos, 0);
 			x->c_e = 0;
 			x->c_gen = l->gen;
+			x->hide_shift = 0; /* the cut takes what the live re-lands moved */
 			if (be < YSE_MAX_BACKENDS)
 				holder_cut(be);
 			break;
@@ -2636,6 +2641,8 @@ static void holder_latches(int s)
 			if (atomic_load(&st->rpos) < l->wpos)
 				atomic_store(&st->rpos, l->wpos);
 			x->c_e = l->wpos;
+			if (l->kind == YSE_LATCH_FLUSH)
+				x->hide_shift = 0;
 			if (be < YSE_MAX_BACKENDS)
 				holder_cut(be);
 			break;
@@ -2649,7 +2656,7 @@ static void holder_latches(int s)
 		atomic_store(&st->latch_done, done);
 	}
 	if (be < YSE_MAX_BACKENDS)
-		cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied);
+		cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied, x->hide_shift);
 	uint32_t g = atomic_load(&st->gen);
 	/* with a core attached the core acknowledges, once the stream is routed
 	 * and its timeline published: the first delay after prepare is exact */
@@ -2722,6 +2729,7 @@ static void publish(int s)
 	uint64_t t0 = now_raw(), c_e;
 	double npf = 1e9 / st->rate;
 	uint32_t gen, applied;
+	int64_t shift; /* proto 5: the live re-lands' shift, with the c_e it goes with */
 	/* on the renderer route the core publishes the timeline, from the renderer's mapping.
 	 * Asked (1): acknowledged (2) here, on the tick, between two publishes of this stream,
 	 * so none of the holder's is in flight; the core publishes once it reads 2 (Y10) */
@@ -2813,10 +2821,13 @@ static void publish(int s)
 			c_e = x->c_e;
 			gen = x->c_gen;
 			applied = x->latch_applied;
+			shift = x->hide_shift;
 		} else {
 			c_e = v.c_e;
 			gen = v.c_gen;
 			applied = v.latch_applied;
+			shift = v.hide_shift;
+			x->hide_shift = v.hide_shift;
 		}
 		x->tl_backend = 1;
 	} else if (st->role == YSE_ROLE_RENDER && x->tl_backend && atomic_load(&st->owner) != YSE_OWNER_HOLDER) {
@@ -2845,6 +2856,7 @@ static void publish(int s)
 		c_e = atomic_load(&st->rpos);
 		gen = atomic_load(&st->ack_gen);
 		applied = atomic_load(&st->latch_done);
+		shift = o->hide_shift;
 	} else {
 		/* no backend: the holder's virtual output clock */
 		x->tl_backend = 0;
@@ -2855,6 +2867,7 @@ static void publish(int s)
 		c_e = r;
 		gen = x->c_gen;
 		applied = x->latch_applied;
+		shift = x->hide_shift;
 	}
 	struct yse_timeline *tl = &st->tl;
 	/* the latch first: its readers take tl_b (whole since the last publish:
@@ -2875,6 +2888,7 @@ static void publish(int s)
 	tl->c_e = c_e;
 	tl->e_client = e_client;
 	tl->x_end = x_end;
+	tl->hide_shift = shift;
 	tl->pub_ns = now_raw();
 	fault_slow_publish();
 	atomic_store_explicit(&tl->seq, q + 2, memory_order_release);
@@ -2892,6 +2906,7 @@ static void publish(int s)
 	b->c_e = c_e;
 	b->e_client = e_client;
 	b->x_end = x_end;
+	b->hide_shift = shift;
 	b->pub_ns = tl->pub_ns;
 	if (trace)
 		fprintf(trace, "tl %d t0 %llu x0 %lld run %d e %lld c_e %llu gen %u be %u base %lld appl %llu fit %d n %u hw %llu pub %llu d %d x_end %lld\n", s,
@@ -3027,11 +3042,13 @@ static void core_takeover(void)
 		x->c_e = atomic_load(&x->st->rpos);
 		x->c_gen = be < YSE_MAX_BACKENDS ? v.c_gen : atomic_load(&x->st->ack_gen);
 		x->latch_applied = be < YSE_MAX_BACKENDS ? v.latch_applied : atomic_load(&x->st->latch_done);
+		/* the shift the core last committed (on the renderer route, the one it published) */
+		x->hide_shift = be < YSE_MAX_BACKENDS ? v.hide_shift : x->st->tl.hide_shift;
 		atomic_store(&x->st->owner, YSE_OWNER_HOLDER);
 		atomic_store(&S->streams[s].owner_req, 0);
 		atomic_fetch_add(&S->takeovers, 1);
 		if (be < YSE_MAX_BACKENDS)
-			cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied);
+			cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied, x->hide_shift);
 	}
 }
 
@@ -3228,7 +3245,7 @@ static void tick(void)
 		if (owner == YSE_OWNER_HOLDER && core_conn >= 0 && atomic_load(&S->streams[s].owner_req)) {
 			uint32_t be = atomic_load(&S->streams[s].backend);
 			if (be < YSE_MAX_BACKENDS)
-				cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied);
+				cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied, x->hide_shift);
 			atomic_store(&S->streams[s].owner_req, 0);
 			atomic_store(&x->st->owner, YSE_OWNER_CORE);
 			x->virt_running = 0;

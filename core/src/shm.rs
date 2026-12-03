@@ -11,7 +11,14 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
 
-pub const PROTO: u32 = 4;
+/// 5: the live re-land (yse_shm.h): the timeline's hide_shift, the latch's keep, the
+/// backend's hide_shift, the render ring's re-land records
+pub const PROTO: u32 = 5;
+/// the oldest renderer proto taken: a proto-4 renderer renders as before (no live re-land)
+pub const PROTO_RENDERER_MIN: u32 = 4;
+/// the render ring's first proto with the re-land records
+pub const PROTO_RELAND: u32 = 5;
+pub const RELANDS: usize = 16;
 pub const MAX_CH: usize = 8;
 pub const LATCHES: usize = 16;
 pub const MAX_BACKENDS: usize = 4;
@@ -120,6 +127,10 @@ pub struct Latch {
     pub wpos: u64,
     pub hide: i64,
     pub insert: i64,
+    /// proto 5: 1 when this latch keeps the H in force (DROP; a LAND in the display mode H
+    /// was taken for): the live re-land's shift stays in force across it
+    pub keep: u32,
+    pub _r: u32,
 }
 
 #[repr(C)]
@@ -136,6 +147,9 @@ pub struct Timeline {
     pub e_client: i64,
     pub pub_ns: u64,
     pub x_end: i64,
+    /// proto 5: frames the live re-lands moved the content by since the last landing
+    /// (yse_shm.h): the plugin tells exact - hide - hide_shift + pending
+    pub hide_shift: i64,
 }
 
 #[repr(C)]
@@ -326,6 +340,8 @@ pub struct Backend {
     pub cut_from: u64,
     pub write_closed: u32,
     pub any_boundary: u32,
+    /// proto 5: the timeline's hide_shift for this commit (the holder publishes it)
+    pub hide_shift: i64,
     pub ub_w: AtomicU64,
     pub ub: [u64; UB],
     pub ctl_n: u32,
@@ -672,6 +688,31 @@ pub struct Render {
     /// proto 3: the rate the core asks of the renderer, and what it applies (ppb, positive: faster)
     pub rate_ask_ppb: AtomicI64,
     pub rate_applied_ppb: AtomicI64,
+    /// proto 5: the newest re-land record (yse_shm.h), written after the record (release)
+    pub reland_seq: AtomicU32,
+    pub _r5: u32,
+    pub reland: [Reland; RELANDS],
+}
+
+/// proto 5: where the feed's offset in force changes in a render ring (yse_shm.h)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reland {
+    pub mark: u64,
+    pub count: i64,
+    pub vs_offset_ns: i64,
+    pub kind: u32,
+    pub _r: u32,
+}
+
+pub mod reland {
+    /// a live re-land: a SET's changed offset, `count` frames inserted or dropped at the mark
+    pub const LIVE: u32 = 1;
+    /// a landing (a seek, a generation, a LAND into another display mode): from the mark the
+    /// content is landed with this offset; `count` what it inserted in the programme (a LAND)
+    pub const LANDING: u32 = 2;
+    /// the ring's first content: the offset the stream carries onto the renderer route
+    pub const START: u32 = 3;
 }
 
 #[repr(C)]

@@ -521,7 +521,7 @@ impl Engine {
                 if w > pump.rd {
                     pump.apply_insert(-((w - pump.rd) as i64), out);
                 }
-                out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()));
+                out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()), pump.hide_shift);
                 pump.stats.cuts += 1;
             }
             match replay {

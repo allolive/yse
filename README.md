@@ -55,7 +55,11 @@ starts the holder and the core as systemd services.
   player stream it gets a render ring holding what would have gone to the
   card, reads it up to what the core has released at the renderer's own
   output clock, and publishes when a frame leaves its output; the core tells
-  the player its delay from that. The core writes which bitstreams the
+  the player its delay from that. A SET that moves the Virtual Sound offset
+  re-lands each stream it plays at once (proto 5, `core/src/engine/reland.rs`):
+  silence inserted or the player's next frames dropped after the ring's newest
+  frame, 10 ms faded before, a record in the ring marking the frame; the
+  player's delay does not move (the timeline's `hide_shift`). The core writes which bitstreams the
   renderer decodes to `/run/yse/renderer` for the player to read.
 - **No holder.** The plugin falls back to the card's own PCMs, routed by the
   same rule (`yse_route.h`).

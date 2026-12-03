@@ -10,10 +10,10 @@
 
 int main(void)
 {
-	SZ(yse_latch); OF(yse_latch, kind); OF(yse_latch, gen); OF(yse_latch, wpos); OF(yse_latch, hide); OF(yse_latch, insert);
+	SZ(yse_latch); OF(yse_latch, kind); OF(yse_latch, gen); OF(yse_latch, wpos); OF(yse_latch, hide); OF(yse_latch, insert); OF(yse_latch, keep);
 	SZ(yse_timeline); OF(yse_timeline, seq); OF(yse_timeline, running); OF(yse_timeline, gen);
 	OF(yse_timeline, latch_applied); OF(yse_timeline, x0); OF(yse_timeline, t0_ns); OF(yse_timeline, ns_per_frame_q32);
-	OF(yse_timeline, e); OF(yse_timeline, c_e); OF(yse_timeline, e_client); OF(yse_timeline, pub_ns); OF(yse_timeline, x_end);
+	OF(yse_timeline, e); OF(yse_timeline, c_e); OF(yse_timeline, e_client); OF(yse_timeline, pub_ns); OF(yse_timeline, x_end); OF(yse_timeline, hide_shift);
 	SZ(yse_stream); OF(yse_stream, magic); OF(yse_stream, rate); OF(yse_stream, format); OF(yse_stream, iec);
 	OF(yse_stream, codec); OF(yse_stream, aes); OF(yse_stream, chmap_n); OF(yse_stream, chmap); OF(yse_stream, ring_off);
 	OF(yse_stream, map_len); OF(yse_stream, client_pid); OF(yse_stream, state); OF(yse_stream, gen); OF(yse_stream, wpos);
@@ -38,7 +38,7 @@ int main(void)
 	OF(yse_backend, pad_total); OF(yse_backend, hw_appl); OF(yse_backend, hw_total); OF(yse_backend, hw_ns); OF(yse_backend, hw_core_end); OF(yse_backend, hw_seq); OF(yse_backend, xruns);
 	OF(yse_backend, cseq); OF(yse_backend, c_gen); OF(yse_backend, core_w); OF(yse_backend, c_e);
 	OF(yse_backend, latch_applied); OF(yse_backend, cut_seq); OF(yse_backend, cut_from); OF(yse_backend, write_closed);
-	OF(yse_backend, any_boundary); OF(yse_backend, ub_w); OF(yse_backend, ub);
+	OF(yse_backend, any_boundary); OF(yse_backend, hide_shift); OF(yse_backend, ub_w); OF(yse_backend, ub);
 	OF(yse_backend, ctl_n); OF(yse_backend, aes_set); OF(yse_backend, ctl); OF(yse_backend, aes); OF(yse_backend, fifo_live_mframes);
 	OF(yse_backend, hold_seq); OF(yse_backend, hold_on); OF(yse_backend, hold_t_ns); OF(yse_backend, hold_done); OF(yse_backend, hold_cut_lead); OF(yse_backend, hold_lead); OF(yse_backend, hold_replay);
 	SZ(yse_stream_slot); OF(yse_stream_slot, used); OF(yse_stream_slot, id); OF(yse_stream_slot, owner_req);
@@ -54,6 +54,8 @@ int main(void)
 	OF(yse_render, rel); OF(yse_render, cut_seq); OF(yse_render, closed); OF(yse_render, cut_to); OF(yse_render, r);
 	OF(yse_render, cut_ack); OF(yse_render, mseq); OF(yse_render, running); OF(yse_render, valid); OF(yse_render, k);
 	OF(yse_render, t_k); OF(yse_render, declared_ns); OF(yse_render, rate_ask_ppb); OF(yse_render, rate_applied_ppb);
+	OF(yse_render, reland_seq); OF(yse_render, reland);
+	SZ(yse_reland); OF(yse_reland, mark); OF(yse_reland, count); OF(yse_reland, vs_offset_ns); OF(yse_reland, kind);
 	SZ(yse_renderer_file); OF(yse_renderer_file, generation); OF(yse_renderer_file, codecs); OF(yse_renderer_file, caps_generation);
 	SZ(yse_rmsg); OF(yse_rmsg, codecs); OF(yse_rmsg, slot); OF(yse_rmsg, id); OF(yse_rmsg, vs_offset_ns);
 	OF(yse_rmsg, lead_ns); OF(yse_rmsg, declared_ns); OF(yse_rmsg, flags); OF(yse_rmsg, t_ns); OF(yse_rmsg, shift_ns);

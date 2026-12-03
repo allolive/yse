@@ -8,7 +8,7 @@
 //!
 //! ```text
 //! exact = max(e - X(now), 0) + (wpos - c_e)
-//! told  = exact - hide + pending
+//! told  = exact - hide - hide_shift + pending
 //! ```
 //!
 //! This module is the same arithmetic in Rust, for the core's own use and
@@ -31,6 +31,8 @@ pub struct Snapshot {
     pub e_client: i64,
     pub pub_ns: u64,
     pub x_end: i64,
+    /// proto 5: the live re-lands' shift (yse_shm.h)
+    pub hide_shift: i64,
 }
 
 impl Snapshot {
@@ -86,6 +88,7 @@ impl Snapshot {
             e_client: crate::rd!(p, e_client),
             pub_ns: crate::rd!(p, pub_ns),
             x_end: crate::rd!(p, x_end),
+            hide_shift: crate::rd!(p, hide_shift),
         }
     }
 
@@ -107,9 +110,10 @@ impl Snapshot {
         ahead + wpos as f64 - c_e as f64
     }
 
-    /// what the plugin tells: H hidden, unapplied insertions counted as if made
+    /// what the plugin tells: H and the live re-lands' shift hidden, unapplied insertions
+    /// counted as if made
     pub fn told(&self, t: u64, wpos: u64, generation: u32, hide: i64, pending: i64) -> f64 {
-        self.exact(t, wpos, generation) - hide as f64 + pending as f64
+        self.exact(t, wpos, generation) - hide as f64 - self.hide_shift as f64 + pending as f64
     }
 }
 
@@ -165,7 +169,31 @@ mod tests {
             e_client: e,
             pub_ns: 0,
             x_end: i64::MAX,
+            hide_shift: 0,
         }
+    }
+
+    /// A live re-land (engine/reland.rs) moves the end by dH (silence inserted) or the client
+    /// frame after it by |dH| (the player's frames dropped), and the shift by dH in the same
+    /// publish: the told delay does not move, whichever way, and the next GEN or FLUSH's
+    /// timeline (its cut, shift 0, its whole H pending then hidden) tells the absolute H once
+    #[test]
+    fn a_live_re_land_moves_nothing_the_player_is_told() {
+        let t = 1_005_000_000; // X 2240, 160 frames ahead of e
+        let before = snap(2000, 2400, 1000);
+        let told = before.told(t, 1300, 1, 240, 0);
+        let later = Snapshot { e: 2400 + 960, hide_shift: 960, ..before };
+        assert_eq!(later.told(t, 1300, 1, 240, 0), told);
+        let sooner = Snapshot { c_e: 1000 + 960, hide_shift: -960, ..before };
+        assert_eq!(sooner.told(t, 1300, 1, 240, 0), told);
+        // the drop taken as the player writes: c_e past wpos for a while, the told delay as before
+        assert_eq!(sooner.told(t, 1300, 1, 240, 0), before.exact(t, 1300, 1) - 240.0);
+        // a seek: the cut leaves the shift 0; the latch's H (now 1200, the new offset's) is
+        // pending until applied, hidden after: exact - H, never exact - H - the shift
+        let cut = Snapshot { e: 3000, c_e: 5000, hide_shift: 0, latch_applied: 1, ..before };
+        assert_eq!(cut.told(t, 5100, 1, 1200, 1200), cut.exact(t, 5100, 1));
+        let landed = Snapshot { e: 3000 + 1200, latch_applied: 2, ..cut };
+        assert_eq!(landed.told(t, 5100, 1, 1200, 0), cut.exact(t, 5100, 1));
     }
 
     /// a writer stopped inside its write of `tl` (the holder preempted

@@ -398,7 +398,7 @@ impl Output for BeOut {
         }
         self.core_w += frames;
     }
-    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>) {
+    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
         let be = self.be;
         let w = self.core_w;
         seq_write(unsafe { &(*be).cseq }, || {
@@ -407,6 +407,7 @@ impl Output for BeOut {
             wr!(be, c_e, c_e);
             wr!(be, generation, c_gen);
             wr!(be, applied, latch_applied);
+            wr!(be, hide_shift, hide_shift);
             if let Some(f) = cut_from {
                 wr!(be, f, cut_from);
                 let next = rd!(be, cut_seq).wrapping_add(1);
@@ -699,6 +700,9 @@ struct Ctx {
     shadow: Option<mbb::Shadow>,
     /// the renderer's output came in another format: this stream switches as before
     no_mbb: bool,
+    /// a SET changed the Virtual Sound offset while this stream was on the renderer route:
+    /// it re-lands live (engine/reland.rs) at the first tick it can
+    reland_want: bool,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -1664,7 +1668,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false },
         );
     }
 
@@ -1694,7 +1698,7 @@ impl Engine {
                         if c.soft.take().is_some()
                             && let (Some(p), Some(out)) = (c.pump.as_mut(), c.out.as_mut())
                         {
-                            out.commit(p.c_e, p.generation, p.latch_applied, Some(out.written()));
+                            out.commit(p.c_e, p.generation, p.latch_applied, Some(out.written()), p.hide_shift);
                             post_hold(out.be, false, now_raw_ns(), 0);
                             kick(self.sock.as_raw_fd());
                             log!("stream {} closed soft-held: what was held is cut", c.slot);
@@ -1803,7 +1807,7 @@ impl Engine {
         let mut o = BeOut::new(self.sess_map.ptr, self.be(i), fb);
         {
             let pump = self.streams[&s].pump.as_ref().unwrap();
-            o.commit(pump.c_e, pump.generation, pump.latch_applied, None);
+            o.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         }
         if self.slot(s).backend.compare_exchange(cur as u32, i as u32, Ordering::AcqRel, Ordering::Acquire).is_err() {
             seq_write(unsafe { &(*old_be).cseq }, || wr!(old_be, 0u32, write_closed));
@@ -1997,7 +2001,7 @@ impl Engine {
             if let Some((why, t)) = release {
                 if session_end {
                     // what was held goes with the session
-                    out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()));
+                    out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()), pump.hide_shift);
                     pump.stats.cuts += 1;
                 }
                 post_hold(out.be, false, t, 0);
@@ -2275,7 +2279,7 @@ impl Engine {
         // where the holder left the stream, consistent, or not yet: the pump
         // starts at the next tick (defaults would put the live generation's
         // latches behind it and tell c_e 0)
-        let Some((c_e, generation, applied)) = seq_read(unsafe { &(*be).cseq }, || (rd!(be, c_e), rd!(be, c_gen), rd!(be, latch_applied)))
+        let Some((c_e, generation, applied, shift)) = seq_read(unsafe { &(*be).cseq }, || (rd!(be, c_e), rd!(be, c_gen), rd!(be, latch_applied), rd!(be, hide_shift)))
         else {
             let now = now_raw_ns();
             if c.start_wait_ns == 0 {
@@ -2294,6 +2298,9 @@ impl Engine {
         p.generation = generation;
         p.latch_done = unsafe { (*c.st).latch_done.load(Ordering::Acquire) };
         p.latch_applied = applied;
+        // the live re-lands' shift in force where the holder left it (a core restarted
+        // mid-stream): the told delay goes on counting it until the next landing
+        p.hide_shift = shift;
         let mut out = BeOut::new(self.sess_map.ptr, be, fb);
         // insertions the holder left pending (it does not land): before the first audible sample
         let inp = c.input();
@@ -2306,8 +2313,8 @@ impl Engine {
         let resuming = p.rd > 0 && matches!(inp.state(), state::RUNNING | state::DRAINING);
         // the outstanding insertions, and the floor for a fresh stream, go in
         // through the same second half as a GEN latch, before the first sample
-        out.commit(p.c_e, p.generation, p.latch_applied, None);
-        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum }));
+        out.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
+        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum, ..Default::default() }));
         if sum != 0 {
             c.stops_at_land = self.clock_stops;
             c.landing.landed_learning(&self.delta, self.last_page.map(|p| p.display_mode).unwrap_or(Landing::MODE_UNKNOWN), !self.route_switched);
@@ -2996,6 +3003,7 @@ mod tests {
 
 // the renderer route (Virtual Sound): after the macros above, which it uses
 mod mbb;
+mod reland;
 mod vs;
 mod vscaps;
 pub(crate) mod vshold;

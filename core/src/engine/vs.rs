@@ -58,7 +58,7 @@ impl Engine {
         let mut f = c.format();
         f.codec = Self::codec_of(&f);
         let fb = rd!(c.st, frame_bytes) as usize;
-        let ask = render::RingAsk { slot: s as u32, id: c.id, fmt: f, fb, lead_ns: r.lead_ns, declared_ns: r.declared_ns };
+        let ask = render::RingAsk { slot: s as u32, id: c.id, fmt: f, fb, lead_ns: r.lead_ns, declared_ns: r.declared_ns, proto: r.proto };
         let ro = match self.rings.take(ask)? {
             Ok(ro) => ro,
             Err(e) => {
@@ -73,6 +73,13 @@ impl Engine {
             let mut ro = ro;
             ro.orphan = true;
             return Some(ro);
+        }
+        // the offset the stream's content carries onto the route (a landing on a backend: none;
+        // the next landing or a SET's re-land moves it): its first record
+        let mut ro = ro;
+        if let (Some(p), Some(d)) = (c.pump.as_ref(), super::reland::delta_used(&c.landing)) {
+            let h = super::reland::plugin_hide(p, &c.input()) + p.hide_shift;
+            ro.write_reland(0, 0, super::reland::vs_in_force(d, h, ro.rate), crate::shm::reland::START);
         }
         if !r.send_stream(s as u32, c.id, ro.raw_fd()) {
             log!("stream {s}: the renderer did not take its ring");
@@ -95,6 +102,8 @@ impl Engine {
         p.generation = tl.generation;
         p.latch_done = unsafe { (*c.st).latch_done.load(Ordering::Acquire) };
         p.latch_applied = tl.latch_applied;
+        // the live re-lands' shift in force where the holder left it
+        p.hide_shift = tl.hide_shift;
         let inp = c.input();
         let mut sum = 0i64;
         let mut q = p.latch_applied.wrapping_add(1);
@@ -102,8 +111,8 @@ impl Engine {
             sum += inp.latch(q).insert;
             q = q.wrapping_add(1);
         }
-        ro.commit(p.c_e, p.generation, p.latch_applied, None);
-        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum }));
+        ro.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
+        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum, ..Default::default() }));
         // landed from its first frame (the floor and any insertion go in as a GEN latch's): its
         // residual and the audio's displacement count from here, the renderer's clock drift
         // corrected from the start. Its settled δ is the picture's against the player's clock,
@@ -154,7 +163,9 @@ impl Engine {
         // heard by that latency's error until the landing
         let t0 = t_read + (ahead_old * ro.npf) as u64;
         ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false });
-        ro.commit(pump.c_e, pump.generation, pump.latch_applied, None);
+        ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
+        // a landing made on the backend is no ring frame's (its START record says what it landed)
+        pump.landed = None;
         if let Some(out) = c.out.take() {
             let be = out.be;
             seq_write(unsafe { &(*be).cseq }, || wr!(be, 1u32, write_closed));
@@ -250,12 +261,14 @@ impl Engine {
         let fb = rd!(c.st, frame_bytes) as usize;
         let mut out = BeOut::new(self.sess_map.ptr, be, fb);
         let pump = c.pump.as_ref().unwrap();
-        crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None);
+        crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         c.out = Some(out);
         let ro = c.rout.as_mut().unwrap();
         ro.off_hold = true;
         ro.takeover = kept == Some(i);
         c.no_mbb = false;
+        // a re-land not made yet goes with the route (a backend lands no offset)
+        c.reland_want = false;
         log!("stream {s}: to backend {i} from the renderer: fed silence until it runs");
         let _ = now;
         true
@@ -291,7 +304,7 @@ impl Engine {
             if f < fill_target {
                 pump.write_silence((fill_target - f) as usize, out);
             }
-            crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None);
+            crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             if tl_owned {
                 // SAFETY: `st` is the stream's page, mapped by its Ctx (`_map`) for as
                 // long as the stream is in `streams`; the core is its timeline's only writer
@@ -361,7 +374,7 @@ impl Engine {
             }
             replayed = ro.core_w - k;
         }
-        crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None);
+        crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         let ro = c.rout.take().unwrap();
         ro.close();
         // its ring unmapped off the tick
@@ -429,12 +442,13 @@ impl Engine {
             let fb = rd!(c.st, frame_bytes) as usize;
             let mut out = BeOut::new(self.sess_map.ptr, be, fb);
             let pump = c.pump.as_ref().unwrap();
-            crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None);
+            crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             c.out = Some(out);
             let ro = c.rout.as_mut().unwrap();
             ro.off_hold = true;
             ro.takeover = true;
             c.no_mbb = false;
+            c.reland_want = false;
             log!("stream {s}: to backend {i} from the renderer, gone with its output: taken over at once");
             self.off_land(s, now);
             break;
@@ -458,6 +472,16 @@ impl Engine {
                 crate::render::Event::Returned => self.render_returned(),
                 crate::render::Event::Attached => self.render_outs_back(),
                 crate::render::Event::Deepen { slot, id, frames } => deepens.push((slot as usize, id, frames)),
+                // the user's lip-sync change: each stream on the renderer route re-lands
+                // (engine/reland.rs); a stream elsewhere lands the offset at its next landing
+                crate::render::Event::Offset { from, to } => {
+                    for (s, c) in self.streams.iter_mut() {
+                        if c.rout.is_some() && c.role == role::PLAYER {
+                            c.reland_want = true;
+                            log!("stream {s}: the Virtual Sound offset {:.3} ms -> {:.3} ms: a live re-land asked", from as f64 / 1e6, to as f64 / 1e6);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -676,6 +700,7 @@ impl Engine {
             }
         }
         let vs_offset = self.renderer.as_ref().map_or(0, |r| r.vs_offset_ns);
+        let renderer_proto = self.renderer.as_ref().map_or(PROTO, |r| r.proto);
         let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns;
         let c = self.streams.get_mut(&s).unwrap();
         let rate = rd!(c.st, rate);
@@ -723,7 +748,7 @@ impl Engine {
                 pump.apply_insert(-n, ro);
             }
             // the timeline counts the dropped frames from this tick on
-            ro.commit(pump.c_e, pump.generation, pump.latch_applied, None);
+            ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             ro.hold = None;
             // landed on its promise: the audio's displacement counts from here
             ro.reanchor();
@@ -805,6 +830,38 @@ impl Engine {
         if c.keep_fill.is_some_and(|k| k.1 != pump.stats.cuts) {
             c.keep_fill = None;
         }
+        // a landing the pump applied: its record, before a frame from its mark is released
+        if let Some((mark, count, vs)) = super::reland::note_landed(pump, ro, &inp, self.delta.get(mode)) {
+            log!("stream {s}: landed at ring frame {mark} ({count} frames in the programme), the content fed early by {:.3} ms from there", vs as f64 / 1e6);
+        }
+        // the user's lip-sync change, live (engine/reland.rs)
+        if c.reland_want {
+            match super::reland::live(pump, ro, &inp, super::reland::delta_used(&c.landing), vs_offset, renderer_proto) {
+                super::reland::Live::Done { dh, mark, fade, h_was, h_now } => {
+                    c.reland_want = false;
+                    // the trim's drift is measured from what its displacement moved by: a
+                    // derivative across the cut is never taken (the mapping does not move with the
+                    // content; a renderer's that did would restart the fit, FIT_JUMP_NS)
+                    self.trim.reanchor();
+                    ro.speed.reanchor_drift();
+                    log!(
+                        "stream {s}: re-landed live for the Virtual Sound offset {:.3} ms: H {h_was} -> {h_now}, {} {} frames at ring frame {mark} after a {fade}-frame fade; the told delay unmoved (hide_shift {})",
+                        vs_offset as f64 / 1e6,
+                        if dh >= 0 { "silence of" } else { "the player's next" },
+                        dh.abs(),
+                        pump.hide_shift
+                    );
+                    if dh < 0 {
+                        log!("stream {s}: (the {} frames dropped are taken as the player writes them)", -dh);
+                    }
+                }
+                super::reland::Live::Wait(_) => {}
+                super::reland::Live::None(why) => {
+                    c.reland_want = false;
+                    log!("stream {s}: no live re-land: {why}");
+                }
+            }
+        }
         // The release clock starts at the first content after a cut, never while the player's
         // clock stands: a seek in the pause hold cut it there, and the cut's H and floor (the
         // only content then, the player paused) were released at once, the renderer playing
@@ -852,6 +909,9 @@ impl Engine {
             let w0 = ro.core_w;
             let seek = pump.pending_fill.is_some_and(|(_, l)| l.kind == latch::FLUSH);
             pump.finish_fill(need, ro);
+            if let Some((mark, _, vs)) = super::reland::note_landed(pump, ro, &inp, self.delta.get(mode)) {
+                log!("stream {s}: landed at ring frame {mark}, the content fed early by {:.3} ms from there", vs as f64 / 1e6);
+            }
             // The renderer starts over from the cut (its output dropped and
             // started again): when it plays is not known until its mapping
             // settles again. The player is told its next frame plays where

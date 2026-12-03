@@ -46,6 +46,13 @@
  * --declare-after-ms M:MS: M ms after the first ring came, a SET says the
  * latency declared is now MS (the renderer's declared figure moving at a film's
  * start: 127.2 ms, then 156.5 ms with a tracked set 0.5 to 2 s later).
+ *
+ * --offset-after-ms M:MS: M ms after the first ring came, a SET says the Virtual Sound
+ * offset is now MS (the user's lip-sync change: proto 5 re-lands the playing stream).
+ * Each ring's re-land records (proto 5) are logged as read ("reland SEQ kind K mark M count
+ * C vs NS at T"), and for a live one the content tags of the ring frame before its fade and of
+ * the first frame after its cut once released ("reland tags SEQ before X after Y at T").
+ * --proto N: its messages say proto N (4: a renderer from before the live re-land).
  */
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
@@ -118,6 +125,8 @@ static unsigned long tail_kept;
 static snd_pcm_t *shared_out;
 /* --map-after-ms: no mapping for this long after a ring came */
 static long map_after_ms;
+/* --proto N: the proto its messages say */
+static uint32_t proto = YSE_PROTO;
 /* when the first ring came (--declare-after-ms) */
 static uint64_t first_ring_at;
 #define LOG(...) do { if (lg) { fprintf(lg, __VA_ARGS__); fputc('\n', lg); fflush(lg); } } while (0)
@@ -160,6 +169,11 @@ struct ring {
 	double lat_sum, lat_means[10];
 	uint64_t lat_n, lat_k;
 	double told;
+	/* proto 5: the re-land records read, and a live one's tags still to log */
+	uint32_t rl_seen, rl_pseq;
+	int rl_pend;
+	uint64_t rl_pmark;
+	int64_t rl_pcount;
 };
 
 static struct ring rings[YSE_MAX_STREAMS];
@@ -197,7 +211,7 @@ static double cap_declared_ms = 20;
 /* --deepen: the DEEPEN sent for stream g (`deepen_after_ms` after its PAUSE) */
 static void ask_deepen(int sock, struct ring *g)
 {
-	struct yse_rmsg d = { .type = YSE_RMSG_DEEPEN, .proto = YSE_PROTO, .slot = g->slot, .id = g->id, .frames = deepen_frames };
+	struct yse_rmsg d = { .type = YSE_RMSG_DEEPEN, .proto = proto, .slot = g->slot, .id = g->id, .frames = deepen_frames };
 	g->deepen_asked = 1;
 	g->deepen_at = 0;
 	send(sock, &d, sizeof(d), MSG_NOSIGNAL);
@@ -730,9 +744,49 @@ static void cap_pass(struct ring *g)
 	}
 }
 
+/* the content tag (the first u32) of ring frame k */
+static uint32_t tag_at(struct ring *g, uint64_t k)
+{
+	uint32_t v;
+	memcpy(&v, g->data + (k % g->h->ring_frames) * (uint64_t)g->fb, 4);
+	return v;
+}
+
+/* proto 5: the re-land records, oldest first, before the frames past their marks are read */
+static void relands(struct ring *g)
+{
+	struct yse_render *h = g->h;
+	if (h->proto < 5)
+		return;
+	uint32_t q = atomic_load_explicit(&h->reland_seq, memory_order_acquire);
+	while (g->rl_seen != q) {
+		uint32_t s = g->rl_seen + 1;
+		struct yse_reland r = h->reland[s % YSE_RELANDS];
+		LOG("reland %u kind %u mark %llu count %lld vs %lld at %llu", s, r.kind, (unsigned long long)r.mark, (long long)r.count,
+		    (long long)r.vs_offset_ns, (unsigned long long)now_raw());
+		if (r.kind == YSE_RELAND_LIVE && !g->rl_pend) {
+			g->rl_pend = 1;
+			g->rl_pseq = s;
+			g->rl_pmark = r.mark;
+			g->rl_pcount = r.count;
+		}
+		g->rl_seen = s;
+	}
+	if (g->rl_pend) {
+		uint64_t after = g->rl_pmark + (g->rl_pcount > 0 ? (uint64_t)g->rl_pcount : 0);
+		uint64_t fade = ((uint64_t)h->rate + 99) / 100;
+		if (atomic_load_explicit(&h->rel, memory_order_acquire) > after && g->rl_pmark > fade) {
+			LOG("reland tags %u before %08x after %08x at %llu", g->rl_pseq, tag_at(g, g->rl_pmark - fade - 1), tag_at(g, after),
+			    (unsigned long long)now_raw());
+			g->rl_pend = 0;
+		}
+	}
+}
+
 static void pass(struct ring *g)
 {
 	struct yse_render *h = g->h;
+	relands(g);
 	/* frozen: nothing written, no mapping (its output is paused); a
 	 * deepening's frames read into its queue */
 	if (g->paused) {
@@ -980,8 +1034,8 @@ int main(int argc, char **argv)
 	const char *sock_path = NULL, *log_path = NULL;
 	double lead_ms = 10, declared_ms = 20, offset_ms = 0;
 	long linger_ms = 0, quit_after = -1;
-	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0;
-	double declare_ms = 0;
+	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0, offset_after = -1;
+	double declare_ms = 0, offset_to_ms = 0;
 	unsigned codecs = 0;
 	int bye_only = 0, no_pause = 0;
 	for (int i = 1; i < argc; i++) {
@@ -1038,6 +1092,12 @@ int main(int argc, char **argv)
 			declare_ms = c ? atof(c + 1) : 0;
 		}
 		else if (!strcmp(a, "--deepen-after-ms")) deepen_after_ms = atol(v);
+		else if (!strcmp(a, "--offset-after-ms")) {
+			offset_after = atol(v);
+			const char *c = strchr(v, ':');
+			offset_to_ms = c ? atof(c + 1) : 0;
+		}
+		else if (!strcmp(a, "--proto")) proto = (uint32_t)atoi(v);
 		else if (!strcmp(a, "--capture")) cap_b = atol(v);
 		else if (!strcmp(a, "--capture-low")) cap_low = atol(v);
 		else if (!strcmp(a, "--capture-set")) cap_set = atol(v);
@@ -1080,12 +1140,12 @@ int main(int argc, char **argv)
 		usleep(10000);
 	}
 	if (bye_only) {
-		struct yse_rmsg b = { .type = YSE_RMSG_BYE, .proto = YSE_PROTO };
+		struct yse_rmsg b = { .type = YSE_RMSG_BYE, .proto = proto };
 		send(sock, &b, sizeof(b), MSG_NOSIGNAL);
 		close(sock);
 		return 0;
 	}
-	struct yse_rmsg h = { .type = YSE_RMSG_HELLO, .proto = YSE_PROTO, .codecs = codecs, .flags = no_pause ? 0 : YSE_RFLAG_PAUSES,
+	struct yse_rmsg h = { .type = YSE_RMSG_HELLO, .proto = proto, .codecs = codecs, .flags = no_pause ? 0 : YSE_RFLAG_PAUSES,
 			      .vs_offset_ns = (int64_t)(offset_ms * 1e6), .lead_ns = (int64_t)(lead_ms * 1e6),
 			      .declared_ns = (int64_t)(declared_ms * 1e6) };
 	send(sock, &h, sizeof(h), MSG_NOSIGNAL);
@@ -1122,6 +1182,13 @@ int main(int argc, char **argv)
 			LOG("declared %.1f ms at %llu", declare_ms, (unsigned long long)now_raw());
 			declare_after = -1;
 		}
+		if (offset_after >= 0 && first_ring_at && now_raw() - first_ring_at >= (uint64_t)offset_after * 1000000ull) {
+			h.type = YSE_RMSG_SET;
+			h.vs_offset_ns = (int64_t)(offset_to_ms * 1e6);
+			send(sock, &h, sizeof(h), MSG_NOSIGNAL);
+			LOG("offset %.1f ms at %llu", offset_to_ms, (unsigned long long)now_raw());
+			offset_after = -1;
+		}
 		if (die_after >= 0 && (long)ms >= die_after) {
 			LOG("dies at %llu", (unsigned long long)now_raw());
 			_exit(3);
@@ -1140,7 +1207,7 @@ int main(int argc, char **argv)
 			_exit(0);
 		}
 		if (bye_after >= 0 && (long)ms >= bye_after) {
-			struct yse_rmsg b = { .type = YSE_RMSG_BYE, .proto = YSE_PROTO };
+			struct yse_rmsg b = { .type = YSE_RMSG_BYE, .proto = proto };
 			send(sock, &b, sizeof(b), MSG_NOSIGNAL);
 			LOG("bye at %llu", (unsigned long long)now_raw());
 			/* --linger-ms N: as a renderer after its BYE: it writes nothing more and its output

@@ -18,7 +18,7 @@
  * The told delay (plugin, every snd_pcm_delay):
  *   X(t)  = x0 + (t - t0) / ns_per_frame        stream frame at the driver point
  *   exact = max(e - X(t), 0) + (wpos - c_e)     frames until frame wpos is there
- *   told  = exact - hide + pending              (H is not told)
+ *   told  = exact - hide - hide_shift + pending (H and the live re-lands are not told)
  * e and c_e are the end of everything committed and the client frame that
  * follows it; frames still in the plugin ring follow without gaps.
  */
@@ -35,8 +35,15 @@
 #endif
 
 /* 3: the render ring's rate (rate_ask_ppb, rate_applied_ppb)
- * 4: the renderer's input made deeper in the pause hold (YSE_RMSG_DEEPEN) */
-#define YSE_PROTO 4
+ * 4: the renderer's input made deeper in the pause hold (YSE_RMSG_DEEPEN)
+ * 5: the live re-land: a SET that moves vs_offset_ns moves a playing stream's content at once
+ *    (yse_timeline.hide_shift, yse_latch.keep, yse_backend.hide_shift, yse_render.reland).
+ *    The plugin, the holder and the core are one package and speak 5 only. A renderer may
+ *    speak 4 (YSE_PROTO_RENDERER_MIN): it is taken, its messages and rings carry 4, and its
+ *    SETs re-land nothing (the offset goes in at the next landing, as before 5) */
+#define YSE_PROTO 5
+#define YSE_PROTO_RENDERER_MIN 4
+#define YSE_RELANDS 16
 #define YSE_MAX_CH 8
 #define YSE_LATCHES 16
 #define YSE_MAX_BACKENDS 4
@@ -108,6 +115,12 @@ struct yse_latch {
 	int64_t hide;   /* H in force for the told delay from this latch on (frames) */
 	int64_t insert; /* frames the consumer inserts before wpos (> 0) or drops from wpos on (< 0):
 			 * hide minus the hide before (GEN: hide itself), so the told delay stays continuous */
+	/* proto 5: 1 when the latch keeps the H in force (a DROP; a LAND in the display mode H was
+	 * taken for): the live re-lands' shift stays in force across it. 0: it lands H whole (GEN,
+	 * FLUSH: their cut takes the shift; a LAND into another mode: its insertion less the shift
+	 * goes in, so H is the latch's after it) */
+	uint32_t keep;
+	uint32_t _r;
 };
 
 struct yse_timeline {
@@ -127,6 +140,11 @@ struct yse_timeline {
 	int64_t x_end;            /* stream frame the driver point stops at, running or not:
 				   * past the last frame written to the backend playing, only
 				   * its silence fill plays and no frame passes (INT64_MAX: none) */
+	/* proto 5: frames the live re-lands moved the content by since the last landing
+	 * (positive: later), published with the e and c_e that moved by them, so the told
+	 * delay (exact - hide - hide_shift + pending) does not move. 0 from a GEN or FLUSH's
+	 * cut on (the latch's H lands whole, once) */
+	int64_t hide_shift;
 };
 
 struct yse_stream {
@@ -382,6 +400,7 @@ struct yse_backend {
 	uint64_t cut_from;     /* core position where the frames after the cut begin */
 	uint32_t write_closed; /* no frames after core_w: play out, then close */
 	uint32_t any_boundary; /* PCM: every frame is a unit boundary */
+	int64_t hide_shift;    /* proto 5: the timeline's hide_shift with this commit (the holder publishes it) */
 	/* unit starts (core positions), so a cut never breaks a burst */
 	YSE_ATOMIC(uint64_t) ub_w;
 	uint64_t ub[YSE_UB];
@@ -556,6 +575,26 @@ enum yse_stream_role {
 	YSE_ROLE_RENDER = 1,
 };
 
+/* Proto 5: a record of the render ring's (yse_render.reland): from ring frame `mark` on, the
+ * content is fed early by `vs_offset_ns` */
+struct yse_reland {
+	uint64_t mark;        /* ring (content) frame the change takes effect at */
+	int64_t count;        /* LIVE: frames of silence inserted at mark (> 0), or the player's
+			       * frames dropped at mark (< 0: the frame at mark is the one after
+			       * them); LANDING: frames a LAND inserted (> 0) or dropped (< 0) in
+			       * the programme at mark (a cut's landing: 0); START: 0 */
+	int64_t vs_offset_ns; /* the offset the content is fed early by from mark on: LIVE, the
+			       * SET's; LANDING and START, the one its H realises (to half a frame) */
+	uint32_t kind;        /* enum yse_reland_kind */
+	uint32_t _r;
+};
+
+enum yse_reland_kind {
+	YSE_RELAND_LIVE = 1,    /* a SET moved the offset: count frames in or out at mark, 10 ms faded before it (PCM) */
+	YSE_RELAND_LANDING = 2, /* a landing (a seek, a generation, a LAND into another mode) from mark on */
+	YSE_RELAND_START = 3,   /* the ring's first content (mark 0): the offset the stream carries onto the route */
+};
+
 struct yse_render {
 	/* fixed by the core */
 	uint32_t magic;
@@ -608,6 +647,17 @@ struct yse_render {
 	 * resampler for the stream's life, at 1 when asked 0 */
 	YSE_ATOMIC(int64_t) rate_ask_ppb;     /* core-written */
 	YSE_ATOMIC(int64_t) rate_applied_ppb; /* renderer-written */
+
+	/* Proto 5 (a ring of proto 4 has them too; its renderer does not read them): where the
+	 * offset the content is fed early by changes. Core-written: record reland_seq %
+	 * YSE_RELANDS whole, then reland_seq (release); before any frame from its mark is
+	 * released. The renderer reads reland_seq (acquire), then each record it has not seen,
+	 * oldest first, before it reads past the record's mark. A record is overwritten
+	 * YSE_RELANDS later only once the renderer's reads (r) are past its mark: the core
+	 * waits for that before a live re-land. See PROTO5.md for the reading rules */
+	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
+	uint32_t _r5;
+	struct yse_reland reland[YSE_RELANDS];
 };
 
 /* The renderer's file, read by the player (/run/yse/renderer): created by the
@@ -684,7 +734,9 @@ struct yse_rmsg {
 	uint32_t id;
 	uint32_t flags; /* YSE_RFLAG_* */
 	union {
-		int64_t vs_offset_ns; /* HELLO, SET: the one global Virtual Sound offset: positive plays the sound earlier */
+		int64_t vs_offset_ns; /* HELLO, SET: the one global Virtual Sound offset: positive plays the sound earlier.
+				       * Proto 5: a SET that moves it re-lands each playing stream at once
+				       * (yse_render.reland, kind LIVE) */
 		int64_t t_ns;         /* PAUSE, RESUME (CLOCK_MONOTONIC_RAW) */
 		int64_t rel_to;       /* DEEPEN, core -> renderer: the release the frames granted take `rel` to */
 	};

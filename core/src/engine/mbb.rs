@@ -86,7 +86,7 @@ impl crate::pump::Output for Shadow {
         }
         self.w += n;
     }
-    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>) {
+    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, _hide_shift: i64) {
         self.c_e = c_e;
         self.generation = generation;
         self.applied = applied;
@@ -152,7 +152,7 @@ impl Engine {
         let Some(mut ro) = self.new_render(s) else { return };
         let c = self.streams.get_mut(&s).unwrap();
         let p = c.pump.as_ref().unwrap();
-        ro.commit(p.c_e, p.generation, p.latch_applied, None);
+        ro.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
         c.pre = Some(Pre { ro, tee: None, j0: 0, since: now, said: false });
         log!("stream {s}: to the renderer, make before break: it plays direct until the renderer's output carries it");
     }
@@ -217,14 +217,14 @@ impl Engine {
             sum += inp.latch(q).insert;
             q = q.wrapping_add(1);
         }
-        pm.pending_fill = Some((pm.latch_done, Latch { kind: latch::GEN, generation: pm.generation, wpos: pm.rd, hide: 0, insert: sum }));
+        pm.pending_fill = Some((pm.latch_done, Latch { kind: latch::GEN, generation: pm.generation, wpos: pm.rd, hide: 0, insert: sum, ..Default::default() }));
         // a second of the stream: what the backend's pipeline holds is a few ms, the rest is
         // what the splice may still need behind the play position
         let cap = rate as u64;
         // its frame 0 plays a pipeline's target after now, as a fresh backend's first frame
         let x = -(target as f64);
         let mut sh = Shadow { player: p, be, m0: m_now - x, buf: vec![0u8; cap as usize * fb], cap, fb, w: 0, x, npf: 1e9 / rate as f64, c_e: pm.c_e, generation: pm.generation, applied: pm.latch_applied, cut: None };
-        crate::pump::Output::commit(&mut sh, pm.c_e, pm.generation, pm.latch_applied, None);
+        crate::pump::Output::commit(&mut sh, pm.c_e, pm.generation, pm.latch_applied, None, pm.hide_shift);
         c.pump = Some(pm);
         c.shadow = Some(sh);
         c.claim_asked = false;
@@ -324,7 +324,7 @@ impl Engine {
         let inp = c.input();
         let st = c.st;
         let Some(main) = c.pump.as_ref() else { return false };
-        let (main_c_e, main_rd, main_gen, main_applied, main_done) = (main.c_e, main.rd, main.generation, main.latch_applied, main.latch_done);
+        let (main_c_e, main_rd, main_gen, main_applied, main_done, main_shift) = (main.c_e, main.rd, main.generation, main.latch_applied, main.latch_done, main.hide_shift);
         let quiet = inp.latch_seq() == main_done && main.pending_fill.is_none() && inp.state() == state::RUNNING && c.soft.is_none();
         let pre = c.pre.as_mut().unwrap();
         pre.ro.read_mapping(now);
@@ -337,7 +337,7 @@ impl Engine {
             if f < target {
                 main.write_silence((target - f) as usize, &mut pre.ro);
             }
-            pre.ro.commit(main_c_e, main_gen, main_applied, None);
+            pre.ro.commit(main_c_e, main_gen, main_applied, None, main_shift);
             if quiet
                 && let Some(off) = pre.ro.landing_off()
                 && let Some(j) = client_at(st, (off + pre.ro.core_w as f64 * pre.ro.npf) as u64)
@@ -349,6 +349,7 @@ impl Engine {
                 t.generation = main_gen;
                 t.latch_done = main_done;
                 t.latch_applied = main_applied;
+                t.hide_shift = main_shift;
                 if t.rd > j {
                     // the renderer's latency shorter than the direct pipeline: silence for the
                     // frames the player's own pump has taken already
@@ -438,7 +439,8 @@ impl Engine {
             (b, sh.c_e, sh.generation, sh.applied)
         };
         crate::pump::Output::write(&mut out, &frames);
-        crate::pump::Output::commit(&mut out, c_e, g, a, None);
+        // (the renderer's own output's commit: no live re-land moves its content)
+        crate::pump::Output::commit(&mut out, c_e, g, a, None, 0);
         let be = out.be;
         // the player's stream: the renderer route, its timeline the core's from now
         self.slot(s).core_tl.store(super::vs::CORE_TL_ASKED, Ordering::Release);
@@ -448,7 +450,7 @@ impl Engine {
         match tee.filter(|_| !idle) {
             Some(tee) => {
                 unsafe { (*c.st).rpos.store(tee.rd, Ordering::Release) };
-                ro.commit(tee.c_e, tee.generation, tee.latch_applied, None);
+                ro.commit(tee.c_e, tee.generation, tee.latch_applied, None, tee.hide_shift);
                 c.pump = Some(tee);
             }
             None => {
@@ -457,6 +459,10 @@ impl Engine {
                 let ahead = m_now.map_or(0.0, |m| (dma_p as f64 - m).max(0.0));
                 let t0 = now + (ahead * 1e9 / rate as f64) as u64;
                 ro.hold = Some(crate::render::Hold { t0, c_sw: main_c_e, applied: main_applied, woke: false });
+                // a landing made on the backend is no ring frame's (the START record says it)
+                if let Some(p) = c.pump.as_mut() {
+                    p.landed = None;
+                }
             }
         }
         ro.reanchor();

@@ -106,7 +106,8 @@ fn recv_rmsg(fd: RawFd) -> io::Result<Option<RMsg>> {
         let e = io::Error::last_os_error();
         return if e.kind() == io::ErrorKind::WouldBlock { Ok(None) } else { Err(e) };
     }
-    if n as usize != std::mem::size_of::<RMsg>() || m.proto != PROTO {
+    // a proto-4 renderer is taken and renders as before it (no live re-land: yse_shm.h)
+    if n as usize != std::mem::size_of::<RMsg>() || !(PROTO_RENDERER_MIN..=PROTO).contains(&m.proto) {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "renderer message"));
     }
     Ok(Some(m))
@@ -129,6 +130,9 @@ pub enum Event {
     Returned,
     /// new codecs, offset, lead or latency
     Changed,
+    /// a SET changed the Virtual Sound offset (ns, before and after): a stream on the renderer
+    /// route re-lands live (engine/reland.rs) when the renderer speaks proto 5
+    Offset { from: i64, to: i64 },
     /// in the pause hold, the renderer asks `frames` more of a player
     /// stream's content released ahead of what it plays (YSE_RMSG_DEEPEN:
     /// its input made deeper in place); answered with what is granted
@@ -148,6 +152,8 @@ pub struct Renderer {
     /// it takes PAUSE and RESUME (HELLO's rflag::PAUSES): the renderer route's
     /// pause hold is made for it only
     pub pauses: bool,
+    /// the proto its HELLO said (PROTO_RENDERER_MIN..=PROTO): its messages and rings carry it
+    pub proto: u32,
     file: Option<crate::shm::Map>,
 }
 
@@ -166,7 +172,7 @@ impl Renderer {
             },
             None => None,
         };
-        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, file };
+        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, proto: PROTO, file };
         r.publish_file(0);
         Ok(r)
     }
@@ -215,7 +221,9 @@ impl Renderer {
                     rmsg::HELLO | rmsg::SET => {
                         let was = self.attached;
                         let back = self.lost;
+                        let from = self.vs_offset_ns;
                         self.lost = false;
+                        self.proto = m.proto;
                         self.codecs = m.codecs;
                         self.vs_offset_ns = m.vs_offset_ns;
                         self.lead_ns = m.lead_ns.max(0);
@@ -233,6 +241,12 @@ impl Renderer {
                             if self.pauses { ", it pauses" } else { ", no pause hold" }
                         );
                         ev.push(if was { Event::Changed } else { Event::Attached });
+                        // the user's lip-sync change: a SET, attached, its offset moved. Nothing
+                        // else re-lands (a HELLO, a renderer back after it was lost: the offset
+                        // goes in at the next landing, as before)
+                        if was && !back && m.kind == rmsg::SET && m.vs_offset_ns != from {
+                            ev.push(Event::Offset { from, to: m.vs_offset_ns });
+                        }
                         if back {
                             log!("renderer back: its streams go to it again");
                             ev.push(Event::Returned);
@@ -283,16 +297,21 @@ impl Renderer {
         self.attached && (!iec || (codec < 32 && self.codecs & (1 << codec) != 0))
     }
 
+    /// a message in the proto the renderer speaks
+    fn msg(&self, kind: u32) -> RMsg {
+        RMsg { proto: self.proto, ..RMsg::new(kind) }
+    }
+
     pub fn send_stream(&self, slot: u32, id: u32, fd: RawFd) -> bool {
         let Some(c) = &self.conn else { return false };
-        let m = RMsg { slot, id, ..RMsg::new(rmsg::STREAM) };
+        let m = RMsg { slot, id, ..self.msg(rmsg::STREAM) };
         send_rmsg(c.as_raw_fd(), &m, Some(fd)).is_ok()
     }
 
     /// the pause hold: the clock stopped at `t_stop`; the renderer freezes
     pub fn send_pause(&self, slot: u32, id: u32, t_stop: u64) -> bool {
         let Some(c) = &self.conn else { return false };
-        let m = RMsg { slot, id, vs_offset_ns: t_stop as i64, ..RMsg::new(rmsg::PAUSE) };
+        let m = RMsg { slot, id, vs_offset_ns: t_stop as i64, ..self.msg(rmsg::PAUSE) };
         send_rmsg(c.as_raw_fd(), &m, None).is_ok()
     }
 
@@ -300,7 +319,7 @@ impl Renderer {
     /// content moved by `shift` ns), or it was cut
     pub fn send_resume(&self, slot: u32, id: u32, t: u64, shift: i64, cut: bool) {
         if let Some(c) = &self.conn {
-            let m = RMsg { slot, id, flags: if cut { rflag::CUT } else { 0 }, vs_offset_ns: t as i64, lead_ns: shift, ..RMsg::new(rmsg::RESUME) };
+            let m = RMsg { slot, id, flags: if cut { rflag::CUT } else { 0 }, vs_offset_ns: t as i64, lead_ns: shift, ..self.msg(rmsg::RESUME) };
             let _ = send_rmsg(c.as_raw_fd(), &m, None);
         }
     }
@@ -308,14 +327,14 @@ impl Renderer {
     /// the answer to a DEEPEN: `frames` granted (0: refused), the release they take `rel` to
     pub fn send_deepen(&self, slot: u32, id: u32, frames: u64, rel_to: u64) {
         if let Some(c) = &self.conn {
-            let m = RMsg { slot, id, lead_ns: frames as i64, vs_offset_ns: rel_to as i64, ..RMsg::new(rmsg::DEEPEN) };
+            let m = RMsg { slot, id, lead_ns: frames as i64, vs_offset_ns: rel_to as i64, ..self.msg(rmsg::DEEPEN) };
             let _ = send_rmsg(c.as_raw_fd(), &m, None);
         }
     }
 
     pub fn send_gone(&self, slot: u32, id: u32) {
         if let Some(c) = &self.conn {
-            let m = RMsg { slot, id, ..RMsg::new(rmsg::GONE) };
+            let m = RMsg { slot, id, ..self.msg(rmsg::GONE) };
             let _ = send_rmsg(c.as_raw_fd(), &m, None);
         }
     }
@@ -561,9 +580,65 @@ pub struct RenderOut {
     out_gap_ns: f64,
     /// when a told gap began to show part of the way (`take_out_gap`)
     out_gap_since: Option<f64>,
+    /// the stream's sample format and channels (the live re-land's fade)
+    pub format: i32,
+    pub channels: usize,
+    /// the live re-lands' shift committed with the content (the timeline's hide_shift)
+    pub hide_shift: i64,
+    /// the ring's end when the live re-land last faded or cut it: the tail there is the
+    /// fade's end already (silence after it, or nothing written since), faded again by none
+    pub faded_at: Option<u64>,
+    /// the newest re-land record written (yse_render.reland_seq)
+    reland_seq: u32,
 }
 
 unsafe impl Send for RenderOut {}
+
+/// The gain of frame k of a fade of n frames down to silence: the raised cosine binaurald's
+/// stop ramp uses (continuity.rs `ramp_out`: 1 - raised_cosine(k + 1, n + 1)), so a cut the
+/// core fades and one the renderer fades end alike; the frame after the last is at 0
+pub fn fade_gain(k: u64, n: u64) -> f64 {
+    0.5 + 0.5 * (std::f64::consts::PI * (k + 1) as f64 / (n + 1) as f64).cos()
+}
+
+/// one frame's samples scaled by `g`, in place, in the stream's sample format (PCM only)
+fn scale_frame(f: &mut [u8], format: i32, g: f64) {
+    match format {
+        fmt::S16_LE => {
+            for c in f.chunks_exact_mut(2) {
+                let v = i16::from_le_bytes([c[0], c[1]]) as f64 * g;
+                c.copy_from_slice(&(v.round() as i16).to_le_bytes());
+            }
+        }
+        fmt::S32_LE => {
+            for c in f.chunks_exact_mut(4) {
+                let v = i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 * g;
+                c.copy_from_slice(&(v.round() as i32).to_le_bytes());
+            }
+        }
+        fmt::S24_LE => {
+            // 24 bits in the low three bytes, sign-extended into the fourth
+            for c in f.chunks_exact_mut(4) {
+                let v = (i32::from_le_bytes([c[0], c[1], c[2], c[3]]) << 8) >> 8;
+                c.copy_from_slice(&((v as f64 * g).round() as i32).to_le_bytes());
+            }
+        }
+        fmt::S24_3LE => {
+            for c in f.chunks_exact_mut(3) {
+                let v = (i32::from_le_bytes([0, c[0], c[1], c[2]]) >> 8) as f64 * g;
+                let b = ((v.round() as i32) << 8).to_le_bytes();
+                c.copy_from_slice(&b[1..4]);
+            }
+        }
+        fmt::FLOAT_LE => {
+            for c in f.chunks_exact_mut(4) {
+                let v = f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64 * g;
+                c.copy_from_slice(&(v as f32).to_le_bytes());
+            }
+        }
+        _ => {}
+    }
+}
 
 /// the fit's window: the mapping samples of the last FIT_WINDOW_NS, at most
 /// FIT_N of them. By time, not count: a renderer publishes at its own rate
@@ -633,7 +708,7 @@ pub const LAND_SAMPLES: usize = 16;
 
 impl RenderOut {
     /// a ring of `seconds` of the stream's format
-    pub fn new(fmt: &crate::route::StreamFormat, fb: usize, slot: u32, id: u32, lead_ns: i64, declared_ns: i64) -> io::Result<RenderOut> {
+    pub fn new(fmt: &crate::route::StreamFormat, fb: usize, slot: u32, id: u32, lead_ns: i64, declared_ns: i64, proto: u32) -> io::Result<RenderOut> {
         let ring_frames = (fmt.rate as u64 * 3).max(4096);
         let hdr_len = std::mem::size_of::<Render>().next_multiple_of(4096);
         let len = hdr_len + ring_frames as usize * fb;
@@ -652,7 +727,8 @@ impl RenderOut {
         let rate = fmt.rate;
         let declared = (declared_ns.max(0) as u128 * rate as u128 / 1_000_000_000) as u64;
         unsafe {
-            (*hdr).proto = PROTO;
+            // the renderer's own proto: a proto-4 renderer finds the ring it knows
+            (*hdr).proto = proto;
             (*hdr).rate = rate;
             (*hdr).channels = fmt.channels;
             (*hdr).format = fmt.format;
@@ -727,7 +803,63 @@ impl RenderOut {
             lead_to: None,
             out_gap_ns: 0.0,
             out_gap_since: None,
+            format: fmt.format,
+            channels: fmt.channels as usize,
+            hide_shift: 0,
+            faded_at: None,
+            reland_seq: 0,
         })
+    }
+
+    /// The ring's last `n` frames (the newest content, not released: the caller makes sure)
+    /// faded down to silence, in place (PCM only)
+    pub fn fade_tail(&mut self, n: u64) {
+        let n = n.min(self.core_w);
+        for k in 0..n {
+            let pos = ((self.core_w - n + k) % self.ring_frames) as usize;
+            // SAFETY: pos < ring_frames: the frame lies inside the mapped ring
+            let f = unsafe { std::slice::from_raw_parts_mut(self.ring.add(pos * self.fb), self.fb) };
+            scale_frame(f, self.format, fade_gain(k, n));
+        }
+        self.faded_at = Some(self.core_w);
+    }
+
+    /// The record of re-land `seq` (yse_shm.h `yse_reland`) is still to be read: its mark is
+    /// not behind the renderer's reads. A record is overwritten 16 later only once it is not
+    pub fn reland_slot_free(&self) -> bool {
+        let next = self.reland_seq.wrapping_add(1);
+        if (next as usize) <= RELANDS {
+            return true;
+        }
+        let old = self.h().reland[next as usize % RELANDS];
+        old.mark <= self.read_pos() || self.orphan
+    }
+
+    /// A re-land record (yse_shm.h): written whole, then `reland_seq` (release); before any
+    /// frame from `mark` on is released. True if it overwrote one the renderer had not
+    /// reached (said as a defect by the caller)
+    pub fn write_reland(&mut self, mark: u64, count: i64, vs_offset_ns: i64, kind: u32) -> bool {
+        let lost = !self.reland_slot_free();
+        let seq = self.reland_seq.wrapping_add(1);
+        let rec = Reland { mark, count, vs_offset_ns, kind, _r: 0 };
+        // SAFETY: the header lives as long as the mapping; the record's slot is the core's
+        // to write (the renderer reads it after the sequence)
+        unsafe { std::ptr::write_volatile(std::ptr::addr_of_mut!((*self.hdr).reland[seq as usize % RELANDS]), rec) };
+        self.h().reland_seq.store(seq, Ordering::Release);
+        self.reland_seq = seq;
+        lost
+    }
+
+    /// everything written released (tests)
+    #[cfg(test)]
+    pub fn release_all_for_test(&mut self) {
+        self.rel = self.core_w;
+        self.h().rel.store(self.rel, Ordering::Release);
+    }
+
+    /// the newest re-land record written (its sequence and itself)
+    pub fn last_reland(&self) -> Option<(u32, Reland)> {
+        (self.reland_seq != 0).then(|| (self.reland_seq, self.h().reland[self.reland_seq as usize % RELANDS]))
     }
 
     /// every page of the mapping touched by a write of what it holds (the header kept), so
@@ -1451,6 +1583,8 @@ pub struct RingAsk {
     pub fb: usize,
     pub lead_ns: i64,
     pub declared_ns: i64,
+    /// the renderer's proto, the ring's
+    pub proto: u32,
 }
 
 enum RingJob {
@@ -1483,7 +1617,7 @@ impl RingMaker {
                 for j in jobs {
                     match j {
                         RingJob::Make(a) => {
-                            let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns).inspect(|ro| ro.prefault());
+                            let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns, a.proto).inspect(|ro| ro.prefault());
                             if done.send((a, r)).is_err() {
                                 return;
                             }
@@ -1559,8 +1693,9 @@ impl crate::pump::Output for RenderOut {
         }
         self.core_w += frames;
     }
-    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>) {
+    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>, hide_shift: i64) {
         self.c_e = c_e;
+        self.hide_shift = hide_shift;
         self.generation = generation;
         self.applied = latch_applied;
         if let Some(f) = cut_from {
@@ -1639,6 +1774,7 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
         std::ptr::write_volatile(&mut (*tl).c_e, ro.c_e);
         std::ptr::write_volatile(&mut (*tl).e_client, ro.core_w as i64);
         std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
+        std::ptr::write_volatile(&mut (*tl).hide_shift, ro.hide_shift);
         std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
     }) };
 }
@@ -1668,6 +1804,7 @@ unsafe fn publish_paused(st: *mut Stream, ro: &RenderOut, p: &Paused) {
         std::ptr::write_volatile(&mut (*tl).c_e, ro.c_e);
         std::ptr::write_volatile(&mut (*tl).e_client, ro.core_w as i64);
         std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
+        std::ptr::write_volatile(&mut (*tl).hide_shift, ro.hide_shift);
         std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
     }) };
 }
@@ -1707,6 +1844,7 @@ unsafe fn publish_held(st: *mut Stream, ro: &RenderOut, h: &Hold, now: u64) {
         std::ptr::write_volatile(&mut (*tl).c_e, h.c_sw + d);
         std::ptr::write_volatile(&mut (*tl).e_client, e);
         std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
+        std::ptr::write_volatile(&mut (*tl).hide_shift, ro.hide_shift);
         std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
     }) };
 }
@@ -1719,7 +1857,7 @@ mod tests {
 
     fn ro() -> RenderOut {
         let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
-        RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000).unwrap()
+        RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, PROTO).unwrap()
     }
 
     fn map(r: &mut RenderOut, k: i64, t_k: u64, running: bool) {
@@ -2301,7 +2439,7 @@ mod tests {
         let mut r = ro();
         r.write(&vec![0u8; 4800 * 4]);
         map(&mut r, 100, 2_000_000_000, true);
-        r.commit(4800, 2, 1, Some(4000));
+        r.commit(4800, 2, 1, Some(4000), 0);
         assert!(r.cut_pending && r.fit.is_none());
         map(&mut r, 200, 2_100_000_000, true);
         assert!(r.cut_pending, "the renderer has not acknowledged");

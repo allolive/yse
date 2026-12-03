@@ -100,6 +100,7 @@ struct yse {
 	uint32_t pr_gen, pr_latch;
 	uint64_t pr_wpos;
 	int64_t pr_e;
+	int64_t pr_shift; /* the timeline's hide_shift the promise was made with */
 
 	uint64_t clamp_frames;
 	snd_pcm_uframes_t stop_threshold; /* the client's, read at prepare */
@@ -288,6 +289,7 @@ static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
 	l->gen = y->gen;
 	l->wpos = wpos;
 	l->hide = hide;
+	l->keep = keep; /* proto 5: the live re-lands' shift stays across it */
 	/* GEN and FLUSH: the cut rebuilds the pipeline from the driver point, the
 	 * H inserted before goes with it, so the whole H goes in again; LAND
 	 * cuts nothing and moves by the difference; DROP keeps nothing to move */
@@ -344,6 +346,7 @@ static int tl_read(struct yse *y, struct yse_timeline *out)
 		out->e_client = t->e_client;
 		out->pub_ns = t->pub_ns;
 		out->x_end = t->x_end;
+		out->hide_shift = t->hide_shift;
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&t->seq, memory_order_relaxed) == s1)
 			return 0;
@@ -411,12 +414,15 @@ static int64_t told_frames(struct yse *y)
 		double keep = (double)st->promise_keep;
 		/* renewed when the consumer applied a latch: its insertion is in e
 		 * from then on and no longer pending, though c_e may not move */
+		/* and when a live re-land moved the end with the shift (silence inserted: e moved,
+		 * c_e did not): the promise's e is the timeline's from then on */
 		if (!y->pr_valid || y->pr_gen != y->gen || y->pr_wpos != tl.c_e || y->pr_latch != tl.latch_applied ||
-		    (double)y->pr_e - x < keep) {
+		    y->pr_shift != tl.hide_shift || (double)y->pr_e - x < keep) {
 			y->pr_valid = 1;
 			y->pr_gen = y->gen;
 			y->pr_wpos = tl.c_e;
 			y->pr_latch = tl.latch_applied;
+			y->pr_shift = tl.hide_shift;
 			y->pr_e = tl.e;
 			uint32_t q = atomic_load_explicit(&st->pr_seq, memory_order_relaxed);
 			atomic_store_explicit(&st->pr_seq, q + 1, memory_order_relaxed);
@@ -431,7 +437,9 @@ static int64_t told_frames(struct yse *y)
 	double ahead = (double)tl.e - x;
 	if (ahead < 0)
 		ahead = 0;
-	double told = ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur + (double)pending;
+	/* the live re-lands' shift (proto 5): what they moved the content by, hidden as H is, so
+	 * the told delay never moves at one; published with the end it moved */
+	double told = ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur - (double)tl.hide_shift + (double)pending;
 	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
 }
 
@@ -551,7 +559,14 @@ static int64_t unplayed(struct yse *y)
 	double ahead = (double)tl.e_client - x;
 	if (ahead < 0)
 		ahead = 0;
-	return (int64_t)wpos - (int64_t)c_e + (int64_t)ahead;
+	/* c_e past wpos: a drop runs (a landing's, or a live re-land's larger than the player
+	 * had written) and takes the player's frames as it writes them, none of them played.
+	 * What it owes the drop is no frame of its own unplayed, nor one played: what plays
+	 * meanwhile is what the engine has ahead, and the player's underrun is that running out */
+	int64_t written = (int64_t)wpos - (int64_t)c_e;
+	if (written < 0)
+		written = 0;
+	return written + (int64_t)ahead;
 }
 
 /* The engine took nothing from a running stream with frames waiting for

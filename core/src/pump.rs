@@ -43,9 +43,10 @@ pub trait Output {
     /// one unit (a unit boundary at its start)
     fn write(&mut self, bytes: &[u8]);
     /// publish: the client frame after everything written, its generation,
-    /// the newest latch applied, and a cut from `cut_from` back (unread
-    /// frames before it are dropped, then the DMA tail)
-    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>);
+    /// the newest latch applied, a cut from `cut_from` back (unread
+    /// frames before it are dropped, then the DMA tail), and the live re-lands' shift in
+    /// force with them (yse_shm.h: the timeline's hide_shift)
+    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>, hide_shift: i64);
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -95,6 +96,17 @@ pub struct Pump {
     /// measure what is left ahead of the boundary and hold the real fill at
     /// the floor ([`Pump::finish_fill`]), then its H goes in
     pub pending_fill: Option<(u32, Latch)>,
+    /// What the live re-lands (engine/reland.rs) moved the content by since the last landing,
+    /// frames (positive: later): the timeline's hide_shift (yse_shm.h), committed with every
+    /// commit so it changes in the same publish as the frames it accounts for. A GEN or
+    /// FLUSH's cut takes it to 0 (what the re-lands moved goes with the cut, the latch's H goes
+    /// in whole); a LAND into another display mode folds it into its insertion (the H it lands
+    /// is whole); a latch that keeps H keeps it
+    pub hide_shift: i64,
+    /// a landing applied since the engine last looked (`take_landed`): (its latch, the core
+    /// frame its content starts at, the frames it inserted in the programme (a LAND's; 0 for a
+    /// cut's, whose H lies after the cut))
+    pub landed: Option<(u32, u64, i64)>,
     buf: Vec<u8>,
 }
 
@@ -125,6 +137,8 @@ impl Pump {
             codec_rate: None,
             chunk: None,
             pending_fill: None,
+            hide_shift: 0,
+            landed: None,
             buf: Vec::new(),
         }
         .with_kodi_default()
@@ -209,6 +223,7 @@ impl Pump {
     /// then the latch's own insertion (hidden), then the latch is done
     pub fn finish_fill(&mut self, fill: u64, out: &mut dyn Output) {
         let Some((seq, l)) = self.pending_fill.take() else { return };
+        self.landed = Some((seq, out.written(), 0));
         if fill > 0 {
             self.pad(fill, out);
             self.stats.floor_frames += fill;
@@ -223,7 +238,7 @@ impl Pump {
         }
         self.latch_done = seq;
         self.latch_applied = seq;
-        out.commit(self.c_e, self.generation, self.latch_applied, None);
+        out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
     }
 
     /// a cut is queued after `seq`: a FLUSH or DROP of `generation`, or a GEN
@@ -294,7 +309,7 @@ impl Pump {
         if l.kind == latch::LAND && cut_after {
             self.latch_done = seq;
             self.latch_applied = seq;
-            out.commit(self.c_e, self.generation, self.latch_applied, None);
+            out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
             return Some(None);
         }
         let mut ack = None;
@@ -319,25 +334,39 @@ impl Pump {
             self.stats.cuts += 1;
         }
         // GEN and FLUSH: the cut goes out now; the fill to the floor and the
-        // insertion wait for the holder to have cut (finish_fill)
+        // insertion wait for the holder to have cut (finish_fill). What the live re-lands
+        // moved goes with the cut: the shift is 0 from the cut's own commit on, so the told
+        // delay counts the latch's whole H (pending) against what is left, once
         if l.kind == latch::GEN || (l.kind == latch::FLUSH && current) {
-            out.commit(self.c_e, self.generation, self.latch_applied, cut_from);
+            self.hide_shift = 0;
+            out.commit(self.c_e, self.generation, self.latch_applied, cut_from, self.hide_shift);
             self.pending_fill = Some((seq, l));
             return Some(ack);
         }
         if current || l.kind == latch::GEN {
-            if l.insert > 0 {
-                self.pad(l.insert as u64, out);
-                self.stats.inserted_frames += l.insert as u64;
-            } else if l.insert < 0 {
-                let d = (-l.insert) as u64;
+            // A LAND that lands H whole (into another display mode: the plugin's insertion is
+            // its H less the H it told before) lands it against the H in force, the shift of
+            // the live re-lands in it: that much less goes in, and the shift is 0 after it.
+            // The told delay is continuous across it (the plugin counts the latch's insertion
+            // pending, and the shift, until this commit). A LAND that keeps H keeps the shift
+            let mut insert = l.insert;
+            if l.kind == latch::LAND && l.keep == 0 {
+                insert -= self.hide_shift;
+                self.hide_shift = 0;
+                self.landed = Some((seq, out.written(), insert));
+            }
+            if insert > 0 {
+                self.pad(insert as u64, out);
+                self.stats.inserted_frames += insert as u64;
+            } else if insert < 0 {
+                let d = (-insert) as u64;
                 self.skip_to = Some(self.rd + d);
                 self.c_e = self.rd + d;
             }
         }
         self.latch_done = seq;
         self.latch_applied = seq;
-        out.commit(self.c_e, self.generation, self.latch_applied, cut_from);
+        out.commit(self.c_e, self.generation, self.latch_applied, cut_from, self.hide_shift);
         Some(ack)
     }
 
@@ -436,7 +465,7 @@ impl Pump {
                 self.c_e = self.rd;
                 // the drop's end published even when nothing follows it yet (as the
                 // bitstream's path does): the told delay never counts dropped frames
-                out.commit(self.c_e, self.generation, self.latch_applied, None);
+                out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
             }
             if self.rd >= limit {
                 return;
@@ -457,7 +486,7 @@ impl Pump {
         self.buf = b;
         self.rd += n as u64;
         self.c_e = self.rd;
-        out.commit(self.c_e, self.generation, self.latch_applied, None);
+        out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
     }
 
     /// frames that are verified silence: PCM all zero; a bitstream with no
@@ -489,7 +518,7 @@ impl Pump {
         self.rd += n;
         self.c_e = self.rd;
         self.stats.dropped_frames += n;
-        out.commit(self.c_e, self.generation, self.latch_applied, None);
+        out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
     }
 
     fn sync_in(&self, b: &[u8], frame: usize) -> bool {
@@ -550,7 +579,7 @@ impl Pump {
                         self.pad(r, out);
                     }
                     self.c_e = self.rd;
-                    out.commit(self.c_e, self.generation, self.latch_applied, None);
+                    out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
                 } else {
                     self.buf = b;
                 }
@@ -622,7 +651,7 @@ impl Pump {
             self.buf = b;
             self.rd += n as u64;
             self.c_e = self.rd;
-            out.commit(self.c_e, self.generation, self.latch_applied, None);
+            out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
         }
     }
 
@@ -723,7 +752,11 @@ pub mod mem {
             self.wpos = (self.data.len() / self.fb) as u64;
         }
         pub fn add_latch(&mut self, kind: u32, generation: u32, wpos: u64, hide: i64, insert: i64) {
-            self.latches.push(Latch { kind, generation, wpos, hide, insert });
+            self.latches.push(Latch { kind, generation, wpos, hide, insert, keep: (kind == latch::DROP) as u32, ..Default::default() });
+        }
+        /// a latch with the plugin's keep flag as given (a LAND that keeps H, or lands it whole)
+        pub fn add_latch_keep(&mut self, kind: u32, generation: u32, wpos: u64, hide: i64, insert: i64, keep: bool) {
+            self.latches.push(Latch { kind, generation, wpos, hide, insert, keep: keep as u32, ..Default::default() });
         }
     }
 
@@ -790,7 +823,7 @@ pub mod mem {
             self.units.push(self.written());
             self.bytes.extend_from_slice(b);
         }
-        fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut: Option<u64>) {
+        fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut: Option<u64>, _hide_shift: i64) {
             self.commits.push((self.written(), c_e, generation, applied, cut));
         }
     }
