@@ -2294,6 +2294,26 @@ impl Engine {
         }
     }
 
+    /// What each stream the core takes is waited on for, on purpose (`Stream::core_waits`,
+    /// yse_shm.h): the player's plugin bounds a stream nothing reads only while it is 0.
+    /// Written every tick from the state the streams' service left, so a wait that ends
+    /// is 0 at the same tick
+    fn publish_waits(&self) {
+        for c in self.streams.values() {
+            let mut w = 0;
+            // the renderer route held until the renderer's latency is measured: no content
+            // taken meanwhile (`service_render`), for as long as the renderer takes to say
+            // when it plays (on the box 3.0 s at a Virtual Sound On)
+            if c.rout.as_ref().is_some_and(|r| r.hold.is_some()) {
+                w |= crate::shm::wait::RENDER_LATENCY;
+            }
+            let st = unsafe { &*c.st };
+            if st.core_waits.load(Ordering::Relaxed) != w {
+                st.core_waits.store(w, Ordering::Release);
+            }
+        }
+    }
+
     /// the holder handed the stream over: continue where it is
     fn start_pump(&mut self, s: usize) {
         let be_i = self.slot(s).backend.load(Ordering::Acquire) as usize;
@@ -2991,6 +3011,7 @@ impl Engine {
             for &s in &slots[..n] {
                 self.service(s, now);
             }
+            self.publish_waits();
             self.vs_deepen_tick();
             self.publish_render_input_ended();
             self.start_finish(now);

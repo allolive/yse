@@ -190,7 +190,9 @@ pub struct Stream {
     pub pr_wpos: u64,
     pub pr_e: i64,
     pub role: u32,
-    pub _r3: u32,
+    /// core-written: why it takes nothing of this stream on purpose (`wait`), 0 while it
+    /// takes the stream as it plays (yse_shm.h)
+    pub core_waits: AtomicU32,
     /// the timeline's latch (yse_shm.h): odd while `tl` is written, `tl_b`
     /// then the whole copy; even while `tl_b` is
     pub tl_latch: AtomicU32,
@@ -631,6 +633,12 @@ pub const RENDERER_FILE_DEFAULT: &str = "/run/yse/renderer";
 pub const RENDERER_MAGIC: u32 = 0x3152_5359;
 /// the player reads the renderer's file: its own version, not PROTO
 pub const RENDERER_PROTO: u32 = 1;
+
+/// `Stream::core_waits`, a bit per wait (yse_shm.h enum yse_core_wait)
+pub mod wait {
+    /// the renderer's latency measured before the player's content goes on (`render::Hold`)
+    pub const RENDER_LATENCY: u32 = 1 << 0;
+}
 
 pub mod role {
     pub const PLAYER: u32 = 0;

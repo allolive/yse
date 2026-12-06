@@ -43,6 +43,12 @@ fn run_vs_core(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: 
 
 /// `run_vs_core`, the holder with an environment (its faults)
 fn run_vs_env(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&str], core_extra: &[&str], holder_env: &[(&str, &str)]) -> Option<(Rig, ClientLog, String)> {
+    run_vs_go(tag, secs, script, extra, stub_extra, core_extra, holder_env, &|_| {})
+}
+
+/// `run_vs_env`, the player's go given once `before_go` returns (the rig given)
+#[allow(clippy::too_many_arguments)]
+fn run_vs_go(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&str], core_extra: &[&str], holder_env: &[(&str, &str)], before_go: &dyn Fn(&Rig)) -> Option<(Rig, ClientLog, String)> {
     let mut rig = Rig::new_with_holder_env(tag, &fakes(), &[CORE, core_extra].concat(), holder_env).rt()?;
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
@@ -51,7 +57,7 @@ fn run_vs_env(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &
     let mut args: Vec<&str> = PCM.to_vec();
     args.extend_from_slice(&["--seconds", secs, "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start]);
     args.extend_from_slice(extra);
-    let (out, log) = rig.client("c", &args);
+    let (out, log) = rig.client_go_after("c", &args, &[], &|| before_go(&rig));
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let text = rig.read("c.client");
     let _ = stub.kill();
@@ -392,35 +398,48 @@ fn renderer_held(core: &str) -> Vec<f64> {
     core.lines().filter(|l| l.contains("renderer route: written")).filter_map(|l| l.split("held Some(").nth(1)?.split(')').next()?.parse().ok()).collect()
 }
 
+/// The core's report lines on the renderer route, in order, and where the hold's
+/// release fell among them: (written, released, held) of each, and the index of the
+/// first report after the release ("the held output plays again")
+fn render_reports(core: &str) -> (Vec<(f64, f64, f64)>, Option<usize>) {
+    let num = |l: &str, k: &str| -> Option<f64> { l.split(k).nth(1)?.split_whitespace().next()?.trim_end_matches(',').parse().ok() };
+    let (mut v, mut after) = (Vec::new(), None);
+    for l in core.lines() {
+        if l.contains("the held output plays again") {
+            after.get_or_insert(v.len());
+            continue;
+        }
+        if !l.contains("renderer route: written") {
+            continue;
+        }
+        let held = l.split("held Some(").nth(1).and_then(|x| x.split(')').next()?.parse().ok());
+        if let (Some(w), Some(r), Some(h)) = (num(l, "written "), num(l, "released "), held) {
+            v.push((w, r, h));
+        }
+    }
+    (v, after)
+}
+
 /// The renderer's level after the restart, once the hold's backlog is
 /// released: what the core took of the player in the hold (a deepening's
 /// frames, taken at once, among it) is released at the release clock after
 /// the restart, the core taking no more of the player meanwhile, so a report
 /// then reads the core's ring longer by what is left of it (on the rig 1083
 /// frames 241 ms after the restart, 364 in another run; the next report on
-/// the level). The first report after the hold's release ("the held output
-/// plays again") whose written count is past the last one before it
+/// the level). The core takes the player again once the backlog is out: the
+/// first report after the release whose written count is past the report
+/// before it, that one after the release too. Not past the last report
+/// before the release: the hold takes what Kodi writes until its pause
+/// lands (Kodi's snd_pcm_pause 140 ms after the clock's stop), and a report
+/// before that reads less than the hold took. On the rig (1 run in about 7
+/// loaded) the report 28.9 ms after the stop read 69247 written, the hold
+/// took 75200, and the next report, 274 ms after the restart and inside the
+/// 538 ms lead-in, read 75200, past 69247: held 26416 frames, the backlog,
+/// against 1093 before the stop
 fn renderer_held_released(core: &str) -> Option<f64> {
-    let num = |l: &str, k: &str| -> Option<f64> { l.split(k).nth(1)?.split_whitespace().next()?.trim_end_matches(',').parse().ok() };
-    let (mut before, mut released) = (None, false);
-    for l in core.lines() {
-        if l.contains("the held output plays again") {
-            released = true;
-            continue;
-        }
-        if !l.contains("renderer route: written") {
-            continue;
-        }
-        let written = num(l, "written ")?;
-        if !released {
-            before = Some(written);
-            continue;
-        }
-        if before.is_none_or(|b| written > b) {
-            return l.split("held Some(").nth(1)?.split(')').next()?.parse().ok();
-        }
-    }
-    None
+    let (v, after) = render_reports(core);
+    let after = &v[after?..];
+    after.windows(2).find(|w| w[1].0 > w[0].0).map(|w| w[1].2)
 }
 
 /// What the core makes of the stand-in's DEEPEN
@@ -444,13 +463,72 @@ fn deepened(tag: &str, script: &str, client: &[&str], core_extra: &[&str], answe
 
 /// `deepened`, the stand-in given `stub_extra` too (`--deepen-after-ms`)
 fn deepened_with(tag: &str, script: &str, client: &[&str], core_extra: &[&str], stub_extra: &[&str], answer: Answer) -> Option<[(String, String, ClientLog); 2]> {
+    deepened_aimed(tag, script, client, core_extra, stub_extra, answer, false)
+}
+
+/// The core's once-a-second report (engine.rs, from its first tick on): the instant one
+/// is seen landing in the rig's core.log (raw ns), waited for up to two periods
+fn report_seen(rig: &Rig) -> u64 {
+    let n = |r: &Rig| r.read("core.log").matches("tick lateness:").count();
+    let (n0, t0) = (n(rig), Instant::now());
+    while n(rig) == n0 {
+        assert!(t0.elapsed() < Duration::from_secs(2), "no report from the core in 2 s");
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    yse_core::shm::now_raw_ns()
+}
+
+/// A client log's raw ns stamp of its first line starting `key`
+fn stamp(text: &str, key: &str) -> f64 {
+    let l = text.lines().find(|l| l.starts_with(key)).unwrap_or_else(|| panic!("no '{key}' in the client's log"));
+    l[key.len()..].split_whitespace().next().unwrap().parse().unwrap()
+}
+
+/// `deepened_with`; `aimed`: the deepened run's player started so that the core's
+/// report falls where the hold's last report before the release reads less than the
+/// hold took and the first one after it falls in the backlog's release: from the
+/// reference run, measured, the player's go to its clock's stop, and the window of
+/// the report's phase past the stop that does it, from the release (the clock's
+/// restart published) to a report period past Kodi's pause landing (reports one
+/// period apart, so no report between them, or one before Kodi's pause landed), its
+/// middle aimed at
+#[allow(clippy::too_many_arguments)]
+fn deepened_aimed(tag: &str, script: &str, client: &[&str], core_extra: &[&str], stub_extra: &[&str], answer: Answer, aimed: bool) -> Option<[(String, String, ClientLog); 2]> {
+    const PERIOD: f64 = 1e9;
     let mut out = Vec::new();
+    // (the reference's go to its clock's stop, the report's phase past the stop aimed at), ns
+    let aim = std::cell::Cell::new(None::<(f64, f64)>);
     for (t, stub) in [(format!("{tag}_ref"), vec![]), (tag.to_string(), [&["--deepen", "5312"][..], stub_extra].concat())] {
         let deep = !stub.is_empty();
+        let go_at = std::cell::Cell::new(0u64);
+        let before_go = |rig: &Rig| {
+            if let (true, Some((go_stop, x))) = (deep && aimed, aim.get()) {
+                let rep = report_seen(rig) as f64;
+                let now = yse_core::shm::now_raw_ns() as f64;
+                let base = rep - go_stop - x;
+                let go = base + ((now - base) / PERIOD).ceil() * PERIOD;
+                std::thread::sleep(Duration::from_nanos((go - now).max(0.0) as u64));
+            }
+            go_at.set(yse_core::shm::now_raw_ns());
+        };
         // a display of its own (23.976 Hz, its grid given): the timed start lands the
         // clock's restart on it, the two runs each on theirs
-        let (rig, log, text) = run_vs_core(&t, "3.5", script, &[client, &["--log-avail", "--refresh-ms", "41.708", "--start-grid", "1"]].concat(), &stub, if deep { core_extra } else { &[] })?;
+        let (rig, log, text) = run_vs_go(&t, "3.5", script, &[client, &["--log-avail", "--refresh-ms", "41.708", "--start-grid", "1"]].concat(), &stub, if deep { core_extra } else { &[] }, &[], &before_go)?;
         let core = rig.read("core.log");
+        if aimed && !deep {
+            let stop = stamp(&text, "# clockstop ");
+            let (released, paused) = (stamp(&text, "# clockstart ") - stop, stamp(&text, "# held at ") - stop);
+            aim.set(Some((stop - go_at.get() as f64, (released + PERIOD + paused) / 2.0)));
+            eprintln!("{t}: the player's go {:.1} ms before its clock's stop; the window {:.1} .. {:.1} ms past the stop", (stop - go_at.get() as f64) / 1e6, released / 1e6, (PERIOD + paused) / 1e6);
+        }
+        if aimed && deep {
+            // the reproduction reached: the first report after the release in the backlog
+            // (the core's ring longer than at any report before) and past the last before it
+            let (v, i) = render_reports(&core);
+            let i = i.expect("the hold's release");
+            let level = v[..i].iter().map(|r| r.0 - r.1).fold(f64::MAX, f64::min);
+            assert!(i > 0 && i < v.len() && v[i].0 > v[i - 1].0 && v[i].0 - v[i].1 > level, "{t}: the aim missed the window: reports {v:?}, the release before #{i}");
+        }
         let stubl = rig.read("r.stub");
         let played = Played::new(&rig.output());
         let clock = Clock::from_log(&text);
@@ -591,6 +669,17 @@ fn a_deepening_asked_after_kodis_pause_landed_is_granted() {
 #[test]
 fn a_deepening_past_what_kodi_wrote_is_refused() {
     deepened("vs_deepen_short", "1.5:stopt:600", &["--late-ms", "10", "--buffer-ms", "40"], &[], Answer::Refused);
+}
+
+/// `a_deepening_not_granted_by_the_restart_is_withdrawn` with the core's report placed
+/// where the renderer's level after the restart was misread (1 run in about 7 loaded,
+/// at 887161e): the player's start aimed so that the last report before the release
+/// reads less than the hold took and the first after it falls in the backlog's release.
+/// The level is read once the core takes the player again, the renderer holding what it
+/// held before the stop
+#[test]
+fn a_withdrawn_deepening_is_measured_past_the_holds_backlog_wherever_the_core_reports() {
+    deepened_aimed("vs_deepen_aimed", "1.5:stopt:600", &["--late-ms", "140"], &["--test-deepen-untold"], &[], Answer::Withdrawn, true);
 }
 
 /// The player's own restart (no timed start), Kodi having written all N

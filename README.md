@@ -80,6 +80,8 @@ pcm.yse {
     # AES0 .. AES3                 the IEC958 status bytes, as for the card's own PCMs
     # direct_hdmi, direct_surround71, direct_family   the fallback's PCMs and SoC family
     # role "render"                a renderer's own output, never sent back to the renderer
+    # stall_bound false            no bound on a stream the engine takes nothing of (on by default:
+    #                              an xrun and a DEFECT past the core's own nets, its waits on purpose aside)
 }
 ```
 
