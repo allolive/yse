@@ -194,6 +194,7 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("hold_lead", offset_of!(Backend, hold_lead)),
         ("hold_replay", offset_of!(Backend, hold_replay)),
         ("hw_frac_mframes", offset_of!(Backend, hw_frac_mframes)),
+        ("hold_pad", offset_of!(Backend, hold_pad)),
     ] {
         r.push((format!("yse_backend.{n}"), o));
     }
@@ -227,6 +228,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_session", Session, cover_frames);
     of!(r, "yse_session", Session, holder_late_play_ns);
     of!(r, "yse_session", Session, late_play_reset);
+    of!(r, "yse_session", Session, core_late_play_ns);
     of!(r, "yse_msg", Msg, a);
     of!(r, "yse_msg", Msg, b);
     of!(r, "yse_msg", Msg, caps);

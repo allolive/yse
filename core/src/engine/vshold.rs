@@ -65,6 +65,10 @@ pub(crate) struct VsHold {
     /// stop (the holder's hold lead: what played before its tail was taken
     /// back), as last read: in ns
     lead_ns: f64,
+    /// the holder's pad before the first held frame past that lead (hold_pad), ns: told to the
+    /// players while stopped; none once a timed start asked the release ahead (`vs_timed_start`)
+    pad_ns: f64,
+    timed: bool,
 }
 
 /// A release waiting to take effect: the renderer's mappings are read again
@@ -297,7 +301,7 @@ impl Engine {
             players.iter().map(|p| p.0).collect::<Vec<_>>(),
             outs.iter().map(|p| p.0).collect::<Vec<_>>()
         );
-        self.vs = Some(VsHold { t_stop, players, outs, k_stop, lead_ns: 0.0 });
+        self.vs = Some(VsHold { t_stop, players, outs, k_stop, lead_ns: 0.0, pad_ns: 0.0, timed: false });
     }
 
     fn vs_tick(&mut self, now: u64) {
@@ -306,10 +310,21 @@ impl Engine {
             let c = self.streams.get(&s).filter(|c| c.id == id && c.vs_soft)?;
             let be = c.out.as_ref()?.be;
             let rate = rd!(c.st, rate) as f64;
-            unsafe { ((*be).hold_done.load(Ordering::Acquire) == (*be).hold_seq.load(Ordering::Acquire)).then(|| (*be).hold_lead.load(Ordering::Acquire) as f64 / 1000.0 * 1e9 / rate) }
+            unsafe {
+                ((*be).hold_done.load(Ordering::Acquire) == (*be).hold_seq.load(Ordering::Acquire))
+                    .then(|| ((*be).hold_lead.load(Ordering::Acquire) as f64 / 1000.0 * 1e9 / rate, (*be).hold_pad.load(Ordering::Acquire) as f64 / 1000.0 * 1e9 / rate))
+            }
         });
-        if let Some(l) = lead {
-            self.vs.as_mut().unwrap().lead_ns = l;
+        if let Some((l, pad)) = lead {
+            let h = self.vs.as_mut().unwrap();
+            let pad = if h.timed { 0.0 } else { pad };
+            (h.lead_ns, h.pad_ns) = (l, pad);
+            // told to each player while stopped: its frames that much later after the restart
+            for &(s, id) in &h.players {
+                if let Some(p) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).and_then(|ro| ro.vs.as_mut()) {
+                    p.pad_ns = pad;
+                }
+            }
         }
         let h = self.vs.as_ref().unwrap();
         let t_stop = h.t_stop;
@@ -535,6 +550,17 @@ impl Engine {
         let mut t_p = now + release_ns + deeper;
         if let (Some(g), Some(p)) = self.grid() {
             t_p += Self::to_grid(t_p + lead_ns, g, p);
+        }
+        // asked ahead by the release budget: the holder places the held frames with no pad
+        // (hold_pad is for a restart it acts on after it came): told so from here
+        let players = self.vs.as_ref().unwrap().players.clone();
+        for (s, id) in players {
+            if let Some(p) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).and_then(|ro| ro.vs.as_mut()) {
+                p.pad_ns = 0.0;
+            }
+        }
+        if let Some(h) = self.vs.as_mut() {
+            (h.pad_ns, h.timed) = (0.0, true);
         }
         let h = self.vs.as_ref().unwrap();
         let at = t_p + lead_ns;

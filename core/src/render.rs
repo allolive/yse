@@ -437,6 +437,10 @@ pub struct Paused {
     /// the grant said to the renderer (all of it released): from then on it
     /// stands; before, the hold's end withdraws it (`RenderOut::withdraw`)
     pub deepen_told: bool,
+    /// what the release puts before the renderer output's first held frame past what was heard
+    /// after the stop (the holder's hold_pad, yse_shm.h), ns: every frame of the player's is
+    /// heard that much later after the restart, and is told so while stopped
+    pub pad_ns: f64,
 }
 
 /// the renderer's mapping, fitted with the nominal slope
@@ -1460,7 +1464,7 @@ impl RenderOut {
     /// stop is what the player's delay counts from.
     pub fn pause(&mut self, t_stop: u64, now: u64, cuts: u64) {
         let x_stop = self.told_at(t_stop).0;
-        self.vs = Some(Paused { t_stop, x_stop, pace_from: now, cuts, dropped: 0, overflow: false, deepen: 0, deepen_ask: 0, deepen_told: false });
+        self.vs = Some(Paused { t_stop, x_stop, pace_from: now, cuts, dropped: 0, overflow: false, deepen: 0, deepen_ask: 0, deepen_told: false, pad_ns: 0.0 });
         self.map_blocked = true;
     }
 
@@ -1797,7 +1801,9 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
 /// As [`publish_timeline`]: `st` points to a live stream page, the core its
 /// only timeline writer.
 unsafe fn publish_paused(st: *mut Stream, ro: &RenderOut, p: &Paused) {
-    let x0 = p.x_stop.round() as i64;
+    // (the release's pad before the renderer output's first held frame: the player's frames
+    // that much further from being heard)
+    let x0 = (p.x_stop - p.pad_ns / ro.npf).round() as i64;
     let pub_ns = crate::shm::now_raw_ns();
     // SAFETY: the caller's contract on `st`, passed on unchanged
     unsafe { crate::timeline::publish(st, |tl| {

@@ -361,6 +361,9 @@ pub struct Backend {
     pub hold_replay: u64,
     /// holder-written under hw_seq: the pointer's line past hw_total at hw_ns, in thousandths
     pub hw_frac_mframes: AtomicU32,
+    /// holder-written with hold_lead: frames past it the release puts before the first held
+    /// frame, in thousandths (yse_shm.h)
+    pub hold_pad: AtomicI64,
 }
 
 /// a card control the holder sets before a backend's prepare
@@ -426,6 +429,9 @@ pub struct Session {
     pub holder_late_play_ns: AtomicU64,
     pub late_play_reset: AtomicU32,
     pub _r3: u32,
+    /// core-written: its worst wake lateness while a stream plays, back to 0 with
+    /// `late_play_reset` (yse_shm.h)
+    pub core_late_play_ns: AtomicU64,
 }
 
 /// `yse_lat_edge_us`: bin k counts the ticks at or under edge k (the last: over the one before)

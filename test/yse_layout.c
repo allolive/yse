@@ -40,7 +40,7 @@ int main(void)
 	OF(yse_backend, latch_applied); OF(yse_backend, cut_seq); OF(yse_backend, cut_from); OF(yse_backend, write_closed);
 	OF(yse_backend, any_boundary); OF(yse_backend, hide_shift); OF(yse_backend, ub_w); OF(yse_backend, ub);
 	OF(yse_backend, ctl_n); OF(yse_backend, aes_set); OF(yse_backend, ctl); OF(yse_backend, aes); OF(yse_backend, fifo_live_mframes);
-	OF(yse_backend, hold_seq); OF(yse_backend, hold_on); OF(yse_backend, hold_t_ns); OF(yse_backend, hold_done); OF(yse_backend, hold_cut_lead); OF(yse_backend, hold_lead); OF(yse_backend, hold_replay); OF(yse_backend, hw_frac_mframes);
+	OF(yse_backend, hold_seq); OF(yse_backend, hold_on); OF(yse_backend, hold_t_ns); OF(yse_backend, hold_done); OF(yse_backend, hold_cut_lead); OF(yse_backend, hold_lead); OF(yse_backend, hold_replay); OF(yse_backend, hw_frac_mframes); OF(yse_backend, hold_pad);
 	SZ(yse_stream_slot); OF(yse_stream_slot, used); OF(yse_stream_slot, id); OF(yse_stream_slot, owner_req);
 	OF(yse_stream_slot, backend); OF(yse_stream_slot, closed); OF(yse_stream_slot, core_tl);
 	SZ(yse_session); OF(yse_session, map_len); OF(yse_session, core_beat_ns); OF(yse_session, core_pid);
@@ -48,7 +48,7 @@ int main(void)
 	OF(yse_session, be); OF(yse_session, card_hdmi); OF(yse_session, card_surround71); OF(yse_session, soc_family); OF(yse_session, card_ready); OF(yse_session, delta_seq); OF(yse_session, delta_prev); OF(yse_session, card_caps);
 	OF(yse_session, holder_late); OF(yse_session, holder_run); OF(yse_session, core_late); OF(yse_session, core_run);
 	OF(yse_session, dry_events); OF(yse_session, dry_frames); OF(yse_session, cover_frames);
-	OF(yse_session, holder_late_play_ns); OF(yse_session, late_play_reset);
+	OF(yse_session, holder_late_play_ns); OF(yse_session, late_play_reset); OF(yse_session, core_late_play_ns);
 	SZ(yse_msg); OF(yse_msg, a); OF(yse_msg, b); OF(yse_msg, caps);
 	SZ(yse_render); OF(yse_render, floor_us); OF(yse_render, ring_frames); OF(yse_render, ring_off); OF(yse_render, map_len); OF(yse_render, w);
 	OF(yse_render, rel); OF(yse_render, cut_seq); OF(yse_render, closed); OF(yse_render, cut_to); OF(yse_render, r);

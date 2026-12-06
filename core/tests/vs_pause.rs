@@ -38,7 +38,12 @@ fn run_vs(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&st
 
 /// `run_vs`, the core with more arguments
 fn run_vs_core(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&str], core_extra: &[&str]) -> Option<(Rig, ClientLog, String)> {
-    let mut rig = Rig::new(tag, &fakes(), &[CORE, core_extra].concat()).rt()?;
+    run_vs_env(tag, secs, script, extra, stub_extra, core_extra, &[])
+}
+
+/// `run_vs_core`, the holder with an environment (its faults)
+fn run_vs_env(tag: &str, secs: &str, script: &str, extra: &[&str], stub_extra: &[&str], core_extra: &[&str], holder_env: &[(&str, &str)]) -> Option<(Rig, ClientLog, String)> {
+    let mut rig = Rig::new_with_holder_env(tag, &fakes(), &[CORE, core_extra].concat(), holder_env).rt()?;
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
     let mut stub = rig.stub_spawn("r", &[&["--lead-ms", "10", "--declared-ms", "20"], stub_extra].concat());
@@ -279,6 +284,41 @@ fn a_stop_during_the_renderer_routes_hold_cuts_what_is_held() {
     assert!(core.contains("the pause hold cut"), "{core}");
     assert!(late0 - clock_stop < TAIL_MS * 1e6, "a held frame played after the stop");
     assert!(next > 40000, "{next}");
+}
+
+/// Eight pauses on the renderer route, each release acted on a whole core tick
+/// after its restart (YSE_HOLDER_FAULT=late-release:1000: a restart the core
+/// saw on the page at the end of its tick, the worst one comes). Where the
+/// first held frame can go at the earliest moves with the DMA pointer's phase
+/// (36 to 79 frames past the driver point on the rig), so a release told with
+/// only what was heard past its stop came 2 to 5 frames late now and then (the
+/// rig 12-06: "+2.8", "+4.5 frames placed", every delay told while stopped
+/// that much early); told with what a release can place, none does
+#[test]
+fn releases_acted_on_late_place_the_first_held_frame_where_it_was_told() {
+    let tag = "vs_late_release";
+    let script = "0.8:stop:300,1.8:stop:300,2.8:stop:300,3.8:stop:300,4.8:stop:300,5.8:stop:300,6.8:stop:300,7.8:stop:300";
+    let Some((rig, log, text)) = run_vs_env(tag, "9", script, &["--late-ms", "140"], &[], &[], &[("YSE_HOLDER_FAULT", "late-release:1000")]) else { return };
+    let holder = rig.read("holder.log");
+    let played = Played::new(&rig.output());
+    assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once, in order");
+    let clock = Clock::from_log(&text);
+    let (_, told) = pcm_heard(&played, &log, 0);
+    // each hold's delays told while stopped against when the frame written next was heard
+    let mut worst: Vec<f64> = Vec::new();
+    for &(t_stop, t_restart) in &clock.stops {
+        let w = told
+            .iter()
+            .filter(|x| x.0 > t_stop + TAIL_MS * 1e6 && x.0 < t_restart)
+            .map(|&(t, th, d, _)| d as f64 - (clock.at(th) - clock.at(t)) * 48000.0 / 1e9)
+            .fold(0.0f64, |m, e| if e.abs() > m.abs() { e } else { m });
+        worst.push(w);
+    }
+    let late: Vec<&str> = holder.lines().filter(|l| l.contains("late for the clock's restart") || l.contains("last releases")).collect();
+    eprintln!("{tag}: {} holds, told while stopped worst per hold {worst:.2?}; {late:#?}", clock.stops.len());
+    assert_eq!(clock.stops.len(), 8, "{tag}: {:?}", clock.stops);
+    assert!(late.is_empty(), "{tag}: a release could not place the first held frame where told: {late:#?}");
+    assert!(worst.iter().all(|e| e.abs() < 2.0), "{tag}: told while stopped off: {worst:.2?}");
 }
 
 /// (released, heard) of the renderer route's ring in the core's report

@@ -203,6 +203,7 @@ struct hstream {
 };
 
 struct hbe {
+	double hold_pad; /* frames past hold_lead a release puts before the first held frame (hold_tell) */
 	int player_dry; /* a run of the player's own underrun said; its frames since (said at its end) */
 	uint64_t player_dry_frames;
 	int covering_said; /* a run of carrying for a gone core said in the log */
@@ -916,6 +917,20 @@ static int fault_drop_cut(void)
 	return n > 0 && ++k == n;
 }
 
+/* tests: YSE_HOLDER_FAULT=late-release:US, a pause hold's release acted on no sooner than US
+ * after the restart it asks for, as a core that saw the restart on the page at the end of its
+ * tick acts (the worst a release can come, made certain: the core's tick is 1 ms); the holder's
+ * tick waits for that instant and reads the DMA pointer then (a test's fault, never on the box) */
+static uint64_t fault_late_release_ns(void)
+{
+	static long us = -1;
+	if (us < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		us = f && !strncmp(f, "late-release:", 13) ? atol(f + 13) : 0;
+	}
+	return (uint64_t)us * 1000ull;
+}
+
 /* tests: YSE_HOLDER_FAULT=slow-playout:MS, a write-closed backend kept open
  * MS longer once played out (the window in which the next stream can find
  * it still running, widened) */
@@ -1424,6 +1439,7 @@ static int be_open_finish(int i)
 	h->hold_active = h->hold_placed = 0;
 	h->resuming = 0;
 	h->hold_lead = 0;
+	h->hold_pad = 0;
 	h->place_to = 0;
 	h->placed_end = 0;
 	h->base_fixed = 0;
@@ -1796,12 +1812,35 @@ static double driver_at(int i, uint64_t t)
 	return xs - fifo_frames_now(i) + ((double)(int64_t)(t - hb[i].t_stamp)) / p;
 }
 
-/* frames a release can still place exactly: the core sees the restart on
- * the page within its tick and kicks the holder (YSE_MSG_KICK), which acts
- * at once; then the rewind's millisecond */
+/* frames past the driver point at the restart a release can still place the first held frame
+ * at: the core sees the restart on the page within its tick, later by its worst wake lateness,
+ * and kicks the holder (YSE_MSG_KICK), which acts at once, later by its own; the DMA's FIFO
+ * lies between the driver point and the frames a rewind can reach, and the rewind keeps its
+ * millisecond. Without the FIFO and the two latenesses the release came a few frames late
+ * after any restart the core saw at the end of its tick (the rig, 12-06: "released 0.06 ms
+ * late", "+2.8 frames placed", and every delay told while stopped that much early; 4 frames
+ * under load), the holder unable to place a frame in the past */
 static uint64_t hold_margin(int i)
 {
-	return (uint64_t)S->be[i].rate / 1000 + ((uint64_t)tick_us * S->be[i].rate + 999999) / 1000000;
+	uint64_t rate = S->be[i].rate;
+	uint64_t ns = (uint64_t)tick_us * 1000 + atomic_load(&S->core_late_play_ns) + atomic_load(&S->holder_late_play_ns);
+	return rate / 1000 + (uint64_t)ceil(fifo_frames_now(i)) + (ns * rate + 999999999) / 1000000000;
+}
+
+/* a hold's lead: `lead` frames heard past the stop (hold_lead), and the pad a release puts
+ * before the first held frame where that is nearer the driver point than a release can place
+ * (`hold_margin`), both said to the core with it: the timeline tells the direct route with
+ * both, the core the renderer route, the release places them. Fixed for the hold: told while
+ * stopped is where the first held frame goes */
+static void hold_tell(int i, double lead)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	double m = (double)hold_margin(i);
+	h->hold_lead = lead;
+	h->hold_pad = lead < m ? m - lead : 0;
+	atomic_store(&b->hold_pad, (int64_t)llround(h->hold_pad * 1000.0));
+	atomic_store(&b->hold_lead, (int64_t)llround(h->hold_lead * 1000.0));
 }
 
 /* the soft hold begins: the DMA tail past the driver point (plus the
@@ -1816,6 +1855,7 @@ static void hold_begin(int i, uint64_t t_stop)
 	h->hold_placed = 0;
 	h->resuming = 0;
 	h->hold_lead = 0;
+	h->hold_pad = 0;
 	h->place_to = 0;
 	h->placed_end = 0;
 	if (!h->started)
@@ -1834,18 +1874,46 @@ static void hold_begin(int i, uint64_t t_stop)
 	/* the content heard after the stop ends at the last core frame left in
 	 * the DMA: the first held frame lies that far past the stop's driver point */
 	double lead = (double)h->appl_core_end - driver_at(i, t_stop);
-	h->hold_lead = lead > 0 ? lead : 0;
-	atomic_store(&b->hold_lead, (int64_t)llround(h->hold_lead * 1000.0));
-	LOG("backend %d: held at the clock's stop: %llu frames of the DMA tail back, the first held frame %.1f frames past the stop",
-	    i, (unsigned long long)(was - h->appl), h->hold_lead);
+	hold_tell(i, lead > 0 ? lead : 0);
+	LOG("backend %d: held at the clock's stop: %llu frames of the DMA tail back, the first held frame %.1f frames past the stop (told %.1f: %.1f frames of pad for what a release can place)",
+	    i, (unsigned long long)(was - h->appl), h->hold_lead, h->hold_lead + h->hold_pad, h->hold_pad);
 }
 
-/* the lead a release keeps: what the hold was told with (never less than a
- * release can place) */
+/* the lead a release keeps: what the hold was told with (`hold_tell`) */
 static double hold_lead_told(int i)
 {
-	double m = (double)hold_margin(i);
-	return hb[i].hold_lead > m ? hb[i].hold_lead : m;
+	return hb[i].hold_lead + hb[i].hold_pad;
+}
+
+/* What each pause hold's release did, for when one lands late: a fixed ring per backend of its
+ * last HOLDLOG_N releases, each with the restart asked (hold_t_ns) and the instant it was
+ * acted on, the driver point at both, the lead told while stopped, the FIFO and the
+ * rewindable frames then, where the first held frame was to go and where it could go at the
+ * earliest (`lowest`). Written at each release, never formatted on the tick: said with the
+ * "released ... late" line, the error every delay told while stopped then has (the first
+ * held frame heard that much later than told) */
+#define HOLDLOG_N 8
+struct holdrec {
+	uint64_t t_req, t_proc;
+	double x_req, x_proc, lead, fifo, to, lowest;
+	int64_t rw;
+};
+static struct holdrec holdlog[YSE_MAX_BACKENDS][HOLDLOG_N];
+static unsigned holdlog_n[YSE_MAX_BACKENDS];
+
+static void holdlog_say(int i)
+{
+	char out[HOLDLOG_N * 170] = "";
+	size_t o = 0;
+	unsigned n = holdlog_n[i];
+	for (unsigned k = n > HOLDLOG_N ? n - HOLDLOG_N : 0; k < n && o + 170 < sizeof(out); k++) {
+		struct holdrec *r = &holdlog[i][k % HOLDLOG_N];
+		o += snprintf(out + o, sizeof(out) - o,
+			      "%sacted on %.3f ms after the restart, the driver point moved %.1f frames; lead told %.1f, FIFO %.1f, rewindable %lld; to %.1f, lowest %.1f (%+.1f frames late)",
+			      o ? "; " : "", (r->t_proc - r->t_req) / 1e6, r->x_proc - r->x_req, r->lead, r->fifo, (long long)r->rw, r->to - r->x_req,
+			      r->lowest - r->x_req, r->lowest - r->to);
+	}
+	LOG("backend %d: its last releases (frames past the driver point at the restart asked): %s", i, o ? out : "none");
 }
 
 /* a release's placement: pads up to place_to as far as the DMA has room */
@@ -1908,7 +1976,10 @@ static void hold_end(int i, uint64_t t_restart)
 	if (!h->started)
 		return;
 	h->resuming = 1;
-	double T = driver_at(i, t_restart) + hold_lead_told(i);
+	/* the pad only for a release acted on once its restart has come (the player's own: a
+	 * timed start's is asked ahead by the core's release budget, its frames placed as told) */
+	uint64_t now = now_raw();
+	double T = driver_at(i, t_restart) + h->hold_lead + (now >= t_restart ? h->hold_pad : 0);
 	uint64_t to = T > 0 ? (uint64_t)llround(T) : 0;
 	if (to < h->appl_core_end)
 		to = h->appl_core_end;
@@ -1916,8 +1987,12 @@ static void hold_end(int i, uint64_t t_restart)
 	uint64_t lowest = rw > 0 ? h->appl - (uint64_t)rw + b->rate / 1000 : h->appl;
 	if (lowest < h->appl_core_end)
 		lowest = h->appl_core_end;
+	struct holdrec *rec = &holdlog[i][holdlog_n[i]++ % HOLDLOG_N];
+	*rec = (struct holdrec){ .t_req = t_restart, .t_proc = now, .x_req = driver_at(i, t_restart), .x_proc = driver_at(i, now),
+				 .lead = T - driver_at(i, t_restart), .fifo = fifo_frames_now(i), .to = (double)to, .lowest = (double)lowest, .rw = rw };
 	if (to < lowest) {
 		LOG("backend %d: released %.2f ms late for the clock's restart", i, (double)(lowest - to) * 1e3 / b->rate);
+		holdlog_say(i);
 		to = lowest;
 	}
 	if (to < h->appl) {
@@ -1969,6 +2044,8 @@ static void hold_end(int i, uint64_t t_restart)
 	    i, first - driver_at(i, t_restart), first - T, h->place_to ? ", the pads before it going in over the next ticks" : "");
 }
 
+static void status_update(int i);
+
 /* the core's hold requests, in order */
 static void hold_service(int i)
 {
@@ -1977,6 +2054,17 @@ static void hold_service(int i)
 	uint32_t q = atomic_load_explicit(&b->hold_seq, memory_order_acquire);
 	if (q == h->hold_seen || h->cut_pending)
 		return;
+	if (!b->hold_on && h->hold_active && fault_late_release_ns()) {
+		/* (the fault: acted on at that instant, the tick held to it) */
+		uint64_t at = b->hold_t_ns + fault_late_release_ns(), now = now_raw();
+		if (now < at) {
+			struct timespec ts = { (time_t)((at - now) / 1000000000ull), (long)((at - now) % 1000000000ull) };
+			nanosleep(&ts, NULL);
+		}
+		/* acted on as a tick that starts then: the pointer read then (a stale one leaves the
+		 * rewind more room than a release acted on then has) */
+		status_update(i);
+	}
 	h->hold_seen = q;
 	uint32_t on = b->hold_on;
 	uint64_t t = b->hold_t_ns;
@@ -2172,10 +2260,8 @@ static void be_service(int i)
 		h->place_to = 0;
 		h->placed_end = 0;
 		h->resuming = 0;
-		if (h->hold_active) {
-			h->hold_lead = (double)b->hold_cut_lead;
-			atomic_store(&b->hold_lead, (int64_t)b->hold_cut_lead * 1000);
-		}
+		if (h->hold_active)
+			hold_tell(i, (double)b->hold_cut_lead);
 	}
 	if (h->cut_pending) {
 		/* never leave a burst in part: a DMA that ends inside a unit gets the

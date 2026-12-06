@@ -451,6 +451,12 @@ struct yse_backend {
 	 * hw_ns. The pointer is an integer: the position it says lies anywhere
 	 * in [hw_total, hw_total + 1) */
 	YSE_ATOMIC(uint32_t) hw_frac_mframes;
+	/* holder-written with hold_lead: frames past hold_lead the release puts before the first
+	 * held frame (thousandths). A release places it no nearer the driver point than the
+	 * core's tick and both daemons' worst wake lateness after the restart, the FIFO and the
+	 * rewind's millisecond allow; a shorter hold_lead is told and placed that much longer.
+	 * hold_lead stays what was heard past the stop */
+	YSE_ATOMIC(int64_t) hold_pad;
 };
 
 struct yse_stream_slot {
@@ -533,6 +539,11 @@ struct yse_session {
 	YSE_ATOMIC(uint64_t) holder_late_play_ns;
 	YSE_ATOMIC(uint32_t) late_play_reset;
 	uint32_t _r3;
+	/* core-written: its worst wake lateness while a stream plays (a player's or the
+	 * renderer's, running), back to 0 where it moves late_play_reset: with
+	 * holder_late_play_ns, what a pause hold's release is sized from (the holder's
+	 * hold_margin), never a tick at the boot or with nothing playing */
+	YSE_ATOMIC(uint64_t) core_late_play_ns;
 	/* core rings and pad patterns follow at be[i].ring_off / pad_off */
 };
 

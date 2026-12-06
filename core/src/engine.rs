@@ -2489,6 +2489,7 @@ impl Engine {
                 (self.cfg.core_late_ns, self.cfg.holder_late_ns) = (self.late_allowed0, self.holder_late0);
                 self.relead();
             }
+            unsafe { (*self.sess).core_late_play_ns.store(0, Ordering::Relaxed) };
             unsafe { (*self.sess).late_play_reset.fetch_add(1, Ordering::Release) };
         }
         for i in 0..MAX_BACKENDS {
@@ -2883,6 +2884,11 @@ impl Engine {
             // the lead is sized from what happens while a stream plays (a player's or the
             // renderer's, running): never a tick at the boot or with nothing playing
             let playing = self.streams.values().any(|c| c.input().state() == state::RUNNING);
+            // and a pause hold's release (the holder's hold_margin): its worst while playing
+            // SAFETY: as above
+            if playing && late > unsafe { (*self.sess).core_late_play_ns.load(Ordering::Relaxed) } {
+                unsafe { (*self.sess).core_late_play_ns.store(late, Ordering::Relaxed) };
+            }
             if late > self.cfg.core_late_ns && playing {
                 log!(
                     "a tick {:.3} ms late (the slowest tick's own work so far {:.3} ms): the pipeline target now allows for it, {:.3} ms",
