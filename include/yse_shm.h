@@ -199,7 +199,12 @@ struct yse_stream {
 
 	/* fixed by the plugin before the attach */
 	uint32_t role; /* enum yse_stream_role: a player's stream, or the renderer's own output */
-	uint32_t _r3;
+	/* core-written, every tick, while the core owns the stream: why it takes nothing of
+	 * it on purpose (enum yse_core_wait, a bit each), 0 while it takes the stream as it
+	 * plays. The plugin's stall bound counts only while it is 0 (or the core does not
+	 * own the stream: the holder takes over from a gone core, whatever it said last).
+	 * Was reserved (_r3): a core before it leaves 0 */
+	YSE_ATOMIC(uint32_t) core_waits;
 
 	/* written with tl, by its writer: the timeline's latch, for a reader
 	 * that cannot wait out a write (the core's real-time tick; the plugin
@@ -586,6 +591,15 @@ struct yse_msg {
  */
 #define YSE_RENDER_SOCK_DEFAULT "@yse-render"
 #define YSE_RENDER_MAGIC 0x31525259u /* "YRR1" */
+
+/* yse_stream.core_waits */
+enum yse_core_wait {
+	/* the renderer route held until the renderer says when it plays (its latency
+	 * measured): its silence goes, none of the player's content (the core's
+	 * render::Hold: a Virtual Sound On under a bitstream, a seek on the renderer
+	 * route, a take-over of an idle player); on the box 3.0 s at an On */
+	YSE_WAIT_RENDER_LATENCY = 1u << 0,
+};
 
 enum yse_stream_role {
 	YSE_ROLE_PLAYER = 0,

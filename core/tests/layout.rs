@@ -100,6 +100,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_stream", Stream, pr_wpos);
     of!(r, "yse_stream", Stream, pr_e);
     of!(r, "yse_stream", Stream, role);
+    of!(r, "yse_stream", Stream, core_waits);
     of!(r, "yse_stream", Stream, tl_latch);
     of!(r, "yse_stream", Stream, tl_b);
     of!(r, "yse_kpage", KPage, seq);

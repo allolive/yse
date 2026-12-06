@@ -413,6 +413,9 @@ static int log_avail;
  * chunks are not whole periods; more periods make that wait the rig's
  * every time: a ring moving by less than N periods never wakes it */
 static unsigned avail_min_periods = 1;
+/* --no-stop-threshold: the stop threshold at the boundary, a player that never takes an
+ * underrun (Kodi's: its buffer); its write waits for room for as long as none comes */
+static int no_stop_threshold;
 static unsigned fb;
 static FILE *logfp;
 static unsigned long negative_delays, write_errors;
@@ -498,6 +501,8 @@ static int initialize(const char *dev, unsigned rate, unsigned ch, snd_pcm_forma
 	snd_pcm_sw_params_get_boundary(sw, &boundary);
 	snd_pcm_sw_params_set_silence_size(pcm, sw, boundary);
 	snd_pcm_sw_params_set_avail_min(pcm, sw, period * avail_min_periods);
+	if (no_stop_threshold)
+		snd_pcm_sw_params_set_stop_threshold(pcm, sw, boundary);
 	if ((err = snd_pcm_sw_params(pcm, sw)) < 0) {
 		fprintf(stderr, "client: sw_params: %s\n", snd_strerror(err));
 		return err;
@@ -658,6 +663,10 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(argv[i], "--log-avail")) {
 			log_avail = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--no-stop-threshold")) {
+			no_stop_threshold = 1;
 			continue;
 		}
 		if (!strcmp(argv[i], "--tone")) { /* constant 0x4000 in every 16-bit sample: a level to watch a fade on */

@@ -88,7 +88,6 @@ impl Rig {
              ctl.yse_codec {{ type yfake file \"{codec}\" }}\n\
              pcm_type.yse {{ lib \"{b}/libasound_module_pcm_yse.so\" }}\n\
              pcm.yse {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" }}\n\
-             pcm.yse_bounded {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" stall_bound true }}\n\
              pcm.yse_direct {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" direct_hdmi \"direct_file\" direct_surround71 \"direct_file\" direct_family 41 }}\n\
              pcm.direct_file {{ type file slave.pcm \"null\" file \"{direct}\" format \"raw\" }}\n\
              pcm.yse_render {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" role \"render\" }}\n\

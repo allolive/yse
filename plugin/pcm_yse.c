@@ -11,9 +11,16 @@
  * never below one period + 2 ms; past the client's underrun (its last frame
  * heard, its stop threshold reached) -EPIPE, as a hardware PCM in XRUN.
  */
-/* the stall bound: no read for this long from a running stream with frames
- * waiting is the engine's defect; the timer that wakes a waiting poll */
-#define STALL_NS 2000000000ull
+/* the stall bound: no read from a running stream with frames waiting, the
+ * core saying it waits on nothing (yse_stream.core_waits), for longer than
+ * the core bounds its own waits that are not on purpose: a landing waits for
+ * its cut at most CORE_CUT_NET_NS (core/src/engine.rs FILL_WAIT_DEFECT_NS:
+ * said as a DEFECT, finished on the floor, the stream read at the core's next
+ * tick), and a core that misses its beat for longer than the holder's hang
+ * bound (half the stream's ring less a period: holder hang_ns, the least over
+ * its streams, so at most this stream's) is killed and the holder takes the
+ * stream. The bound is the two (stall_ns); the timer wakes a waiting poll */
+#define CORE_CUT_NET_NS 2000000000ull
 #define STALL_WAKE_NS 250000000L
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
@@ -116,7 +123,7 @@ struct yse {
 	snd_pcm_sframes_t paused_delay;
 	int holder_lost;
 	int verbose;
-	int stall_bound; /* the config's stall_bound: off unless asked (see engine_stalled) */
+	int stall_bound; /* the config's stall_bound: on unless "stall_bound false" (see engine_stalled) */
 	FILE *trace; /* YSE_PLUGIN_TRACE: every poll_revents (tests) */
 	int slot;    /* the holder's slot for this stream (the trace's, the core's trace's s) */
 };
@@ -569,19 +576,26 @@ static int64_t unplayed(struct yse *y)
 	return written + (int64_t)ahead;
 }
 
+/* the stall bound for this stream (see CORE_CUT_NET_NS) */
+static uint64_t stall_ns(const struct yse_stream *st)
+{
+	uint64_t hang = st->ring_frames > st->period_frames && st->rate
+		? (uint64_t)(st->ring_frames - st->period_frames) * 1000000000ull / st->rate / 2 : 0;
+	return CORE_CUT_NET_NS + hang;
+}
+
 /* The engine took nothing from a running stream with frames waiting for
  * longer than any route takes (a defect: on the box a stream left on the
  * renderer route with no renderer was never read, and Kodi's sink waited in
  * poll for ever, its flushes and inits timing out). Reported as an xrun, so
- * the player recovers (it prepares again), and said as the defect it is. */
+ * the player recovers (it prepares again), and said as the defect it is.
+ * Counted only while the core that owns the stream says it waits on nothing
+ * (yse_stream.core_waits): a wait the core makes on purpose is no stall
+ * (build 30d on the box, the bound with no such word: a DEFECT 2.1 to 2.2 s
+ * into every film start and seek, an xrun, the sound 2 s late). On unless the
+ * config says "stall_bound false". */
 static int engine_stalled(struct yse *y, uint64_t now)
 {
-	/* Off unless the config asks for it. Build 30d on the box: Kodi fills
-	 * the ring and starts the PCM, then waits for its picture (caching)
-	 * before its clock runs; the engine takes nothing meanwhile, as meant,
-	 * and the bound took that for a stall at every film start and seek
-	 * (DEFECT after 2.1-2.2 s, an xrun, the sound 2 s late). It stays off
-	 * until the core says when it waits on purpose. */
 	if (!y->stall_bound)
 		return 0;
 	if (atomic_load(&y->st->state) != YSE_ST_RUNNING) {
@@ -589,6 +603,8 @@ static int engine_stalled(struct yse *y, uint64_t now)
 		return 0;
 	}
 	uint64_t w = atomic_load(&y->st->wpos), r = atomic_load(&y->st->rpos);
+	/* a core gone leaves its word behind: the holder takes the stream (owner) */
+	uint32_t waits = atomic_load(&y->st->owner) == YSE_OWNER_CORE ? atomic_load(&y->st->core_waits) : 0;
 	/* the engine still playing what it took of this stream (its timeline
 	 * running in this generation, past it frames it took and has not played)
 	 * is not stalled: a full ring then is the player waiting for room, as a
@@ -602,12 +618,13 @@ static int engine_stalled(struct yse *y, uint64_t now)
 			x += (double)(now - tl.t0_ns) * 4294967296.0 / (double)tl.ns_per_frame_q32;
 		playing = (double)tl.e_client > x;
 	}
-	if (w == r || playing || !y->r_seen_ns || r != y->r_seen) {
+	/* (a wait on purpose restarts the count: the bound counts from its end) */
+	if (w == r || playing || waits || !y->r_seen_ns || r != y->r_seen) {
 		y->r_seen = r;
 		y->r_seen_ns = now;
 		return 0;
 	}
-	if (now - y->r_seen_ns < STALL_NS)
+	if (now - y->r_seen_ns < stall_ns(y->st))
 		return 0;
 	if (!y->xrun)
 		SNDERR("yse: DEFECT: the engine took nothing from this stream for %.1f s (%llu frames waiting): an xrun, so the player recovers",
@@ -1306,6 +1323,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(yse)
 	if (!y)
 		return -ENOMEM;
 	y->sock = y->memfd = y->evfd = y->tfd = -1;
+	y->stall_bound = 1;
 	snprintf(y->holder_path, sizeof(y->holder_path), "%s", YSE_HOLDER_SOCK_DEFAULT);
 	snprintf(y->ctl_name, sizeof(y->ctl_name), "hw:CARD=YSE");
 	snprintf(y->codec_ctl, sizeof(y->codec_ctl), "Audio Codec");

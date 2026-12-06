@@ -19,7 +19,7 @@ int main(void)
 	OF(yse_stream, map_len); OF(yse_stream, client_pid); OF(yse_stream, state); OF(yse_stream, gen); OF(yse_stream, wpos);
 	OF(yse_stream, latch_seq); OF(yse_stream, latch); OF(yse_stream, owner); OF(yse_stream, ack_gen);
 	OF(yse_stream, latch_done); OF(yse_stream, rpos); OF(yse_stream, hide_next); OF(yse_stream, notified); OF(yse_stream, tl);
-	OF(yse_stream, promise_keep); OF(yse_stream, pr_seq); OF(yse_stream, pr_gen); OF(yse_stream, pr_wpos); OF(yse_stream, pr_e); OF(yse_stream, role); OF(yse_stream, tl_latch); OF(yse_stream, tl_b);
+	OF(yse_stream, promise_keep); OF(yse_stream, pr_seq); OF(yse_stream, pr_gen); OF(yse_stream, pr_wpos); OF(yse_stream, pr_e); OF(yse_stream, role); OF(yse_stream, core_waits); OF(yse_stream, tl_latch); OF(yse_stream, tl_b);
 	SZ(yse_kpage); OF(yse_kpage, seq); OF(yse_kpage, flush_gen); OF(yse_kpage, gen); OF(yse_kpage, sync_state);
 	OF(yse_kpage, start_seq); OF(yse_kpage, start_kind); OF(yse_kpage, start_frame); OF(yse_kpage, start_grid_ns); OF(yse_kpage, start_period_ns);
 	SZ(yse_start_answer); OF(yse_start_answer, seq); OF(yse_start_answer, at_ns); OF(yse_start_answer, leadin_ms); OF(yse_start_answer, leadin_cfg_ms);
