@@ -205,6 +205,7 @@ struct hstream {
 struct hbe {
 	double hold_pad; /* frames past hold_lead a release puts before the first held frame (hold_tell) */
 	int player_dry; /* a run of the player's own underrun said; its frames since (said at its end) */
+	int render_end_said; /* the renderer's output run dry at the programme's end said (render_input_ended) */
 	uint64_t player_dry_frames;
 	int covering_said; /* a run of carrying for a gone core said in the log */
 	snd_pcm_t *pcm;
@@ -396,6 +397,20 @@ struct cview {
 /* the last consistent view of each backend: a reader never gets a torn one */
 static struct cview cview_last[YSE_MAX_BACKENDS];
 
+/* tests: YSE_HOLDER_FAULT=torn-open-view, a backend's first view read after its open found
+ * torn (the core inside a commit there, off its CPU for the reader's whole spin): its last
+ * consistent view is what the read returns */
+static int torn_open_view[YSE_MAX_BACKENDS];
+static int fault_torn_open_view(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		on = f && !strcmp(f, "torn-open-view");
+	}
+	return on;
+}
+
 static void publish(int s);
 
 /* The core's commit is a few stores, but preempted inside one it holds the
@@ -406,6 +421,13 @@ static void publish(int s);
 static int cview_read(struct yse_backend *b, struct cview *v)
 {
 	int bi = (int)(b - S->be);
+	if (torn_open_view[bi]) {
+		torn_open_view[bi] = 0;
+		LOG("backend %d: fault: its first view after the open torn (the slot's cut_seq %u; the last consistent view's %u, core_w %llu)", bi,
+		    b->cut_seq, cview_last[bi].cut_seq, (unsigned long long)cview_last[bi].core_w);
+		*v = cview_last[bi];
+		return -EAGAIN;
+	}
 	for (int i = 0; i < 64; i++) {
 		uint32_t s1 = atomic_load_explicit(&b->cseq, memory_order_acquire);
 		if (s1 & 1)
@@ -1460,6 +1482,18 @@ static int be_open_finish(int i)
 	h->cut_seen = b->cut_seq;
 	atomic_store(&b->cut_done, h->cut_seen);
 	cutlog_note(i, CE_OPEN, b->cut_seq, b->cut_from);
+	/* the last consistent view, for a first read found torn (the core inside a commit there, off
+	 * its CPU for the reader's whole spin): the backend's fields as they stand now, which nothing
+	 * writes until the open is answered (the core's own were written before it posted the OPEN;
+	 * its commits come through an output made once the answer is there). Left zeroed, a torn
+	 * first read gave cut_seq 0 against the cut taken as seen above: a cut taken up (cut_from 0,
+	 * cut_done set back to 0), then at the next read this slot's last cut again, its cut_from
+	 * from its earlier life, the backend's core_r put past everything the core wrote and the
+	 * backend never started (the rig, 12-06, the read forced torn) */
+	cview_last[i] = (struct cview){ .c_gen = b->c_gen, .latch_applied = b->latch_applied, .cut_seq = b->cut_seq,
+					.write_closed = b->write_closed, .any_boundary = b->any_boundary, .core_w = b->core_w,
+					.c_e = b->c_e, .cut_from = b->cut_from, .hide_shift = b->hide_shift };
+	torn_open_view[i] = fault_torn_open_view();
 	h->seg_ok = 0;
 	h->hold_seen = atomic_load(&b->hold_seq);
 	h->hold_active = h->hold_placed = 0;
@@ -2261,6 +2295,8 @@ static void be_service(int i)
 	struct hbe *h = &hb[i];
 	cuts_moot(i);
 	cut_undone(i);
+	if (!atomic_load(&S->render_input_ended))
+		h->render_end_said = 0;
 	if (!h->pcm)
 		return;
 	status_update(i);
@@ -2363,7 +2399,14 @@ static void be_service(int i)
 				 * DEFECT as an idle player wrote again after 9 s of nothing, 1 run in 4) */
 				if (role < 0 && h->player_dry)
 					role = YSE_ROLE_PLAYER;
-				if (role == YSE_ROLE_PLAYER) {
+				if (role == YSE_ROLE_RENDER && atomic_load(&S->render_input_ended)) {
+					/* the renderer's output empty with the programme ended (every player on
+					 * the renderer route drained, the renderer given and having read all of
+					 * it): the fill after its last frame is the end, no defect */
+					if (!h->render_end_said)
+						LOG("backend %d: the renderer's output ends with the programme: the hardware's silence fill after its last frame (no engine defect)", i);
+					h->render_end_said = 1;
+				} else if (role == YSE_ROLE_PLAYER) {
 					if (!h->player_dry)
 						LOG("backend %d: the player writes nothing under its running stream: the hardware's silence fill plays until it does (its underrun, no engine defect)", i);
 					h->player_dry = 1;

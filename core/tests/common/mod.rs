@@ -65,6 +65,8 @@ pub struct Rig {
     pub renderer_file: PathBuf,
     /// the holder and the core run at SCHED_FIFO, as on the box (rtkit)
     pub rt: bool,
+    /// real-time grants the test holds back (`hold_rt`): the tag, how long
+    rt_hold: std::cell::RefCell<Vec<(String, u64)>>,
     test: String,
     _guard: MutexGuard<'static, ()>,
 }
@@ -132,6 +134,7 @@ impl Rig {
             render_sock: format!("@yse-test-render-{}-{}", std::process::id(), test),
             renderer_file: renderer_file.clone(),
             rt: true,
+            rt_hold: Default::default(),
             test: test.to_string(),
             _guard: guard,
         };
@@ -394,12 +397,42 @@ impl Rig {
         rt_waited_in(&fs::read_to_string(self.dir.join(format!("{tag}.rt"))).unwrap_or_default())
     }
 
+    /// The real-time grant of the client or stub `tag` started next held `ms` before it is asked,
+    /// as rtkit's burst limit holds one in a full suite (6.7 s measured, 12-06): what the test
+    /// times must not count it (a renderer's BYE timed from its own start came before the player
+    /// it was meant to follow existed)
+    #[allow(dead_code)]
+    pub fn hold_rt(&self, tag: &str, ms: u64) {
+        self.rt_hold.borrow_mut().push((tag.to_string(), ms));
+    }
+
+    /// a grant held for `tag` (`hold_rt`, or YSE_RIG_HOLD_RT="tag:ms,..." for any test, a tag
+    /// ending in `*` a prefix: the forced check of a test's own timing), waited out and said in
+    /// its log
+    fn rt_held(&self, tag: &str, log: &Path) {
+        let env: Vec<(String, u64)> = std::env::var("YSE_RIG_HOLD_RT")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| e.split_once(':').and_then(|(t, ms)| Some((t.to_string(), ms.parse().ok()?))))
+            .collect();
+        let matches = |t: &str| t == tag || t.strip_suffix('*').is_some_and(|p| tag.starts_with(p));
+        let ms = self.rt_hold.borrow().iter().chain(env.iter()).find(|h| matches(&h.0)).map(|h| h.1);
+        if let Some(ms) = ms {
+            std::thread::sleep(Duration::from_millis(ms));
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
+                use std::io::Write;
+                let _ = writeln!(f, "rig: the real-time grant held {ms} ms by the test");
+            }
+        }
+    }
+
     fn client_rt(&self, c: &Child, tag: &str) {
         if std::env::var_os("YSE_RIG_CLIENT_NORT").is_some() {
             return;
         }
         match child_of(c.id()) {
             Some(p) => {
+                self.rt_held(tag, &self.dir.join(format!("{tag}.rt")));
                 realtime_pid(p, 1, &self.dir.join(format!("{tag}.rt")));
             }
             None => {
@@ -494,6 +527,7 @@ impl Rig {
             .unwrap();
         // the stub is timeout's child: its pid once timeout has forked it
         if let Some(p) = child_of(c.id()) {
+            self.rt_held(tag, &self.dir.join(format!("{tag}.stub.stderr")));
             realtime_pid(p, 1, &self.dir.join(format!("{tag}.stub.stderr")));
         }
         ClientGuard(Some(c))

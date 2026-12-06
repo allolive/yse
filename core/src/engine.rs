@@ -824,6 +824,8 @@ pub struct Engine {
     /// the backend a renderer's output stream was on when it went this tick (its process gone:
     /// `fast_takeover` once the renderer is seen lost)
     dead_out: Option<(usize, u64)>,
+    /// the renderer route's programme has ended (`publish_render_input_ended`)
+    render_ended: bool,
     /// deepenings read with the renderer's messages in a stream's service (`render_out_drops`)
     late_deepens: Vec<(usize, u32, u64)>,
     /// the driver's picture starts (verbose: the δ_drv diagnostic)
@@ -995,6 +997,7 @@ impl Engine {
             render_by_trim: None,
             render_out_away: None,
             dead_out: None,
+            render_ended: false,
             late_deepens: Vec::new(),
             pic: None,
             posted: [None; MAX_BACKENDS],
@@ -2468,6 +2471,45 @@ impl Engine {
     }
 
     /// a held carrier ends with the player session (page), never on a timer
+    /// The renderer route's programme has ended: a player stream on it drained (draining, all
+    /// its frames taken, released to the renderer and read by it), and none plays since. It
+    /// stays ended through the drained stream's stop, prepare (nothing written) and close, and
+    /// with no stream on the route; a stream on it running, paused, or prepared with frames
+    /// written (a new programme) is not the end, nor a seek's drop and prepare from playing (it
+    /// was not ended then). The holder then says the renderer's output running
+    /// dry as the programme's end, not as a defect: the rig (12-06), the vs_pause deepen tests'
+    /// stand-in, which writes what it reads, read the player's last frame (168000 of 168000),
+    /// every frame of it played, and its output ran dry after the last one, a DEFECT in every run
+    fn publish_render_input_ended(&mut self) {
+        for c in self.streams.values().filter(|c| c.rout.is_some()) {
+            let inp = c.input();
+            match inp.state() {
+                state::DRAINING => {
+                    let (Some(p), Some(ro)) = (c.pump.as_ref(), c.rout.as_ref()) else {
+                        self.render_ended = false;
+                        break;
+                    };
+                    let drained = p.rd == inp.wpos() && ro.released() == ro.core_w && ro.read_pos() >= ro.released();
+                    // one still draining holds the programme open
+                    self.render_ended = drained;
+                    if !drained {
+                        break;
+                    }
+                }
+                // stopped, closed, or prepared again with nothing written (the drained
+                // player's prepare after its drain, the rig 12-06 under load: the next dry run
+                // said as a DEFECT): no programme since
+                state::SETUP | state::CLOSED => {}
+                state::PREPARED if inp.wpos() == 0 => {}
+                _ => {
+                    self.render_ended = false;
+                    break;
+                }
+            }
+        }
+        unsafe { (*self.sess).render_input_ended.store(self.render_ended as u32, Ordering::Release) };
+    }
+
     fn carriers_housekeeping(&mut self) {
         let Some(p) = self.last_page else { return };
         if p.session_active {
@@ -2950,6 +2992,7 @@ impl Engine {
                 self.service(s, now);
             }
             self.vs_deepen_tick();
+            self.publish_render_input_ended();
             self.start_finish(now);
             self.delta_save();
             self.reap_answers();

@@ -428,7 +428,8 @@ pub struct Session {
     /// core moved `late_play_reset` (a player session's end)
     pub holder_late_play_ns: AtomicU64,
     pub late_play_reset: AtomicU32,
-    pub _r3: u32,
+    /// core-written: the renderer route's programme has ended (yse_shm.h)
+    pub render_input_ended: AtomicU32,
     /// core-written: its worst wake lateness while a stream plays, back to 0 with
     /// `late_play_reset` (yse_shm.h)
     pub core_late_play_ns: AtomicU64,

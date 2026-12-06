@@ -26,7 +26,7 @@ fn said<'a>(logs: &'a [&'a str]) -> Vec<&'a str> {
 #[test]
 fn a_cut_asked_while_the_renderers_backend_opens_is_done() {
     let Some(mut rig) = Rig::new_with_holder_env("open_cut_render", &fakes(), CORE, &[("YSE_HOLDER_FAULT", "open-gate")]).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "5000"]);
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "5000", "--from-ring"]);
     std::thread::sleep(std::time::Duration::from_millis(500));
     let (out, _log) = rig.client("c", &[PCM, &["--seconds", "1"]].concat());
     let _ = stub.wait();
@@ -35,6 +35,8 @@ fn a_cut_asked_while_the_renderers_backend_opens_is_done() {
     eprintln!("the renderer's backend's open held for a cut: {:#?}", said(&[&core, &holder]));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(holder.contains("open gate: cut_seq"), "the open never held: {holder}");
+    // the case in question: the player on the renderer route, the renderer's output the open held
+    assert!(core.contains("stream 0: on the renderer route"), "the player never reached the renderer: {core}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "a cut asked while the backend opened left undone: {core}");
 }
 
@@ -57,7 +59,7 @@ fn a_cut_asked_while_a_players_backend_opens_is_done() {
 fn renderer_outputs_in_turn_leave_no_cut_undone() {
     let Some(mut rig) = Rig::new("open_cut_turns", &fakes(), CORE).rt() else { return };
     for k in 0..6 {
-        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "1500"]);
+        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "1500", "--from-ring"]);
         std::thread::sleep(std::time::Duration::from_millis(300));
         let (out, _log) = rig.client(&format!("c{k}"), &[PCM, &["--seconds", "0.5"]].concat());
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -68,6 +70,7 @@ fn renderer_outputs_in_turn_leave_no_cut_undone() {
     rig.stop();
     let opens: Vec<&str> = holder.lines().filter(|l| l.contains(" open ") || l.contains("not done")).collect();
     eprintln!("renderer outputs in turn: {opens:#?}\n{:#?}", said(&[&core, &holder]));
+    assert!(core.matches("on the renderer route (").count() >= 6, "each player on the renderer route: {core}");
     assert!(!holder.contains("not done"), "{holder}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
 }
@@ -80,7 +83,7 @@ fn renderer_output_cycles_with_sessions_leave_no_cut_undone() {
     let Some(mut rig) = Rig::new("open_cut_sessions", &fakes(), CORE).rt() else { return };
     let page = rig.page.to_str().unwrap().to_string();
     for k in 0..8 {
-        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "1500"]);
+        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "1500", "--from-ring"]);
         std::thread::sleep(std::time::Duration::from_millis(300));
         let (out, _log) = rig.client(&format!("c{k}"), &[PCM, &["--seconds", "0.5", "--page", &page, "--end-session"]].concat());
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -91,6 +94,7 @@ fn renderer_output_cycles_with_sessions_leave_no_cut_undone() {
     rig.stop();
     let opens: Vec<&str> = holder.lines().chain(core.lines()).filter(|l| l.contains(" open ") || l.contains("not done") || l.contains("carrier released")).collect();
     eprintln!("renderer output cycles: {opens:#?}\n{:#?}", said(&[&core, &holder]));
+    assert!(core.matches("on the renderer route (").count() >= 8, "each player on the renderer route: {core}");
     assert!(!holder.contains("not done"), "{holder}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
 }
@@ -103,7 +107,7 @@ fn a_cut_asked_as_the_backend_closes_holds_no_later_open() {
     let Some(mut rig) = Rig::new_with_holder_env("open_cut_close", &fakes(), CORE, &[("YSE_HOLDER_FAULT", "close-gate")]).rt() else { return };
     let page = rig.page.to_str().unwrap().to_string();
     for k in 0..4 {
-        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "1500"]);
+        let mut stub = rig.stub_spawn(&format!("r{k}"), &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512", "--quit-after-ms", "1500", "--from-ring"]);
         std::thread::sleep(std::time::Duration::from_millis(300));
         let (out, _log) = rig.client(&format!("c{k}"), &[PCM, &["--seconds", "0.5", "--page", &page, "--end-session"]].concat());
         assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -114,6 +118,7 @@ fn a_cut_asked_as_the_backend_closes_holds_no_later_open() {
     rig.stop();
     let seen: Vec<&str> = holder.lines().chain(core.lines()).filter(|l| l.contains(" open ") || l.contains("gate") || l.contains("not done") || l.contains("carrier released")).collect();
     eprintln!("closes gated for a cut: {seen:#?}\n{:#?}", said(&[&core, &holder]));
+    assert!(core.matches("on the renderer route (").count() >= 4, "each player on the renderer route: {core}");
     assert!(holder.contains("close gate"), "{holder}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
 }
@@ -148,6 +153,42 @@ fn a_cut_asked_as_its_backend_is_let_go_holds_no_later_open() {
     assert!(!holder.contains("not done"), "{holder}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
     assert!(holder.contains("asked with no PCM"), "no cut came as a backend was let go: {holder}");
+}
+
+/// A backend's first view read after its open found torn (YSE_HOLDER_FAULT=torn-open-view: the
+/// core inside a commit there, off its CPU for the holder's whole spin; its first commits to the
+/// backend come as the open is answered). The read returns the last consistent view, which the
+/// open must have set: zeroed at the open, its cut_seq 0 against the cut the open took as seen
+/// was a cut taken up (cut_from 0, cut_done set back to 0), and at the next read the slot's
+/// last cut taken up again, its cut_from from the slot's earlier life: the backend's core_r put
+/// past everything the core had written there, and it never started (the rig, 12-06)
+#[test]
+fn a_torn_first_view_after_an_open_takes_no_cut() {
+    let Some(mut rig) = Rig::new_with_holder_env("open_cut_torn", &fakes(), CORE, &[("YSE_HOLDER_FAULT", "torn-open-view")]).rt() else { return };
+    let page = rig.page.to_str().unwrap().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for k in 0..3 {
+        let (out, _log) = rig.client(&format!("c{k}"), &[PCM, &["--seconds", "0.6", "--page", &page, "--end-session"]].concat());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let (core, holder) = (rig.read("core.log"), rig.read("holder.log"));
+    rig.stop();
+    let torn: Vec<&str> = holder.lines().filter(|l| l.contains("first view after the open torn")).collect();
+    eprintln!("first views torn: {torn:#?}\n{:#?}", said(&[&core, &holder]));
+    // a reopen of a backend that had cuts: the case in question
+    assert!(torn.iter().any(|l| !l.contains("cut_seq 0;")), "no reopen after a cut came: {torn:#?}");
+    // every open played: unfixed, the second's core_r went to the first life's last cut_from,
+    // past everything the core wrote, and that backend never started (the renderer's output
+    // of that player silent)
+    let opens = holder.lines().filter(|l| l.contains("backend 0 open ")).count();
+    let starts = holder.lines().filter(|l| l.contains("backend 0 started at")).count();
+    assert_eq!((opens, starts), (3, 3), "{holder}");
+    assert!(!holder.contains("not done") && !holder.contains("DEFECT"), "{holder}");
+    assert!(!core.contains("waited") && !core.contains("untaken") && !core.contains("DEFECT"), "{core}");
 }
 
 /// A cut the holder takes up and never does (YSE_HOLDER_FAULT=drop-cut: the box's two, 12-05):

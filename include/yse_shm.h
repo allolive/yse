@@ -538,7 +538,11 @@ struct yse_session {
 	 * asked it back to 0 (late_play_reset moved: a player session's end) */
 	YSE_ATOMIC(uint64_t) holder_late_play_ns;
 	YSE_ATOMIC(uint32_t) late_play_reset;
-	uint32_t _r3;
+	/* core-written: the renderer route's programme has ended, 1 while every player stream on
+	 * it is draining with all its frames taken, released to the renderer and read by it. The
+	 * renderer's output running dry then is the programme's end (the hardware's silence fill
+	 * after its last frame), not a defect; while a player plays (an idle one included) it is */
+	YSE_ATOMIC(uint32_t) render_input_ended;
 	/* core-written: its worst wake lateness while a stream plays (a player's or the
 	 * renderer's, running), back to 0 where it moves late_play_reset: with
 	 * holder_late_play_ns, what a pause hold's release is sized from (the holder's

@@ -347,39 +347,47 @@ fn heard_while_gone(dir: &std::path::Path, played: &Played) -> (u64, u64) {
 /// A renderer that dies (no BYE) mid-stream. Never silence while the content can play
 /// (12-01): the stream goes direct at once, the dead output's backend taken over from
 /// its last frame, until a renderer is back, which takes it again make before break; the
-/// player never stalls
+/// player never stalls. Its death is timed from the player's stream (its first ring): timed
+/// from its own start, it died before the player existed in a full suite (12-06), the
+/// renderer coming back spawned before the player waiting 2.6 s for rtkit's burst limit.
+/// Forced once (that renderer's grant held 3 s)
 #[test]
 fn a_renderer_that_dies_sends_the_stream_direct_until_it_is_back() {
-    let Some(mut rig) = Rig::new("render_dies", &fakes(), CORE).rt() else { return };
-    let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500"]);
-    wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    // the renderer that comes back: real-time now, connecting when told (in a
-    // full suite run rtkit's burst limit made one spawned here wait 4.1 s for
-    // its grant: it came back after the stream had ended)
-    let mut r2 = rig.stub_spawn_gated("r2", &["--lead-ms", "10", "--declared-ms", "20"]);
-    let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "5"]].concat());
-    seen_at(&rig, "core.log", "renderer lost", 10);
-    let _ = r1.wait();
-    std::thread::sleep(std::time::Duration::from_millis(1000));
-    rig.go("r2");
-    seen_at(&rig, "core.log", "renderer back", 10);
-    let st = c.wait().unwrap();
-    assert!(st.success(), "{}", rig.read("c.stderr"));
-    let _ = r2.kill();
-    let _ = r2.wait();
-    let core = rig.read("core.log");
-    let log = rig.client_log("c");
-    rig.stop();
-    assert!(core.contains("from the renderer"), "the stream went direct: {core}");
-    assert!(!core.contains("renderer detached"), "{core}");
-    let played = Played::new(&rig.output());
-    let (during, after) = heard_while_gone(&rig.dir, &played);
-    let stall = log.samples.windows(2).map(|w| (w[1].t1 - w[0].t2) as f64 / 1e6).fold(0.0, f64::max);
-    eprintln!("renderer dies: content heard while it was gone {during}, after it was back {after}; the client's longest stall {stall:.1} ms");
-    assert!(during > 24_000, "the stream heard direct while the renderer was gone: {during}");
-    assert!(after > 48_000, "it plays again once a renderer is back: {after}");
-    assert!(stall < 200.0, "the player never stalled: {stall}");
-    assert_eq!((log.write_errors, log.negative), (0, 0));
+    for (tag, held) in [("render_dies", 0), ("render_dies_rt_late", 3000)] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500", "--from-ring"]);
+        wait_for(&rig, "core.log", "renderer attached", 1, 5);
+        // the renderer that comes back: real-time now, connecting when told (in a
+        // full suite run rtkit's burst limit made one spawned here wait 4.1 s for
+        // its grant: it came back after the stream had ended)
+        if held > 0 {
+            rig.hold_rt("r2", held);
+        }
+        let mut r2 = rig.stub_spawn_gated("r2", &["--lead-ms", "10", "--declared-ms", "20"]);
+        let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "5"]].concat());
+        seen_at(&rig, "core.log", "renderer lost", 10);
+        let _ = r1.wait();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        rig.go("r2");
+        seen_at(&rig, "core.log", "renderer back", 10);
+        let st = c.wait().unwrap();
+        assert!(st.success(), "{tag}: {}", rig.read("c.stderr"));
+        let _ = r2.kill();
+        let _ = r2.wait();
+        let core = rig.read("core.log");
+        let log = rig.client_log("c");
+        rig.stop();
+        assert!(core.contains("from the renderer"), "{tag}: the stream went direct: {core}");
+        assert!(!core.contains("renderer detached"), "{tag}: {core}");
+        let played = Played::new(&rig.output());
+        let (during, after) = heard_while_gone(&rig.dir, &played);
+        let stall = log.samples.windows(2).map(|w| (w[1].t1 - w[0].t2) as f64 / 1e6).fold(0.0, f64::max);
+        eprintln!("{tag}: content heard while it was gone {during}, after it was back {after}; the client's longest stall {stall:.1} ms");
+        assert!(during > 24_000, "{tag}: the stream heard direct while the renderer was gone: {during}");
+        assert!(after > 48_000, "{tag}: it plays again once a renderer is back: {after}");
+        assert!(stall < 200.0, "{tag}: the player never stalled: {stall}");
+        assert_eq!((log.write_errors, log.negative), (0, 0), "{tag}");
+    }
 }
 
 /// a kept rig of the test above read again (YSE_RIG_DIR=<its dir> cargo test
@@ -400,7 +408,7 @@ fn reread_a_kept_render_dies_rig() {
 #[test]
 fn a_lost_renderer_and_virtual_sound_off_send_the_stream_direct() {
     let Some(mut rig) = Rig::new("render_lost_off", &fakes(), CORE).rt() else { return };
-    let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500"]);
+    let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500", "--from-ring"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "4"]].concat());
     seen_at(&rig, "core.log", "renderer lost", 10);
@@ -592,7 +600,7 @@ fn g_refresh(line: &str) -> f64 {
 fn virtual_sound_off_with_a_cut_untaken_moves_the_stream_to_a_backend() {
     for (tag, how) in [("render_off_cut", "--bye-after-ms"), ("render_dies_cut", "--die-after-ms")] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
-        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--freeze-after-ms", "1800", how, "2300"]);
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--freeze-after-ms", "1800", how, "2300", "--from-ring"]);
         wait_for(&rig, "core.log", "renderer attached", 1, 5);
         let page = rig.page.display().to_string();
         let (out, log) = rig.client("c", &[PCM, &["--seconds", "5", "--page", &page, "--script", "2.0:flush"]].concat());
@@ -625,17 +633,26 @@ fn virtual_sound_off_with_a_cut_untaken_moves_the_stream_to_a_backend() {
 /// answered, the release on its way). Either way the engine finishes what it
 /// was doing without the renderer: the timed start is answered, the stream
 /// goes to a backend and plays, the player never stalls, no safety net fires.
+/// The BYE is timed from the player's stream (the renderer's first ring), not from the
+/// renderer's start: in a full suite (12-06) the player's real-time grant waited 6.7 s for
+/// rtkit's burst limit, the BYE timed from the renderer's start came before the player played,
+/// and the moment asked for was never reached. Forced here once (the player's grant held 3 s)
 #[test]
 fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_player_waiting() {
     // (tag, the player's pause: at s, for ms, then a timed restart; the renderer's bye, ms after
-    // it started; how long its output stays open after its BYE)
-    for (tag, script, bye, linger) in [
-        ("render_off_held", "1.5:stopt:900", "1900", "0"),
-        ("render_off_held_linger", "1.5:stopt:900", "1900", "30"),
-        ("render_off_tstart", "1.0:stopt:300", "1500", "0"),
+    // its first ring; how long its output stays open after its BYE; the player's real-time grant
+    // held, ms)
+    for (tag, script, bye, linger, held) in [
+        ("render_off_held", "1.5:stopt:900", "1900", "0", 0),
+        ("render_off_held_linger", "1.5:stopt:900", "1900", "30", 0),
+        ("render_off_tstart", "1.0:stopt:300", "1500", "0", 0),
+        ("render_off_held_rt_late", "1.5:stopt:900", "1900", "0", 3000),
     ] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
-        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", bye, "--linger-ms", linger]);
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", bye, "--linger-ms", linger, "--from-ring"]);
+        if held > 0 {
+            rig.hold_rt("c", held);
+        }
         wait_for(&rig, "core.log", "renderer attached", 1, 5);
         let page = rig.page.display().to_string();
         let start = rig.start_file().display().to_string();

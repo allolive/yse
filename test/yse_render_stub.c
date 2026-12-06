@@ -53,6 +53,12 @@
  * C vs NS at T"), and for a live one the content tags of the ring frame before its fade and of
  * the first frame after its cut once released ("reland tags SEQ before X after Y at T").
  * --proto N: its messages say proto N (4: a renderer from before the live re-land).
+ *
+ * --from-ring: --bye-after-ms, --die-after-ms, --quit-after-ms, --freeze-after-ms and
+ * --gap-at-ms count from the first ring that came, none before one came. From its own start
+ * they also counted whatever the rig spent before the player's stream existed: a player's
+ * real-time grant that waited out rtkit's burst limit (6.7 s, the suite 12-06) started it
+ * after the renderer's BYE it was meant to precede.
  */
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
@@ -1037,13 +1043,17 @@ int main(int argc, char **argv)
 	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0, offset_after = -1;
 	double declare_ms = 0, offset_to_ms = 0;
 	unsigned codecs = 0;
-	int bye_only = 0, no_pause = 0;
+	int bye_only = 0, no_pause = 0, from_ring = 0;
 	for (int i = 1; i < argc; i++) {
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 		/* --bye-only: connect, say BYE and go, as the add-on does for a
 		 * renderer that cannot say it (Virtual Sound turned off) */
 		if (!strcmp(a, "--bye-only")) {
 			bye_only = 1;
+			continue;
+		}
+		if (!strcmp(a, "--from-ring")) {
+			from_ring = 1;
 			continue;
 		}
 		if (!strcmp(a, "--no-pause")) {
@@ -1156,7 +1166,8 @@ int main(int argc, char **argv)
 		poll(&p, 1, 1);
 		if (p.revents & (POLLIN | POLLHUP))
 			take(sock);
-		uint64_t ms = (now_raw() - t0) / 1000000;
+		/* --from-ring: nothing timed before the first ring came */
+		long ms = from_ring && !first_ring_at ? -1 : (long)((now_raw() - (from_ring ? first_ring_at : t0)) / 1000000);
 		/* frozen: connected, but it reads and acknowledges nothing (a
 		 * renderer hung, or busy, while a cut waits for it) */
 		int frozen = freeze_after >= 0 && (long)ms >= freeze_after;

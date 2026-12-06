@@ -64,7 +64,7 @@ fn under_virtual_sound_a_card_with_no_maps_gives_a_5_1_player_the_renderer_s_ord
     assert_eq!(caps_generation(&rig), 0, "no renderer: nothing said");
     std::thread::sleep(Duration::from_millis(300));
 
-    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "4000"]);
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "4000", "--from-ring"]);
     wait_for(&rig, "core.log", "(the renderer's: Virtual Sound renders)", 1, 5);
     let g_on = caps_generation(&rig);
     assert!(g_on >= 1, "the player told at On");
@@ -118,7 +118,7 @@ fn under_virtual_sound_a_card_with_no_maps_gives_a_5_1_player_the_renderer_s_ord
 #[test]
 fn under_virtual_sound_truehd_reaches_the_renderer_whatever_the_card_s_maps() {
     let Some(mut rig) = no_maps_rig("vs_maps_mat") else { return };
-    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--bye-after-ms", "4000"]);
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--bye-after-ms", "4000", "--from-ring"]);
     wait_for(&rig, "core.log", "(the renderer's: Virtual Sound renders)", 1, 5);
     let (out, _) = rig.client("c", &["--device", "yse_hdmi", "--mode", "mat", "--seconds", "2"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));

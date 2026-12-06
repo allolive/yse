@@ -472,6 +472,13 @@ fn deepened_with(tag: &str, script: &str, client: &[&str], core_extra: &[&str], 
             played.inner_underrun
         );
         assert_eq!(lost, 0, "{t}: nothing lost");
+        // the stand-in writes what it reads: once it has read the player's last frame its output
+        // runs dry, after that frame (the programme's end, said as such), never a DEFECT (the rig
+        // 12-06: every run said one, 43 to 101 frames after the last frame heard); a renderer
+        // starved mid-stream still is one (tests/set_switch.rs)
+        let holder = rig.read("holder.log");
+        assert!(!holder.contains("DEFECT"), "{t}: {holder}");
+        assert_eq!(played.inner_underrun, 0, "{t}: no silence fill inside the programme");
         match timed {
             // the lead-in, and only it, plays twice
             Some((_, _, leadin, _)) => assert_eq!((dup, back), (1, vec![leadin]), "{t}"),
