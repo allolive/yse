@@ -1254,7 +1254,7 @@ static void probe(struct yse_backend *b)
  * (12-05) a renderer output's backend twice kept cut_seq N past done N-1 for 2 s */
 #define CUTLOG_N 16
 #define CUT_UNDONE_NS 2000000000ull
-enum { CE_OPEN = 1, CE_TAKEN = 2, CE_DONE = 3, CE_TORN = 4 };
+enum { CE_OPEN = 1, CE_TAKEN = 2, CE_DONE = 3, CE_TORN = 4, CE_MOOT = 5 };
 struct cutev {
 	uint64_t t;
 	uint64_t from;
@@ -1295,16 +1295,38 @@ static void cut_undone(int i)
 	cut_undone_said[i] = seq + 1;
 	char evs[CUTLOG_N * 72] = "";
 	size_t o = 0;
-	static const char *const name[] = { "?", "open", "taken", "done", "torn" };
+	static const char *const name[] = { "?", "open", "taken", "done", "torn", "moot" };
 	unsigned n = cutlog_n[i];
 	for (unsigned k = n > CUTLOG_N ? n - CUTLOG_N : 0; k < n && o + 72 < sizeof(evs); k++) {
 		struct cutev *e = &cutlog[i][k % CUTLOG_N];
-		o += snprintf(evs + o, sizeof(evs) - o, "%s%s -%.1f ms seq %u seen %u done %u from %llu", o ? "; " : "", name[e->ev < 5 ? e->ev : 0],
+		o += snprintf(evs + o, sizeof(evs) - o, "%s%s -%.1f ms seq %u seen %u done %u from %llu", o ? "; " : "", name[e->ev < 6 ? e->ev : 0],
 			      (now - e->t) / 1e6, e->seq, e->seen, e->done, (unsigned long long)e->from);
 	}
 	LOG("backend %d: a cut asked and not done for %.0f ms (cut_seq %u, seen %u, done %u, pending %d, tail open %d, opening %d, open %d, state %u); its last cut events: %s",
 	    i, (now - cut_undone_since[i]) / 1e6, seq, h->cut_seen, done, h->cut_pending, h->tail_open, (int)atomic_load(&h->opening), h->pcm != NULL,
 	    atomic_load(&b->hstate), o ? evs : "none");
+}
+
+/* A backend with no PCM has no DMA and no unread core frames of its own: a cut asked of it
+ * has nothing left to cut, and is done. Asked as it closed (the core applied a stream's DROP
+ * and posted the CLOSE in one tick, the holder took the CLOSE before its service: the rig,
+ * 12-06) or after; else its cut_done stayed one behind for good, the next open took the cut
+ * as seen, and a landing there waited 2 s for it (the box, 12-05). Not while it opens: its
+ * open takes up what was asked until then (be_open_finish) */
+static void cuts_moot(int i)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	if (h->pcm || atomic_load(&h->opening))
+		return;
+	uint32_t seq = *(volatile uint32_t *)&b->cut_seq;
+	if (seq == h->cut_seen && atomic_load(&b->cut_done) == seq && !h->cut_pending)
+		return;
+	LOG("backend %d: cut %u asked with no PCM (seen %u, done %u): nothing left to cut, done", i, seq, h->cut_seen, atomic_load(&b->cut_done));
+	h->cut_seen = seq;
+	h->cut_pending = 0;
+	atomic_store(&b->cut_done, seq);
+	cutlog_note(i, CE_MOOT, seq, b->cut_from);
 }
 
 /* the slow half of an OPEN, on a worker thread: only the PCM it opens and
@@ -1432,7 +1454,11 @@ static int be_open_finish(int i)
 	h->pad_phase = 0;
 	h->tail_open = h->cut_pending = 0;
 	h->fit_n = h->fit_w = 0;
+	/* a cut asked of the slot until now was asked of the DMA it had, gone: taken as seen and
+	 * done (the core's next landing here waits for cut_done = cut_seq; a cut seen and left
+	 * undone held it 2 s, the box 12-05) */
 	h->cut_seen = b->cut_seq;
+	atomic_store(&b->cut_done, h->cut_seen);
 	cutlog_note(i, CE_OPEN, b->cut_seq, b->cut_from);
 	h->seg_ok = 0;
 	h->hold_seen = atomic_load(&b->hold_seq);
@@ -2233,6 +2259,7 @@ static void be_service(int i)
 	int publish_pending = 0;
 	struct yse_backend *b = &S->be[i];
 	struct hbe *h = &hb[i];
+	cuts_moot(i);
 	cut_undone(i);
 	if (!h->pcm)
 		return;
@@ -2801,12 +2828,46 @@ static void mapped_poll(void)
 
 /* ---- streams ---------------------------------------------------------- */
 
+/* tests: YSE_HOLDER_FAULT=late-gone:MS, a stream's STREAM_GONE reaches the core MS after the
+ * holder let the stream go (its slot no longer used): the core's tick that read its messages
+ * just before the holder's drop, then served the stream and the backends after it, made as
+ * long as a test needs. Sent from the tick once due */
+static long fault_late_gone_ms(void)
+{
+	static long ms = -1;
+	if (ms < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		ms = f && !strncmp(f, "late-gone:", 10) ? atol(f + 10) : 0;
+	}
+	return ms;
+}
+static struct {
+	uint64_t at;
+	uint32_t id;
+} late_gone[YSE_MAX_STREAMS];
+
+static void late_gone_poll(void)
+{
+	for (int s = 0; s < YSE_MAX_STREAMS; s++)
+		if (late_gone[s].at && now_raw() >= late_gone[s].at) {
+			late_gone[s].at = 0;
+			if (core_conn >= 0) {
+				struct yse_msg m = { .type = YSE_MSG_STREAM_GONE, .proto = YSE_PROTO, .a = s, .b = late_gone[s].id };
+				msg_send(conns[core_conn].fd, &m, NULL, 0);
+				LOG("stream %d: fault: its STREAM_GONE sent %ld ms late", s, fault_late_gone_ms());
+			}
+		}
+}
+
 static void stream_drop(int s)
 {
 	struct hstream *x = &hs[s];
 	if (!x->st)
 		return;
-	if (core_conn >= 0) {
+	if (core_conn >= 0 && fault_late_gone_ms() > 0) {
+		late_gone[s].at = now_raw() + (uint64_t)fault_late_gone_ms() * 1000000ull;
+		late_gone[s].id = S->streams[s].id;
+	} else if (core_conn >= 0) {
 		struct yse_msg m = { .type = YSE_MSG_STREAM_GONE, .proto = YSE_PROTO, .a = s, .b = S->streams[s].id };
 		msg_send(conns[core_conn].fd, &m, NULL, 0);
 	}
@@ -3471,6 +3532,7 @@ static void tick(void)
 	}
 	last_tick_ns = now;
 	core_reap_poll();
+	late_gone_poll();
 	{
 		uint64_t t = now_raw();
 		tick_ph[0] = t - ph0;

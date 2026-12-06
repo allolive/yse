@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
-//! A cut the core asks of a backend while the holder is opening it (its PCM opening on the
-//! holder's opener thread) is done once the backend is open, never taken as done without being
-//! done. The box (12-05, 08:00:25 and 15:05:17): the renderer's output opened as Kodi's GUI sound
-//! began, its prepare 3 to 4 ms before the holder finished the backend's open; the core's "a
-//! landing waited 2000 ms for its cut (cut_seq N done N-1, backend state 1, cut seen false)",
-//! the renderer's prepare and Kodi's both 2006 ms, ended by the core's 2 s net. The order is
-//! forced here (YSE_HOLDER_FAULT=open-gate: the open held until the core asks for a cut).
+//! No cut the core asks of a backend is left undone by its opens and closes. The box (12-05,
+//! 08:00:25 and 15:05:17): the renderer's output opened as Kodi's GUI sound began, its prepare 3
+//! to 4 ms before the holder finished the backend's open; the core's "a landing waited 2000 ms
+//! for its cut (cut_seq N done N-1, backend state 1, cut seen false)", the renderer's prepare and
+//! Kodi's both 2006 ms, ended by the core's 2 s net. The cause (reproduced 12-06): a cut asked
+//! as the backend was let go, before the open (`a_cut_asked_as_its_backend_is_let_go_holds_no_later_open`).
+//! A backend with no PCM has nothing to cut: a cut asked of it then, or of the DMA its open
+//! replaces, is done. The other orders are forced too (YSE_HOLDER_FAULT=open-gate: the open
+//! held until the core asks for a cut; close-gate: the close taken only once one is asked).
 mod common;
 use common::*;
 
@@ -114,6 +116,38 @@ fn a_cut_asked_as_the_backend_closes_holds_no_later_open() {
     eprintln!("closes gated for a cut: {seen:#?}\n{:#?}", said(&[&core, &holder]));
     assert!(holder.contains("close gate"), "{holder}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
+}
+
+/// The renderer's output closed with no player session: its close drops (a DROP latch) and the
+/// holder lets its stream go at once (its slot no longer used), the core's STREAM_GONE a tick
+/// later. A core tick that read its messages just before the holder's drop then applies the
+/// DROP (a cut asked of the backend) and, the backend carrying no stream now, posts its CLOSE in
+/// the same tick; the holder takes the CLOSE before its service, the cut never taken. The rig
+/// (12-06, the full suite loaded): the next open of that backend took the cut as seen, its
+/// cut_done one behind for good, and the next renderer output's landing waited 2000 ms beside
+/// "the renderer left a cut untaken": the box's two lines (12-05). The window made as long as
+/// the test needs (YSE_HOLDER_FAULT=late-gone: the STREAM_GONE 20 ms after the drop)
+#[test]
+fn a_cut_asked_as_its_backend_is_let_go_holds_no_later_open() {
+    let Some(mut rig) = Rig::new_with_holder_env("open_cut_late_gone", &fakes(), CORE, &[("YSE_HOLDER_FAULT", "late-gone:20")]).rt() else { return };
+    let page = rig.page.to_str().unwrap().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512"]);
+    std::thread::sleep(std::time::Duration::from_millis(300));
+    for k in 0..4 {
+        let (out, _log) = rig.client(&format!("c{k}"), &[PCM, &["--seconds", "0.4", "--page", &page, "--end-session"]].concat());
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        std::thread::sleep(std::time::Duration::from_millis(500));
+    }
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let (core, holder) = (rig.read("core.log"), rig.read("holder.log"));
+    rig.stop();
+    let seen: Vec<&str> = holder.lines().chain(core.lines()).filter(|l| l.contains(" open ") || l.contains("STREAM_GONE") || l.contains("carrier released") || l.contains("closed")).collect();
+    eprintln!("renderer outputs let go with their STREAM_GONE late: {seen:#?}\n{:#?}", said(&[&core, &holder]));
+    assert!(holder.contains("STREAM_GONE sent 20 ms late"), "the fault never acted: {holder}");
+    assert!(!holder.contains("not done"), "{holder}");
+    assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
+    assert!(holder.contains("asked with no PCM"), "no cut came as a backend was let go: {holder}");
 }
 
 /// A cut the holder takes up and never does (YSE_HOLDER_FAULT=drop-cut: the box's two, 12-05):
