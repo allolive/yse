@@ -302,6 +302,13 @@ impl Rig {
 
     /// the client with extra environment (fault injection in the player alone)
     pub fn client_env(&self, tag: &str, args: &[&str], env: &[(&str, &str)]) -> (Output, ClientLog) {
+        self.client_go_after(tag, args, env, &|| {})
+    }
+
+    /// `client_env`, its go given only once `before_go` returns (it is real-time
+    /// by then): a test that places the player's start against the core's own
+    /// timing waits there
+    pub fn client_go_after(&self, tag: &str, args: &[&str], env: &[(&str, &str)], before_go: &dyn Fn()) -> (Output, ClientLog) {
         let log = self.writer_file(&format!("{tag}.client"));
         let c = client_command()
             .args(args)
@@ -316,7 +323,7 @@ impl Rig {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        self.client_rt(&c, tag);
+        self.client_rt_with(&c, tag, before_go);
         let out = c.wait_with_output().unwrap();
         fs::write(self.dir.join(format!("{tag}.stderr")), &out.stderr).unwrap();
         (out, ClientLog::parse(&fs::read_to_string(&log).unwrap_or_default()))
@@ -395,7 +402,12 @@ impl Rig {
     }
 
     fn client_rt(&self, c: &Child, tag: &str) {
+        self.client_rt_with(c, tag, &|| {})
+    }
+
+    fn client_rt_with(&self, c: &Child, tag: &str, before_go: &dyn Fn()) {
         if std::env::var_os("YSE_RIG_CLIENT_NORT").is_some() {
+            before_go();
             return;
         }
         match child_of(c.id()) {
@@ -406,6 +418,7 @@ impl Rig {
                 let _ = fs::write(self.dir.join(format!("{tag}.rt")), "rig: not real-time (its process never appeared under timeout)\n");
             }
         }
+        before_go();
         self.go(tag);
     }
 
