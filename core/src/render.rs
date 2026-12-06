@@ -885,6 +885,11 @@ impl RenderOut {
         self.map.len
     }
 
+    /// its header's address: the ring's own name in `cutlog`
+    pub fn hdr_addr(&self) -> *const u8 {
+        self.hdr as *const u8
+    }
+
     fn h(&self) -> &Render {
         unsafe { &*self.hdr }
     }
@@ -1705,6 +1710,8 @@ impl crate::pump::Output for RenderOut {
             let h = unsafe { &*self.hdr };
             h.cut_to.store(f, Ordering::Relaxed);
             h.cut_seq.store(self.cut_seq, Ordering::Release);
+            // kept for the DEFECT a cut the renderer left untaken says (`cutlog`)
+            crate::cutlog::note(crate::cutlog::To::Ring, self.hdr as *const u8, self.cut_seq, f, self.core_w, 0);
             self.cut_pending = true;
             self.fit = None;
             self.samples.clear();

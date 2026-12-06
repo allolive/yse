@@ -430,6 +430,8 @@ impl Output for BeOut {
                 wr!(be, f, cut_from);
                 let next = rd!(be, cut_seq).wrapping_add(1);
                 wr!(be, next, cut_seq);
+                // kept for the DEFECT a cut left undone says (`cutlog`)
+                crate::cutlog::note(crate::cutlog::To::Backend, be as *const u8, next, f, w, unsafe { (*be).hstate.load(Ordering::Acquire) });
             }
         });
     }
@@ -2135,19 +2137,22 @@ impl Engine {
         // the safety net: a landing's second half that waits for its cut
         // longer than any cut takes is a defect (said as one); it finishes on
         // the floor alone, so the player's prepare is acknowledged and nothing
-        // waits for ever behind it
+        // waits for ever behind it. Said with the cuts asked of its backend last
+        // (`cutlog`: when each was asked, its cut_from against what was written,
+        // the holder's state then): which one the holder did not do, and when
         if pump.pending_fill.is_some() {
             if c.fill_wait_ns == 0 {
                 c.fill_wait_ns = now;
             } else if now - c.fill_wait_ns > FILL_WAIT_DEFECT_NS {
                 let be = out.be;
                 log!(
-                    "DEFECT stream {s}: a landing waited {:.0} ms for its cut (cut_seq {} done {}, backend state {}, cut seen {}): finished on the floor alone",
+                    "DEFECT stream {s}: a landing waited {:.0} ms for its cut (cut_seq {} done {}, backend state {}, cut seen {}): finished on the floor alone; the cuts asked of its backend last: {}",
                     (now - c.fill_wait_ns) as f64 / 1e6,
                     rd!(be, cut_seq),
                     unsafe { (*be).cut_done.load(Ordering::Acquire) },
                     unsafe { (*be).hstate.load(Ordering::Acquire) },
-                    c.cut_seen_ns != 0
+                    c.cut_seen_ns != 0,
+                    crate::cutlog::said(be as *const u8, now_raw_ns())
                 );
                 let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
                 pump.finish_fill(((FLOOR_MARGIN_NS + target_ns) * rate as u64).div_ceil(1_000_000_000), out);

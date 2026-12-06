@@ -708,7 +708,10 @@ impl Engine {
             log!("stream {s}: a hold for the renderer's latency with no renderer: ended, the content goes on");
         }
         // the safety net: a cut the renderer leaves untaken longer than any
-        // read takes is a defect (said as one); taken here
+        // read takes is a defect (said as one); taken here. Said with the cuts asked
+        // of its ring last (`cutlog`) and of the renderer's output backend: on the box
+        // (12-05) it came twice beside a landing of the renderer's output that waited
+        // as long for its backend's cut
         if let Some(c) = self.streams.get_mut(&s)
             && let (Some(ro), Some(p)) = (c.rout.as_mut(), c.pump.as_ref())
         {
@@ -716,7 +719,11 @@ impl Engine {
                 if c.fill_wait_ns == 0 {
                     c.fill_wait_ns = now;
                 } else if now - c.fill_wait_ns > super::FILL_WAIT_DEFECT_NS {
-                    log!("DEFECT stream {s}: the renderer left a cut untaken {:.0} ms: taken here, the landing goes on", (now - c.fill_wait_ns) as f64 / 1e6);
+                    log!(
+                        "DEFECT stream {s}: the renderer left a cut untaken {:.0} ms: taken here, the landing goes on; the cuts asked of its ring last: {}",
+                        (now - c.fill_wait_ns) as f64 / 1e6,
+                        crate::cutlog::said(ro.hdr_addr(), crate::shm::now_raw_ns())
+                    );
                     ro.cut_here();
                     c.fill_wait_ns = 0;
                 }

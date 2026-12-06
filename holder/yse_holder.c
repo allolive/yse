@@ -852,6 +852,70 @@ static void fault_slow_close(void)
 	}
 }
 
+/* tests: YSE_HOLDER_FAULT=open-gate, a backend's open, its PCM opened and prepared on its opener
+ * thread, held until the core asks the backend for a cut (cut_seq moves) or 1 s goes by: the
+ * order "cut asked, then the open finished" forced, whatever the timing. Said either way */
+static void fault_open_gate(int i)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		on = f && !strcmp(f, "open-gate");
+	}
+	if (!on)
+		return;
+	struct yse_backend *b = &S->be[i];
+	uint32_t c0 = *(volatile uint32_t *)&b->cut_seq;
+	uint64_t t0 = now_raw();
+	while (*(volatile uint32_t *)&b->cut_seq == c0 && now_raw() - t0 < 1000000000ull) {
+		struct timespec ts = { 0, 200000L };
+		nanosleep(&ts, NULL);
+	}
+	uint32_t c1 = *(volatile uint32_t *)&b->cut_seq;
+	LOG("backend %d: open gate: cut_seq %u -> %u (done %u) after %.1f ms of the open held", i, c0, c1, atomic_load(&b->cut_done),
+	    (now_raw() - t0) / 1e6);
+}
+
+/* tests: YSE_HOLDER_FAULT=close-gate, a backend's CLOSE taken only once the core has asked it
+ * a cut this backend has not done (cut_seq past what it saw) or 1 s went by: the order "cut
+ * asked, then the close taken in the same tick, before the backend's service" forced. True
+ * while it holds the request back (asked again at the next tick) */
+static int fault_close_gate(int i)
+{
+	static int on = -1;
+	static uint64_t since[YSE_MAX_BACKENDS];
+	if (on < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		on = f && !strcmp(f, "close-gate");
+	}
+	if (!on)
+		return 0;
+	struct yse_backend *b = &S->be[i];
+	uint64_t now = now_raw();
+	if (!since[i])
+		since[i] = now;
+	uint32_t c = *(volatile uint32_t *)&b->cut_seq;
+	if (c == hb[i].cut_seen && now - since[i] < 1000000000ull)
+		return 1;
+	LOG("backend %d: close gate: the close taken with cut_seq %u (seen %u, done %u) after %.1f ms", i, c, hb[i].cut_seen, atomic_load(&b->cut_done),
+	    (now - since[i]) / 1e6);
+	since[i] = 0;
+	return 0;
+}
+
+/* tests: YSE_HOLDER_FAULT=drop-cut:N, the Nth cut the holder takes up (counted over all
+ * backends from 1) seen and never done, as the box's two left undone (12-05): what the core's
+ * "a landing waited ... for its cut" and the holder's "a cut asked and not done" then say */
+static int fault_drop_cut(void)
+{
+	static long n = -1, k;
+	if (n < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		n = f && !strncmp(f, "drop-cut:", 9) ? atol(f + 9) : 0;
+	}
+	return n > 0 && ++k == n;
+}
+
 /* tests: YSE_HOLDER_FAULT=slow-playout:MS, a write-closed backend kept open
  * MS longer once played out (the window in which the next stream can find
  * it still running, widened) */
@@ -1165,6 +1229,69 @@ static void probe(struct yse_backend *b)
 	snd_pcm_close(pcm);
 }
 
+/* What the holder did with the cuts the core asked of each backend, for when one is left
+ * undone: a fixed ring per backend of its last CUTLOG_N cut events (the open, a cut taken up,
+ * a cut done, a view read torn), each with the instant, the core's cut_seq as read, what the
+ * holder had seen and done, and cut_from. Written where those happen, never formatted on the
+ * tick: said once (cut_undone) when a backend's cut_seq stays past its cut_done as long as the
+ * core waits before it says "a landing waited ... for its cut" (FILL_WAIT_DEFECT_NS, 2 s), the
+ * DEFECT it explains; the core says its own side with it (core/src/cutlog.rs). On the box
+ * (12-05) a renderer output's backend twice kept cut_seq N past done N-1 for 2 s */
+#define CUTLOG_N 16
+#define CUT_UNDONE_NS 2000000000ull
+enum { CE_OPEN = 1, CE_TAKEN = 2, CE_DONE = 3, CE_TORN = 4 };
+struct cutev {
+	uint64_t t;
+	uint64_t from;
+	uint32_t ev, seq, seen, done;
+};
+static struct cutev cutlog[YSE_MAX_BACKENDS][CUTLOG_N];
+static unsigned cutlog_n[YSE_MAX_BACKENDS];
+static uint64_t cut_undone_since[YSE_MAX_BACKENDS];
+static uint32_t cut_undone_said[YSE_MAX_BACKENDS];
+
+static void cutlog_note(int i, uint32_t ev, uint32_t seq, uint64_t from)
+{
+	struct cutev *e = &cutlog[i][cutlog_n[i]++ % CUTLOG_N];
+	e->t = now_raw();
+	e->ev = ev;
+	e->seq = seq;
+	e->seen = hb[i].cut_seen;
+	e->done = atomic_load(&S->be[i].cut_done);
+	e->from = from;
+}
+
+/* a backend's cut_seq past its cut_done for CUT_UNDONE_NS: said once per cut_seq, with what
+ * the holder holds of it and its last cut events */
+static void cut_undone(int i)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	uint32_t seq = *(volatile uint32_t *)&b->cut_seq, done = atomic_load(&b->cut_done);
+	uint64_t now = now_raw();
+	if (seq == done) {
+		cut_undone_since[i] = 0;
+		return;
+	}
+	if (!cut_undone_since[i])
+		cut_undone_since[i] = now;
+	if (now - cut_undone_since[i] < CUT_UNDONE_NS || cut_undone_said[i] == seq + 1)
+		return;
+	cut_undone_said[i] = seq + 1;
+	char evs[CUTLOG_N * 72] = "";
+	size_t o = 0;
+	static const char *const name[] = { "?", "open", "taken", "done", "torn" };
+	unsigned n = cutlog_n[i];
+	for (unsigned k = n > CUTLOG_N ? n - CUTLOG_N : 0; k < n && o + 72 < sizeof(evs); k++) {
+		struct cutev *e = &cutlog[i][k % CUTLOG_N];
+		o += snprintf(evs + o, sizeof(evs) - o, "%s%s -%.1f ms seq %u seen %u done %u from %llu", o ? "; " : "", name[e->ev < 5 ? e->ev : 0],
+			      (now - e->t) / 1e6, e->seq, e->seen, e->done, (unsigned long long)e->from);
+	}
+	LOG("backend %d: a cut asked and not done for %.0f ms (cut_seq %u, seen %u, done %u, pending %d, tail open %d, opening %d, open %d, state %u); its last cut events: %s",
+	    i, (now - cut_undone_since[i]) / 1e6, seq, h->cut_seen, done, h->cut_pending, h->tail_open, (int)atomic_load(&h->opening), h->pcm != NULL,
+	    atomic_load(&b->hstate), o ? evs : "none");
+}
+
 /* the slow half of an OPEN, on a worker thread: only the PCM it opens and
  * the backend's request fields (fixed while the request is pending) */
 static void *be_open_worker(void *arg)
@@ -1241,6 +1368,7 @@ static void *be_open_worker(void *arg)
 	j->boundary = boundary;
 	j->pcm = pcm;
 	err = 0;
+	fault_open_gate(i);
 	goto out;
 fail:
 	snd_pcm_close(pcm);
@@ -1290,6 +1418,7 @@ static int be_open_finish(int i)
 	h->tail_open = h->cut_pending = 0;
 	h->fit_n = h->fit_w = 0;
 	h->cut_seen = b->cut_seq;
+	cutlog_note(i, CE_OPEN, b->cut_seq, b->cut_from);
 	h->seg_ok = 0;
 	h->hold_seen = atomic_load(&b->hold_seq);
 	h->hold_active = h->hold_placed = 0;
@@ -2016,13 +2145,15 @@ static void be_service(int i)
 	int publish_pending = 0;
 	struct yse_backend *b = &S->be[i];
 	struct hbe *h = &hb[i];
+	cut_undone(i);
 	if (!h->pcm)
 		return;
 	status_update(i);
 	/* a core preempted inside its commit: its last consistent view (older,
 	 * never torn), so the DMA is still fed or padded; a late core is covered */
 	struct cview v;
-	cview_read(b, &v);
+	if (cview_read(b, &v) < 0)
+		cutlog_note(i, CE_TORN, v.cut_seq, v.cut_from);
 	fault_late_view();
 	/* a cut the core asked for: drop its unread frames before cut_from, then
 	 * the DMA tail */
@@ -2030,6 +2161,11 @@ static void be_service(int i)
 		h->cut_seen = v.cut_seq;
 		h->cut_from = v.cut_from;
 		h->cut_pending = 1;
+		cutlog_note(i, CE_TAKEN, v.cut_seq, v.cut_from);
+		if (fault_drop_cut()) {
+			h->cut_pending = 0;
+			LOG("backend %d: fault: cut %u seen, not done", i, v.cut_seq);
+		}
 		cut_dma(i);
 		/* what was held goes with the cut: what follows is new content,
 		 * placed at the driver point when the hold ends */
@@ -2068,6 +2204,7 @@ static void be_service(int i)
 				pub_core_pos(b, h->cut_from, h->appl_core_end);
 			h->cut_pending = 0;
 			atomic_store(&b->cut_done, h->cut_seen);
+			cutlog_note(i, CE_DONE, h->cut_seen, h->cut_from);
 		} else {
 			publish_pending = 1;
 		}
@@ -2371,6 +2508,8 @@ static void be_request(int i)
 	struct yse_backend *b = &S->be[i];
 	uint32_t seq = atomic_load_explicit(&b->req_seq, memory_order_acquire);
 	if (seq == hb[i].req_seen)
+		return;
+	if (b->req_op == YSE_BE_CLOSE && fault_close_gate(i))
 		return;
 	hb[i].req_seen = seq;
 	int err = 0;
