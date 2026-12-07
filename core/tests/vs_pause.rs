@@ -206,34 +206,44 @@ fn a_long_hold_overflowing_with_silence_drops_only_the_silence() {
 /// The renderer's own output paused through a hold longer than its plugin's stall bound
 /// (2.018 s for its 1920-frame ring): the time paused is no stall. The stand-in reads its
 /// output's pointer just before its snd_pcm_pause(1) and just after its snd_pcm_pause(0)
-/// (--pointer-at-pause), the core taking nothing of it in between, and the holder acts on the
-/// release 5 ms late (YSE_HOLDER_FAULT=late-release), so the read after the resume finds the
-/// output still held (left to timing, 1 run of 2 unloaded did). The order the rig under load met by chance (12-06, in
+/// (--pointer-at-pause), and the holder acts on the release 5 ms late
+/// (YSE_HOLDER_FAULT=late-release), so the read after the resume finds the output still held.
+/// The order the rig under load met by chance (12-06, in
 /// `a_long_hold_overflowing_with_silence_drops_only_the_silence`): the plugin counted the
 /// 4.0 s paused, said "DEFECT: the engine took nothing from this stream" and put the output in
-/// XRUN; the stand-in prepared it again and what it held was cut. Now nothing is cut: the one
-/// hole is the silence the player wrote, as in the unforced test
+/// XRUN; the stand-in prepared it again and what it held was cut. The order needs the engine
+/// to take nothing of the output between the two reads; a stand-in preempted between its
+/// first read and its pause (under load: the core took 50 frames there once in 20 runs) misses
+/// it, so the run is made again until it is met, at most 5 times. Every run: nothing is cut,
+/// the one hole is the silence the player wrote, as in the unforced test
 #[test]
 fn a_renderers_output_paused_longer_than_the_stall_bound_is_no_stall() {
     let tag = "vs_paused_bound";
-    let Some((rig, _log, text)) = run_vs_env(tag, "3", "1.0:stopz:4000", &[], &["--pointer-at-pause"], &[], &[("YSE_HOLDER_FAULT", "late-release:5000")]) else { return };
-    let stub = rig.read("r.stub");
-    let stub_err = rig.read("r.stub.stderr");
-    let core = rig.read("core.log");
-    let silence: f64 = text.lines().find(|l| l.starts_with("# clockstart")).and_then(|l| l.split_whitespace().nth(4)).unwrap().parse().unwrap();
-    let played = Played::new(&rig.output());
-    let holes = content_holes(&played);
-    let p: Vec<&str> = stub.lines().filter(|l| l.starts_with("pointer at")).collect();
-    eprintln!("{tag}: {p:?}; {silence} frames of silence written; holes {holes:?}");
-    assert_eq!(p.len(), 2, "{tag}: {stub}");
-    // the order forced: the core took nothing of the output between the two reads (an xrun
-    // at the second says no room, -32)
-    let avail = |l: &str| l.split("avail ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap();
-    assert!(avail(p[1]) == avail(p[0]) || avail(p[1]) == -32, "{tag}: the engine took the output between the reads: {p:?}");
-    assert!(!stub_err.contains("DEFECT"), "{tag}: {stub_err}");
-    assert!(!stub.contains("output underrun"), "{tag}: {stub}");
-    assert!(core.contains("released (the clock restarted)"), "{core}");
-    assert_eq!(holes, (silence as u64, 0), "{tag}: only the silence written is a hole");
+    let mut met = 0;
+    for attempt in 0..5 {
+        let Some((rig, _log, text)) = run_vs_env(tag, "3", "1.0:stopz:4000", &[], &["--pointer-at-pause"], &[], &[("YSE_HOLDER_FAULT", "late-release:5000")]) else { return };
+        let stub = rig.read("r.stub");
+        let stub_err = rig.read("r.stub.stderr");
+        let core = rig.read("core.log");
+        let silence: f64 = text.lines().find(|l| l.starts_with("# clockstart")).and_then(|l| l.split_whitespace().nth(4)).unwrap().parse().unwrap();
+        let played = Played::new(&rig.output());
+        let holes = content_holes(&played);
+        let p: Vec<&str> = stub.lines().filter(|l| l.starts_with("pointer at")).collect();
+        eprintln!("{tag} run {attempt}: {p:?}; {silence} frames of silence written; holes {holes:?}");
+        assert_eq!(p.len(), 2, "{tag}: {stub}");
+        assert!(!stub_err.contains("DEFECT"), "{tag}: {stub_err}");
+        assert!(!stub.contains("output underrun"), "{tag}: {stub}");
+        assert!(core.contains("released (the clock restarted)"), "{core}");
+        assert_eq!(holes, (silence as u64, 0), "{tag}: only the silence written is a hole");
+        // the order forced: the engine took nothing of the output between the two reads (an
+        // xrun at the second says no room, -32)
+        let avail = |l: &str| l.split("avail ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap();
+        if avail(p[1]) == avail(p[0]) || avail(p[1]) == -32 {
+            met += 1;
+            break;
+        }
+    }
+    assert_eq!(met, 1, "{tag}: the engine took the output between the reads in 5 runs");
 }
 
 /// The renderer's output started over at the hold's release (dropped and prepared again right
