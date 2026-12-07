@@ -102,6 +102,9 @@ static long floor_seen;
  * taken back (snd_pcm_rewind) before the next and before a pause, as
  * the renderer's continuation; --buffer N: the output's buffer, frames */
 static int keep_out;
+/* --log-maps: each mapping the capture path publishes said with its sequence and the instant
+ * of the output delay it was made from */
+static int log_maps;
 /* --paced: a cut seen, its first block not written yet: the delays read
  * till then are logged ("after the cut"), with what the write found */
 static int after_cut;
@@ -663,6 +666,7 @@ static void cap_pass(struct ring *g)
 	if (g->cin_n + n + CAP_LOOK_BEHIND > CAP_IN)
 		n = CAP_IN - g->cin_n - CAP_LOOK_BEHIND;
 	snd_pcm_sframes_t q = 0;
+	uint64_t t_q = now_raw();
 	if (snd_pcm_delay(g->out, &q) < 0)
 		q = 0;
 	if (n > 0) {
@@ -720,6 +724,9 @@ static void cap_pass(struct ring *g)
 		uint64_t t = now_raw();
 		uint64_t at = cap_exact ? t + (uint64_t)(lat * 1e9 / h->rate) : t + (uint64_t)g->told;
 		publish(g, 1, 1, (int64_t)(r0 + n / 2), at);
+		if (log_maps)
+			LOG("map %u from its output's delay read at %llu", atomic_load_explicit(&h->mseq, memory_order_relaxed),
+			    (unsigned long long)t_q);
 		cap_pace(g, n);
 		cap_write(g, n);
 	} else if (q < cap_low / 2) {
@@ -1050,6 +1057,10 @@ int main(int argc, char **argv)
 		 * renderer that cannot say it (Virtual Sound turned off) */
 		if (!strcmp(a, "--bye-only")) {
 			bye_only = 1;
+			continue;
+		}
+		if (!strcmp(a, "--log-maps")) {
+			log_maps = 1;
 			continue;
 		}
 		if (!strcmp(a, "--from-ring")) {

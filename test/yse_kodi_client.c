@@ -31,6 +31,9 @@
  *            stopz:MS (no pause: silence written for MS with the clock
  *            stopped, then the restart), stopw:MS (no pause: content written
  *            for MS with the clock stopped, then the restart)
+ *   --delay-every-ms MS: while a write waits for room, the delay is asked every MS (Kodi's
+ *            sink asks it at every pass of its audio thread, not only after a write): a
+ *            delay told within MS of any instant, not only once a period
  *   --restart-late-ms MS: the restart's publish comes MS after the instant it
  *            stamps (a player that stalled between its SetSpeed and the publish)
  *
@@ -546,9 +549,21 @@ static void handle_error(int err)
 }
 
 static uint64_t written_gen;
+static void get_delay(void);
+/* --delay-every-ms: the delay asked at this pace while a write waits for room (0: off) */
+static double delay_every_ms;
+
 static unsigned add_packets(const uint8_t *data, unsigned frames)
 {
 	unsigned written = 0;
+	while (delay_every_ms > 0 && snd_pcm_state(pcm) == SND_PCM_STATE_RUNNING) {
+		snd_pcm_sframes_t room = snd_pcm_avail_update(pcm);
+		if (room < 0 || (snd_pcm_uframes_t)room >= frames)
+			break;
+		get_delay();
+		struct timespec ts = { 0, (long)(delay_every_ms * 1e6) };
+		nanosleep(&ts, NULL);
+	}
 	while (written < frames) {
 		int ret = snd_pcm_writei(pcm, data + written * fb, frames - written);
 		if (ret < 0 && ret == -EPIPE && starve_owed) {
@@ -704,6 +719,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--late-ms")) late_ms = atof(v);
 		else if (!strcmp(a, "--buffer-ms")) buffer_ms = atof(v);
 		else if (!strcmp(a, "--avail-min-periods")) avail_min_periods = (unsigned)atoi(v);
+		else if (!strcmp(a, "--delay-every-ms")) delay_every_ms = atof(v);
 		else if (!strcmp(a, "--resume-gap-ms")) resume_gap_ms = atof(v);
 		else if (!strcmp(a, "--restart-late-ms")) restart_late_ms = atof(v);
 		else if (!strcmp(a, "--seg")) seg = atoi(v);

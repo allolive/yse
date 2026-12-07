@@ -626,6 +626,17 @@ fn fault_die_in_commit() {
     }
 }
 
+/// YSE_CORE_FAULT=drop-after-close (tests): a stream's DROP latch (its PCM's drop, as its close
+/// drops) held while its backend is open, applied once the holder has closed it. The order the
+/// rig and the box met by chance (12-05, 12-06: a renderer's output closed with no player
+/// session, its DROP applied in the tick that saw its slot let go, the backend's CLOSE posted in
+/// that tick and taken by the holder before its service): the cut asked of a backend the holder
+/// has closed, every time
+fn fault_drop_after_close() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "drop-after-close"))
+}
+
 /// YSE_CORE_SWITCH=claim,ack,data (tests): a route change posted at a
 /// defined point of each stream's life, once: in the tick its pump starts
 /// (before its generation is acknowledged), the tick its generation is
@@ -723,6 +734,8 @@ struct Ctx {
     /// a SET changed the Virtual Sound offset while this stream was on the renderer route:
     /// it re-lands live (engine/reland.rs) at the first tick it can
     reland_want: bool,
+    /// `fault_drop_after_close`: when its DROP was first held (0: none)
+    drop_held_ns: u64,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -1574,6 +1587,37 @@ impl Engine {
         Some(i)
     }
 
+    /// `fault_drop_after_close`: the stream's next latch a DROP held. Up to 50 ms while its slot
+    /// is used (a PCM's close drops, then its socket closes and the holder lets the stream go
+    /// within that: a drop that is no close goes on after it), then, the slot let go, until the
+    /// holder has closed its backend
+    fn drop_held(&mut self, s: usize) -> bool {
+        let used = self.slot(s).used.load(Ordering::Acquire) != 0;
+        let c = &self.streams[&s];
+        let (Some(p), Some(o)) = (c.pump.as_ref(), c.out.as_ref()) else { return false };
+        let inp = c.input();
+        let drop = inp.latch_seq() != p.latch_done && inp.latch(p.latch_done.wrapping_add(1)).kind == latch::DROP;
+        let i = (o.be as usize - self.be(0) as usize) / std::mem::size_of::<Backend>();
+        let open = matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING);
+        let now = now_raw_ns();
+        let c = self.streams.get_mut(&s).unwrap();
+        if !drop {
+            c.drop_held_ns = 0;
+            return false;
+        }
+        if c.drop_held_ns == 0 {
+            c.drop_held_ns = now;
+        }
+        if used {
+            return now - c.drop_held_ns < 50_000_000;
+        }
+        if !open {
+            log!("stream {s}: fault: its DROP applied after backend {i} closed ({:.1} ms held)", (now - c.drop_held_ns) as f64 / 1e6);
+            c.drop_held_ns = 0;
+        }
+        open
+    }
+
     /// a backend another one follows (a route change still playing out), when that one carries a stream
     fn followed(&self, i: usize) -> bool {
         (0..MAX_BACKENDS).any(|k| {
@@ -1694,7 +1738,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0 },
         );
     }
 
@@ -1881,6 +1925,9 @@ impl Engine {
         }
         if self.streams[&s].left {
             return self.service_left(s);
+        }
+        if fault_drop_after_close() && self.drop_held(s) {
+            return;
         }
         if self.streams[&s].shadow.is_some() {
             return self.service_shadow(s, now);

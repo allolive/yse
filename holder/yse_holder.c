@@ -206,6 +206,10 @@ struct hbe {
 	double hold_pad; /* frames past hold_lead a release puts before the first held frame (hold_tell) */
 	int player_dry; /* a run of the player's own underrun said; its frames since (said at its end) */
 	int render_end_said; /* the renderer's output run dry at the programme's end said (render_input_ended) */
+	/* a run dry said as a DEFECT (its forward) and not yet in a published timeline: when it was
+	 * counted (0: none). The first publish after it is said (raw ns): until then no delay told
+	 * can hold the run dry */
+	uint64_t dry_pub_from;
 	uint64_t player_dry_frames;
 	int covering_said; /* a run of carrying for a gone core said in the log */
 	snd_pcm_t *pcm;
@@ -2413,6 +2417,7 @@ static void be_service(int i)
 					h->player_dry_frames += (uint64_t)f;
 				} else {
 					uint64_t ev = atomic_fetch_add(&S->dry_events[i], 1) + 1;
+					h->dry_pub_from = now_raw();
 					LOG("DEFECT backend %d: the DMA ran dry under a playing stream: %lld frames of the hardware's silence fill played (%llu in all, %llu frames); %s; the holder's worst tick lateness %.3f ms",
 					    i, (long long)f, (unsigned long long)ev, (unsigned long long)atomic_load(&S->dry_frames[i]),
 					    role == YSE_ROLE_RENDER ? "the renderer's output empty" : "the player's frames waiting (the core late)",
@@ -3266,6 +3271,11 @@ static void publish(int s)
 	b->x_end = x_end;
 	b->hide_shift = shift;
 	b->pub_ns = tl->pub_ns;
+	if (be < YSE_MAX_BACKENDS && hb[be].dry_pub_from) {
+		LOG("backend %d: stream %d's timeline published after its run dry at %llu raw (%.3f ms after it was counted)", be, s,
+		    (unsigned long long)tl->pub_ns, (tl->pub_ns - hb[be].dry_pub_from) / 1e6);
+		hb[be].dry_pub_from = 0;
+	}
 	if (trace)
 		fprintf(trace, "tl %d t0 %llu x0 %lld run %d e %lld c_e %llu gen %u be %u base %lld appl %llu fit %d n %u hw %llu pub %llu d %d x_end %lld\n", s,
 			(unsigned long long)t0, (long long)x0, running, (long long)e, (unsigned long long)c_e, gen, be,
@@ -3561,6 +3571,32 @@ static uint64_t last_tick_ns, silence_from_ns;
  * the reap, each backend's request handling, the streams' hand-overs, each
  * backend's service, the publishes */
 static uint64_t tick_ph[2 + 2 * YSE_MAX_BACKENDS + 1];
+/* tests: YSE_HOLDER_FAULT=late-publish-after-dry:MS, the holder stalled MS in the tick that
+ * counted a run dry, after its backends' service and before its publishes: the timeline that
+ * holds the run dry published that much later (the rig loaded, 12-06: a delay told 1.6 ms after
+ * the run dry's end still without it). Not a publish held with the DMA fed: the core reads a
+ * timeline not published again past its last frame as the output running dry (dry_showing), and
+ * took a 60 ms hold for a run dry of 2800 frames that never was. Once */
+static void fault_late_publish_after_dry(void)
+{
+	static long ms = -1;
+	if (ms < 0) {
+		const char *f = getenv("YSE_HOLDER_FAULT");
+		ms = f && !strncmp(f, "late-publish-after-dry:", 23) ? atol(f + 23) : 0;
+	}
+	if (ms <= 0)
+		return;
+	/* once: the run dry the stall makes is not stalled after again */
+	static int done;
+	for (int i = 0; i < YSE_MAX_BACKENDS && !done; i++)
+		if (hb[i].dry_pub_from) {
+			done = 1;
+			LOG("backend %d: fault: the holder stalled %ld ms after its run dry, before its publishes", i, ms);
+			struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+			nanosleep(&ts, NULL);
+		}
+}
+
 /* a stream the core owns played on a started backend at the last tick */
 static int playing_last;
 static uint32_t late_play_reset_seen;
@@ -3630,6 +3666,7 @@ static void tick(void)
 		tick_ph[2 + YSE_MAX_BACKENDS + i] = t - ph0;
 		ph0 = t;
 	}
+	fault_late_publish_after_dry();
 	for (int s = 0; s < YSE_MAX_STREAMS; s++)
 		if (hs[s].st)
 			publish(s);

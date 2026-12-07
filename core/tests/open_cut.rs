@@ -130,11 +130,18 @@ fn a_cut_asked_as_the_backend_closes_holds_no_later_open() {
 /// the same tick; the holder takes the CLOSE before its service, the cut never taken. The rig
 /// (12-06, the full suite loaded): the next open of that backend took the cut as seen, its
 /// cut_done one behind for good, and the next renderer output's landing waited 2000 ms beside
-/// "the renderer left a cut untaken": the box's two lines (12-05). The window made as long as
-/// the test needs (YSE_HOLDER_FAULT=late-gone: the STREAM_GONE 20 ms after the drop)
+/// "the renderer left a cut untaken": the box's two lines (12-05).
+///
+/// Left to timing the order came in 1 cycle of 4 in 19 runs of 20 and in none in 1 (the rig,
+/// 12-07, this test before it was forced). Forced in every cycle: the core holds the stream's
+/// DROP while its backend is open and applies it once the holder has closed it
+/// (YSE_CORE_FAULT=drop-after-close), the stream kept in the core that long by its STREAM_GONE
+/// sent late (YSE_HOLDER_FAULT=late-gone)
 #[test]
 fn a_cut_asked_as_its_backend_is_let_go_holds_no_later_open() {
-    let Some(mut rig) = Rig::new_with_holder_env("open_cut_late_gone", &fakes(), CORE, &[("YSE_HOLDER_FAULT", "late-gone:20")]).rt() else { return };
+    let Some(mut rig) = Rig::new_with_holder_env("open_cut_late_gone", &fakes(), CORE, &[("YSE_HOLDER_FAULT", "late-gone:100")]).rt() else { return };
+    rig.reap_core();
+    rig.start_core_env(&[("YSE_CORE_FAULT", "drop-after-close")]);
     let page = rig.page.to_str().unwrap().to_string();
     let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--paced", "384", "--block", "512"]);
     std::thread::sleep(std::time::Duration::from_millis(300));
@@ -147,12 +154,14 @@ fn a_cut_asked_as_its_backend_is_let_go_holds_no_later_open() {
     let _ = stub.wait();
     let (core, holder) = (rig.read("core.log"), rig.read("holder.log"));
     rig.stop();
-    let seen: Vec<&str> = holder.lines().chain(core.lines()).filter(|l| l.contains(" open ") || l.contains("STREAM_GONE") || l.contains("carrier released") || l.contains("closed")).collect();
-    eprintln!("renderer outputs let go with their STREAM_GONE late: {seen:#?}\n{:#?}", said(&[&core, &holder]));
-    assert!(holder.contains("STREAM_GONE sent 20 ms late"), "the fault never acted: {holder}");
+    let seen: Vec<&str> = holder.lines().chain(core.lines()).filter(|l| l.contains(" open ") || l.contains("fault") || l.contains("carrier released") || l.contains("no PCM")).collect();
+    eprintln!("renderer outputs let go, each DROP applied after its backend closed: {seen:#?}\n{:#?}", said(&[&core, &holder]));
+    assert!(core.contains("on the renderer route ("), "the players never reached the renderer: {core}");
     assert!(!holder.contains("not done"), "{holder}");
     assert!(!core.contains("waited") && !core.contains("untaken"), "{core}");
-    assert!(holder.contains("asked with no PCM"), "no cut came as a backend was let go: {holder}");
+    // the order in every cycle: each renderer output's DROP a cut asked of its closed backend
+    assert_eq!(core.matches("its DROP applied after backend 0 closed").count(), 4, "{core}");
+    assert_eq!(holder.matches("asked with no PCM").count(), 4, "{holder}");
 }
 
 /// A backend's first view read after its open found torn (YSE_HOLDER_FAULT=torn-open-view: the

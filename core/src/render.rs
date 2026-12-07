@@ -584,6 +584,11 @@ pub struct RenderOut {
     out_gap_ns: f64,
     /// when a told gap began to show part of the way (`take_out_gap`)
     out_gap_since: Option<f64>,
+    /// a run dry of its output told (`output_gap`): until then (raw ns) each new mapping the core
+    /// reads is said with its sequence and instant, so a mapping made after the run dry was
+    /// published can be told from one made before it (the renderer maps at its own pace)
+    gap_maps_until: u64,
+    gap_map_seq: u32,
     /// the stream's sample format and channels (the live re-land's fade)
     pub format: i32,
     pub channels: usize,
@@ -807,6 +812,8 @@ impl RenderOut {
             lead_to: None,
             out_gap_ns: 0.0,
             out_gap_since: None,
+            gap_maps_until: 0,
+            gap_map_seq: 0,
             format: fmt.format,
             channels: fmt.channels as usize,
             hide_shift: 0,
@@ -1034,6 +1041,16 @@ impl RenderOut {
         }) else {
             return;
         };
+        if self.gap_maps_until != 0 {
+            let t = crate::shm::now_raw_ns();
+            let q = unsafe { (*h).mseq.load(Ordering::Acquire) };
+            if t > self.gap_maps_until {
+                self.gap_maps_until = 0;
+            } else if q != self.gap_map_seq {
+                self.gap_map_seq = q;
+                crate::yse_log!("renderer route: after a run dry of its output, mapping {q} read at {t} raw");
+            }
+        }
         if self.cut_pending {
             if self.h().cut_ack.load(Ordering::Acquire) != self.cut_seq {
                 return;
@@ -1148,6 +1165,7 @@ impl RenderOut {
     pub fn output_gap(&mut self, ns: f64) {
         if self.fit.is_some() {
             self.out_gap_ns += ns;
+            self.gap_maps_until = crate::shm::now_raw_ns() + 200_000_000;
         }
     }
 
