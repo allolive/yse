@@ -487,7 +487,7 @@ impl Engine {
                 // frame is heard, landed when the renderer's mapping says (`service_render`)
                 let ahead = m_now.map_or(0.0, |m| (dma_p as f64 - m).max(0.0));
                 let t0 = now + (ahead * 1e9 / rate as f64) as u64;
-                ro.hold = Some(crate::render::Hold { t0, c_sw: main_c_e, applied: main_applied, woke: false });
+                ro.hold = Some(crate::render::Hold { t0, c_sw: main_c_e, applied: main_applied, woke: false, spot: false });
                 // a landing made on the backend is no ring frame's (the START record says it)
                 if let Some(p) = c.pump.as_mut() {
                     p.landed = None;

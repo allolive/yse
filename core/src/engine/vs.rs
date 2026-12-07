@@ -35,9 +35,11 @@ pub(super) const CORE_TL_OWNED: u32 = 2;
 /// meanwhile) before its clock is taken for one the trim does not reach
 const RENDER_OUT_AWAY_NS: u64 = 2_000_000_000;
 
-/// The timed start's SPOT latches (the carrier ahead of the first frame, counted from the
-/// promise a renderer route's hold tells) keep the hold: its promise moves later by them, and
-/// the landing puts the first frame there. The ms it moved, when it did
+/// The timed start's latches on a renderer route's hold: SPOT (the carrier ahead of the first
+/// frame, counted from the promise the hold tells) moves its promise later by its insertion; on
+/// a timed start's own hold (`Hold::spot`, the core's cut first) the player's GEN, FLUSH and
+/// LAND before its first frame keep it too, the promise going to the client frame they leave
+/// next. The landing puts that frame on the promise. The ms it moved, when it was kept
 fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::pump::Input) -> Option<f64> {
     let h = ro.hold.as_mut()?;
     if h.applied == pump.latch_applied {
@@ -47,15 +49,20 @@ fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::
     let mut spot = 0i64;
     while (pump.latch_applied.wrapping_sub(q) as i32) >= 0 {
         let l = inp.latch(q);
-        if l.kind != latch::SPOT {
-            return None;
+        match l.kind {
+            latch::SPOT => spot += l.insert,
+            latch::GEN | latch::FLUSH if h.spot => {}
+            latch::LAND if h.spot => spot += l.insert,
+            _ => return None,
         }
-        spot += l.insert;
         q = q.wrapping_add(1);
     }
     let ns = spot.max(0) as f64 * ro.npf;
     h.t0 = (h.t0 as f64 + ns) as u64;
     h.applied = pump.latch_applied;
+    if h.spot {
+        h.c_sw = pump.c_e;
+    }
     Some(ns / 1e6)
 }
 
@@ -186,7 +193,7 @@ impl Engine {
         // in the relock). Content on the declared latency instead would be
         // heard by that latency's error until the landing
         let t0 = t_read + (ahead_old * ro.npf) as u64;
-        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false });
+        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: false });
         ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         // a landing made on the backend is no ring frame's (its START record says what it landed)
         pump.landed = None;
@@ -804,7 +811,10 @@ impl Engine {
             ro.hold = None;
             log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
         }
+        // (a timed start's hold lands once it was answered and the player's first frame is
+        // there: until then its promise is the instant answered, silence fed meanwhile)
         if let Some(h) = ro.hold
+            && (!h.spot || (pump.spot_answered && inp.wpos() > h.c_sw))
             && let Some(off) = ro.landing_off().filter(|_| !ro.cut_pending)
         {
             // measured: ring frame k is heard at off + k npf, so the next one
@@ -824,6 +834,7 @@ impl Engine {
             // the timeline counts the dropped frames from this tick on
             ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             ro.hold = None;
+            (pump.precut, pump.spot_answered) = (false, false);
             // landed on its promise: the audio's displacement counts from here
             ro.reanchor();
             self.trim.reanchor();
@@ -949,7 +960,10 @@ impl Engine {
         // them and then starving until the restart, 300 ms of silence routed into what it
         // took for the programme, and the H that belonged before the first frame played out
         // in the pause (the rig, cap_seek_paused with δ_prev 12 ms). It starts at the restart
-        if ro.vs.is_none() && (ro.release_running() || !clock_stopped) {
+        // (a timed start's hold runs it at once: the renderer reads the hold's silence so its
+        // latency is measured before the answer, and the landing puts the first frame on the
+        // instant answered whatever silence played before it)
+        if ro.vs.is_none() && (ro.release_running() || !clock_stopped || ro.hold.is_some_and(|h| h.spot)) {
             // `rel` moves at the next tick, a tick and the worst lateness measured away at worst
             ro.set_release_ahead(target_ns);
             ro.release(now);
@@ -1002,8 +1016,12 @@ impl Engine {
             // delay told after the seek is when that frame is heard
             if seek && !renderer_gone && ro.hold.is_none() && ro.settled_off.is_none() && pump.pending_fill.is_none() {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
-                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false });
-                log!("stream {s}: on the renderer, a seek: held on its promise until the renderer's latency is measured again");
+                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut });
+                if pump.precut {
+                    log!("stream {s}: on the renderer, a timed start: held until the renderer's latency is measured again, then on the instant answered");
+                } else {
+                    log!("stream {s}: on the renderer, a seek: held on its promise until the renderer's latency is measured again");
+                }
             }
         }
         if tl_owned {

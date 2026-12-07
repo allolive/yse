@@ -917,15 +917,24 @@ int main(int argc, char **argv)
 				snd_pcm_prepare(pcm);
 				written_gen = 0;
 				seg++;
-			} else if (!strcmp(ev[k].what, "spot")) {
+			} else if (!strcmp(ev[k].what, "spot") || !strcmp(ev[k].what, "spotx")) {
+				/* spotx: Kodi's flush is no drop: the sink runs dry
+				 * through the caching (its stream in xrun), and its first
+				 * write gets -EPIPE and is prepared again then
+				 * (snd_pcm_recover): the generation comes after the answer */
+				int late_prepare = !strcmp(ev[k].what, "spotx");
 				/* Kodi's seek under the timed start: the clock stops, the sink
 				 * is flushed (drop + prepare, the page's flush mark), MS of
 				 * caching with nothing written, the request with the clock
 				 * still stopped, the answer, then the new content after the
 				 * player's path to its first write */
 				page_clock(1);
-				snd_pcm_drop(pcm);
-				snd_pcm_prepare(pcm);
+				if (late_prepare) {
+					starve_owed = 1;
+				} else {
+					snd_pcm_drop(pcm);
+					snd_pcm_prepare(pcm);
+				}
 				if (page_path)
 					page_flush();
 				written_gen = 0;

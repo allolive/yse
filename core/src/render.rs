@@ -404,6 +404,10 @@ pub struct Hold {
     /// the player woken once every frame it wrote was told played (its
     /// plugin then says the underrun to a write waiting for room)
     pub woke: bool,
+    /// a timed start's (SPOT): kept across the player's cut-free latches, its promise
+    /// the instant answered once the renderer's latency is measured, landed only once
+    /// the player's first frame is there
+    pub spot: bool,
 }
 
 /// The pause hold on the renderer route (yse_shm.h, YSE_RMSG_PAUSE): the

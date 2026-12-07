@@ -67,6 +67,12 @@ pub struct Pump {
     /// a SPOT latch (the timed start's carrier ahead of the first frame) applied with no pad:
     /// a renderer route's hold places the first frame on its promise itself (engine/vs.rs)
     pub spot_placed_by_hold: bool,
+    /// the core cut the stream itself for a timed start (engine.rs `spot_precut`): the
+    /// player's next GEN or FLUSH, before any of its frames, cuts nothing more (the
+    /// renderer is not started over again) and lands no H (it is in already)
+    pub precut: bool,
+    /// the timed start the precut was for was answered: its hold's promise is the instant
+    pub spot_answered: bool,
     pub fb: usize,
     pub iec: bool,
     pub format: i32,
@@ -141,6 +147,8 @@ impl Pump {
             chunk: None,
             pending_fill: None,
             spot_placed_by_hold: false,
+            precut: false,
+            spot_answered: false,
             hide_shift: 0,
             landed: None,
             buf: Vec::new(),
@@ -316,6 +324,26 @@ impl Pump {
             out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
             return Some(None);
         }
+        // the timed start's own cut came first: what this one would cut is the carrier the
+        // core put in since; the generation or the boundary is taken, nothing cut or landed
+        if self.precut && (l.kind == latch::GEN || (l.kind == latch::FLUSH && current)) {
+            let mut ack = None;
+            if l.kind == latch::GEN {
+                self.generation = l.generation;
+                self.rd = 0;
+                self.c_e = 0;
+                ack = Some(l.generation);
+            } else {
+                self.rd = l.wpos.max(self.rd);
+                self.c_e = self.rd;
+            }
+            self.skip_to = None;
+            self.hide_shift = 0;
+            self.latch_done = seq;
+            self.latch_applied = seq;
+            out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
+            return Some(ack);
+        }
         let mut ack = None;
         let mut cut_from = None;
         match l.kind {
@@ -354,7 +382,7 @@ impl Pump {
             // The told delay is continuous across it (the plugin counts the latch's insertion
             // pending, and the shift, until this commit). A LAND that keeps H keeps the shift
             let mut insert = l.insert;
-            if l.kind == latch::SPOT && self.spot_placed_by_hold {
+            if (l.kind == latch::SPOT || (l.kind == latch::LAND && self.precut)) && self.spot_placed_by_hold {
                 insert = 0;
             }
             if l.kind == latch::LAND && l.keep == 0 {

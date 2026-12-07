@@ -84,8 +84,8 @@ fn run(tag: &str, args: &[&str], script: &str, extra: &[&str]) -> Option<(Rig, C
 /// lost or played twice, every delay told exact, the plugin's line says where
 #[test]
 fn a_timed_start_plays_the_first_frame_at_the_instant_answered() {
-    for (tag, kodi) in [("spot_pcm", "5"), ("spot_pcm_slow_kodi", "30")] {
-        let Some((rig, log, text, err)) = run(tag, PCM, "1.0:spot:300", &["--spot-kodi-ms", kodi]) else { return };
+    for (tag, kodi, script) in [("spot_pcm", "5", "1.0:spot:300"), ("spot_pcm_slow_kodi", "30", "1.0:spot:300"), ("spot_pcm_late_prepare", "5", "1.0:spotx:300")] {
+        let Some((rig, log, text, err)) = run(tag, PCM, script, &["--spot-kodi-ms", kodi]) else { return };
         let s = check(tag, &rig, &log, &text, err, 1);
         let core = rig.read("core.log");
         let off = (s.first - (s.at + s.offset)) / 1e6;
@@ -184,25 +184,22 @@ fn a_first_write_past_the_margin_is_said_and_told_as_it_plays() {
     assert!(s.told_worst < 3.0, "{tag}: told worst {:.2} frames", s.told_worst);
 }
 
-/// On the renderer route (a stand-in renderer, 20 ms declared, 10 ms lead):
-/// the seek's hold for the renderer's latency keeps the promise, the timed
-/// start's carrier moves it to the instant answered, and the landing puts the
-/// first frame there; every delay told from the answer on is when it is heard.
-/// OPEN: the cut of the player's flush mark comes with the first write, after
-/// the answer, and starts the renderer over; its latency is measured again only
-/// then, later than the instant answered (here 14 ms: 670 frames told for the
-/// gap dropped; on the box at today's seeks 190 to 290 ms). The renderer must
-/// start over at the request, its latency measured before the answer
+/// On the renderer route (a stand-in renderer, 20 ms declared, 10 ms lead): the core cuts the
+/// stream at the request, the renderer starts over, and the engine answers once its latency is
+/// measured again; the player's own cut at its first write then cuts nothing more. The first
+/// frame is heard at the instant answered, nothing told for a gap is dropped, every delay told
+/// from the answer on is when it is heard. (Before: the player's cut came with the first write,
+/// after the answer, and 670 frames told for the gap were dropped here, 190 to 290 ms at the
+/// box's seeks)
 #[test]
-#[ignore = "open: the renderer route's cut at the first write (see the note)"]
 fn a_timed_start_on_the_renderer_route_plays_the_first_frame_at_the_instant_answered() {
-    for (tag, kodi) in [("spot_vs", "5"), ("spot_vs_slow_kodi", "30")] {
+    for (tag, kodi, script) in [("spot_vs", "5", "1.0:spot:300"), ("spot_vs_slow_kodi", "30", "1.0:spot:300"), ("spot_vs_late_prepare", "5", "1.0:spotx:300")] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
         let page = rig.page.display().to_string();
         let start = rig.start_file().display().to_string();
         let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20"]);
         wait_for(&rig, "core.log", "renderer attached", 5);
-        let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", kodi];
+        let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--spot-kodi-ms", kodi];
         let (out, log) = rig.client("c", &args);
         let err = String::from_utf8_lossy(&out.stderr).to_string();
         let text = rig.read("c.client");
@@ -216,6 +213,9 @@ fn a_timed_start_on_the_renderer_route_plays_the_first_frame_at_the_instant_answ
         assert!(core.contains("timed start 1: a start"), "{tag}: {core}");
         assert!(!s.err.contains("DEFECT") && !core.contains("DEFECT"), "{tag}: {}\n{core}", s.err);
         assert!(off.abs() < 0.5, "{tag}: the first frame {off:+.3} ms from the instant answered\n{core}");
+        assert!(!core.contains("told for the gap dropped"), "{tag}: {core}");
+        assert!(core.contains("answered once the renderer's latency is measured again"), "{tag}: {core}");
+        assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
         assert!(s.told_n > 20 && s.told_worst < 3.0, "{tag}: told {} samples, worst {:.2} frames", s.told_n, s.told_worst);
     }
 }

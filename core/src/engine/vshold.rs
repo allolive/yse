@@ -373,6 +373,10 @@ impl Engine {
         if end.is_none() {
             if self.clock_stop.is_none_or(|(t, _, _)| t != t_stop) {
                 let t = if self.clock_stop.is_none() { self.clock_restart_ns.max(t_stop) } else { now };
+                let late = super::fault_late_restart_ns();
+                if late > 0 {
+                    std::thread::sleep(std::time::Duration::from_nanos(late));
+                }
                 end = Some(End::Release { why: "the clock restarted", t, replay: None, land: t });
             } else if h.outs.iter().any(|&(s, id)| self.streams.get(&s).is_some_and(|c| c.id == id && c.soft.is_none())) {
                 // the renderer's output overflowed its own hold (it wrote on): it plays, so its input goes on
@@ -530,6 +534,11 @@ impl Engine {
     /// the player's clock reads its stop when that frame plays (at_ns, the
     /// release). None until the holder has acted on the hold.
     fn vs_timed_start(&mut self, seq: u32, now: u64) -> Option<End> {
+        // (tests: the tick preempted after it read `now`)
+        let late = super::fault_late_restart_ns();
+        if late > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(late));
+        }
         let h = self.vs.as_ref().unwrap();
         let outs: Vec<usize> = h.outs.iter().filter(|&&(s, id)| self.streams.get(&s).is_some_and(|c| c.id == id && c.vs_soft)).map(|p| p.0).collect();
         outs.first()?;

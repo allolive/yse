@@ -896,3 +896,51 @@ fn a_seek_in_the_hold_leaves_an_output_paced_renderer_its_release_lead() {
     assert!(firsts.len() >= 2 && firsts.iter().all(|l| l.ends_with("running")), "{tag}: {firsts:?}\n{stubl}");
     assert!(seg1 > 48000, "{tag}: {seg1} frames heard after the seek:\n{stubl}\n{core}");
 }
+
+/// OPEN (12-07): the pause hold with the renderer's output on its own device (S/PDIF on the
+/// box, Olivier's): the renderer would hold its own output (freeze, snd_pcm_pause at the PAUSE,
+/// go on at the RESUME's instant), the engine the player's content in the ring and the timed
+/// un-pause's instant. Tried in yse on 12-07 with the stand-in pausing its own device: the hold
+/// taken, the release timed, but the stand-in's paced reads starved after the resume and the
+/// content came back 34.5 ms early with frames lost; the engine side was taken out again.
+/// Today: no hold there, the renderer starts over with its lead at the resume (the box 12-07:
+/// the clock stepped +134.7 ms TrueHD, +52.6 ms E-AC-3 after the un-pause). The criteria:
+#[test]
+#[ignore = "open: the pause hold with the renderer on its own device (see the note)"]
+fn a_renderer_on_its_own_device_holds_the_pause_and_goes_on_from_the_paused_sample() {
+    for (tag, script) in [("vs_own_hold_t", "1.5:stopt:600"), ("vs_own_hold", "1.5:stop:600")] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "40", "--declared-ms", "60", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512"]);
+        wait_for(&rig, "core.log", "renderer attached", 5);
+        let args = [PCM, &["--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--late-ms", "140"]].concat();
+        let (out, log) = rig.client_go_after("c", &args, &[], &|| {});
+        let text = rig.read("c.client");
+        let _ = stub.kill();
+        let _ = stub.wait();
+        let core = rig.read("core.log");
+        rig.stop();
+        assert!(out.status.success(), "{tag}");
+        let p = stub_pauses(&rig);
+        assert_eq!(p.iter().map(|x| (x.0.as_str(), x.2)).collect::<Vec<_>>(), vec![("paused", 0), ("resumed", 0)], "{tag}: the renderer froze once and went on");
+        let played = Played::new(&rig.output());
+        let clock = Clock::from_log(&text);
+        let (t_stop, t_restart) = clock.stops[0];
+        let (heard, told) = pcm_heard(&played, &log, 0);
+        let h = assess(&heard, &clock, &told, 48000.0);
+        let (n, _, worst) = time_errors(&played, &log, |t| t as f64 > t_restart + 50e6);
+        eprintln!(
+            "{tag}: sound until {:.2} ms after the stop, back {:+.2} ms from the restart; content moved {:+.3} ms; told after the restart {n} samples worst {worst:.2} frames; renderer paused {:.2} ms after the stop, resumed {:.2} ms after the restart",
+            h.tail_ms,
+            h.back_ms,
+            h.moved_ms,
+            (p[0].1 as f64 - t_stop) / 1e6,
+            (p[1].1 as f64 - t_restart) / 1e6
+        );
+        assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once");
+        assert!(h.tail_ms < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", h.tail_ms);
+        assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock\n{core}", h.moved_ms);
+        assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2} frames");
+    }
+}

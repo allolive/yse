@@ -553,6 +553,17 @@ pub(crate) fn fault_late_takeover_ns() -> u64 {
     })
 }
 
+/// YSE_CORE_FAULT=late-restart:MS (tests): the core's tick that releases a pause hold (the player's
+/// clock restart seen, or a timed un-pause answered) runs MS late from there (preempted after it
+/// read the clock), as the rig's under load 12-07: a tick 4.157 ms late at a restart, the release
+/// taking effect 4.56 ms later than asked
+pub(crate) fn fault_late_restart_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("late-restart:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
+    })
+}
+
 /// when the renderer's output last went (`fault_late_takeover_ns`)
 pub(crate) static FAULT_OUT_WENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
@@ -735,6 +746,9 @@ pub struct Engine {
     start_grid: Option<(i64, i64)>,
     /// the SPOT request's first-frame offset (page proto 4, ns)
     start_offset: i64,
+    /// a SPOT request waiting for the renderer's latency, measured again after the core's
+    /// cut (`spot_start`, `spot_wait_tick`)
+    spot_wait: Option<SpotWait>,
     start_answer: Option<crate::shm::StartAnswer>,
     last_page: Option<Sample>,
     trim: Box<dyn Trim>,
@@ -833,6 +847,19 @@ pub struct Engine {
 /// The first line of `delta_file`: its version (a file without it is not read).
 const DELTA_FILE_HEADER: &str = "yse-delta-prev 1";
 
+/// A timed start (SPOT) waiting for the renderer route: its player streams cut by the core at
+/// the request, the renderer started over, the answer once its latency is measured again
+#[derive(Clone, Copy, Debug)]
+struct SpotWait {
+    seq: u32,
+    since: u64,
+    offset: u64,
+    /// the earliest instant of the direct route's streams (0: none)
+    direct_ready: u64,
+    takers: [usize; crate::shm::MAX_STREAMS],
+    n: usize,
+}
+
 impl Engine {
     pub fn attach(cfg: Config) -> io::Result<Engine> {
         let sock = loop {
@@ -919,6 +946,7 @@ impl Engine {
             start_req: None,
             start_grid: None,
             start_offset: 0,
+            spot_wait: None,
             start_answer: None,
             last_page: None,
             trim,
@@ -2665,17 +2693,33 @@ impl Engine {
     /// path to its first write (`spot_margin_ns`). No player stream open: no answer, the
     /// player starts as it would
     fn spot_start(&mut self, seq: u32, now: u64) {
+        // a request before the last one was answered replaces it
+        if let Some(w) = self.spot_wait.take() {
+            log!("timed start {}: replaced by {seq} before it was answered", w.seq);
+        }
         let offset = self.start_offset.max(0) as u64;
         let mut ready = 0u64;
         let mut takers = [0usize; crate::shm::MAX_STREAMS];
         let mut n = 0;
-        for (&s, c) in self.streams.iter() {
+        let mut on_renderer = 0;
+        for (&s, c) in self.streams.iter_mut() {
             if c.role != role::PLAYER || n == takers.len() {
                 continue;
             }
             let st = unsafe { &*c.st };
             let ps = st.state.load(Ordering::Acquire);
             if !matches!(ps, state::PREPARED | state::RUNNING | state::PAUSED) {
+                continue;
+            }
+            takers[n] = s;
+            n += 1;
+            // On the renderer route the renderer plays from where its latency puts it, known
+            // only once it reads again after a cut: the core cuts the stream now (what it
+            // held goes, the renderer starts over) and answers once that latency is measured
+            // (`spot_wait_tick`); the player's own cut before its first frame then cuts
+            // nothing more (`Pump::precut`)
+            if Self::spot_precut(s, c) {
+                on_renderer += 1;
                 continue;
             }
             // where a frame written now goes: the timeline (e less the driver point), the
@@ -2697,13 +2741,102 @@ impl Engine {
             }
             ahead += st.hide_next.load(Ordering::Acquire).max(0) as f64;
             ready = ready.max(now + (ahead * npf) as u64 + self.cfg.spot_margin_ns);
-            takers[n] = s;
-            n += 1;
         }
         if n == 0 {
             log!("timed start {seq}: a start with no player stream open on the engine: no answer, the player starts as it would");
             return;
         }
+        let w = SpotWait { seq, since: now, offset, direct_ready: ready, takers, n };
+        if on_renderer > 0 {
+            log!("timed start {seq}: a start on the renderer route: cut there, answered once the renderer's latency is measured again");
+            self.spot_wait = Some(w);
+            return;
+        }
+        self.spot_answer(w, ready, now);
+    }
+
+    /// The core's cut of a player stream on the renderer route for a timed start: as the
+    /// player's FLUSH at its client frame now, what it had written and not released goes,
+    /// the renderer starts over and lands the H in force; the hold that follows the cut is
+    /// the timed start's (`Hold::spot`). False for a stream not on the renderer route
+    fn spot_precut(s: usize, c: &mut Ctx) -> bool {
+        let inp = c.input();
+        let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut()) else { return false };
+        if ro.orphan {
+            return false;
+        }
+        if !pump.precut {
+            let w = inp.wpos();
+            let h = inp.latch(pump.latch_applied).hide;
+            pump.skip_to = None;
+            if w > pump.rd {
+                pump.apply_insert(-((w - pump.rd) as i64), ro);
+            }
+            pump.rd = pump.rd.max(w);
+            pump.c_e = pump.rd;
+            pump.hide_shift = 0;
+            crate::pump::Output::commit(ro, pump.c_e, pump.generation, pump.latch_applied, Some(crate::pump::Output::written(ro)), 0);
+            pump.stats.cuts += 1;
+            pump.pending_fill = Some((pump.latch_done, Latch { kind: latch::FLUSH, generation: pump.generation, wpos: pump.rd, hide: h, insert: h, ..Default::default() }));
+            pump.precut = true;
+            log!("stream {s}: the timed start's cut at client frame {}: the renderer starts over", pump.rd);
+        }
+        pump.spot_answered = false;
+        true
+    }
+
+    /// A SPOT waiting for the renderer route: answered once every renderer-route player
+    /// stream's hold has the renderer's latency measured again; given up (no answer, the
+    /// player starts as it would) past the player's wait for an answer
+    fn spot_wait_tick(&mut self, now: u64) {
+        let Some(w) = self.spot_wait else { return };
+        let mut ready = w.direct_ready;
+        let mut measured = true;
+        for &s in &w.takers[..w.n] {
+            let Some(c) = self.streams.get(&s) else { continue };
+            let (Some(pump), Some(ro)) = (c.pump.as_ref(), c.rout.as_ref()) else { continue };
+            if !pump.precut {
+                continue;
+            }
+            match (ro.hold, ro.landing_off().filter(|_| !ro.cut_pending)) {
+                // the next frame written to the ring is heard at off + k npf
+                (Some(h), Some(off)) if h.spot => {
+                    let heard = (off + ro.core_w as f64 * ro.npf).max(now as f64) as u64;
+                    ready = ready.max(heard + self.cfg.spot_margin_ns);
+                }
+                _ => measured = false,
+            }
+        }
+        let wait_ns = self.cfg.lead_in_ms as u64 * 1_000_000;
+        if !measured {
+            if now.saturating_sub(w.since) + self.cfg.spot_margin_ns > wait_ns {
+                log!(
+                    "DEFECT timed start {}: the renderer's latency not measured again within {:.0} ms of the request: no answer, the player starts as it would",
+                    w.seq,
+                    now.saturating_sub(w.since) as f64 / 1e6
+                );
+                for &s in &w.takers[..w.n] {
+                    if let Some(c) = self.streams.get_mut(&s)
+                        && let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut())
+                        && let Some(h) = ro.hold.as_mut()
+                    {
+                        h.spot = false;
+                        pump.precut = false;
+                    }
+                }
+                self.spot_wait = None;
+            }
+            return;
+        }
+        self.spot_wait = None;
+        self.spot_answer(w, ready, now);
+    }
+
+    /// The SPOT's answer: the clock's start instant no earlier than every stream's `ready`,
+    /// on the player's grid; every taker told its next content start plays at it plus the
+    /// offset (the renderer route's hold put on it)
+    fn spot_answer(&mut self, w: SpotWait, ready: u64, now: u64) {
+        let (seq, offset) = (w.seq, w.offset);
         // the clock's start instant: the first frame `offset` after it, on the player's grid
         let earliest = ready.saturating_sub(offset).max(now);
         let at = match self.start_grid {
@@ -2711,9 +2844,21 @@ impl Engine {
             None => earliest,
         };
         let first = at + offset;
-        for &s in &takers[..n] {
-            let Some(c) = self.streams.get(&s) else { continue };
+        for &s in &w.takers[..w.n] {
+            let Some(c) = self.streams.get_mut(&s) else { continue };
             let st = c.st;
+            let inp = c.input();
+            if let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut())
+                && pump.precut
+                && let Some(h) = ro.hold.as_mut()
+            {
+                // told as heard: the H hidden (the plugin's told delay is H less than heard)
+                let hide = inp.latch(pump.latch_applied).hide.max(0) as f64;
+                h.t0 = (first as f64 + hide * ro.npf) as u64;
+                h.c_sw = pump.c_e;
+                h.applied = pump.latch_applied;
+                pump.spot_answered = true;
+            }
             unsafe {
                 std::ptr::write_volatile(&mut (*st).spot_pub_ns, now);
                 std::ptr::write_volatile(&mut (*st).spot_at_ns, first as i64);
@@ -2723,20 +2868,23 @@ impl Engine {
         let a = crate::shm::StartAnswer { at_ns: at as i64, ..self.start_blank(seq) };
         self.start_write(&a);
         log!(
-            "timed start {seq}: a start: the clock's start in {:.2} ms{}, the first frame {:.2} ms after it, for {n} stream(s) (where a frame goes now, and {:.1} ms for the player's first write)",
+            "timed start {seq}: a start: the clock's start in {:.2} ms{}, the first frame {:.2} ms after it, for {} stream(s) (where a frame goes now, and {:.1} ms for the player's first write; asked {:.1} ms ago)",
             (at - now) as f64 / 1e6,
             std::fmt::from_fn(|f| match self.start_grid {
                 Some((_, p)) => write!(f, " (on the display's grid, refresh {:.3} ms)", p as f64 / 1e6),
                 None => Ok(()),
             }),
             offset as f64 / 1e6,
-            self.cfg.spot_margin_ns as f64 / 1e6
+            w.n,
+            self.cfg.spot_margin_ns as f64 / 1e6,
+            now.saturating_sub(w.since) as f64 / 1e6
         );
     }
 
     /// after the streams' service: a request no held stream took is answered
     /// with no lead-in, its anchor now (the player un-pauses as it would)
     fn start_finish(&mut self, now: u64) {
+        self.spot_wait_tick(now);
         let taken = self.streams.values_mut().find_map(|c| c.start_answer.take());
         if let Some(a) = taken.or(self.start_answer.take()) {
             self.start_write(&a);
