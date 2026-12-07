@@ -20,8 +20,8 @@
 //!   landing's first frame), at the direct backend's write end, DMA frame P: the renderer's
 //!   output from its frame P - m0 goes into the same
 //!   DMA, the renderer's output stream is that backend's from then, the player's stream goes to
-//!   the renderer route. No gap, no pad, no level ramp; the content steps by what the mapping is
-//!   exact to (a frame).
+//!   the renderer route. No gap, no pad, no level ramp, no content step: P is placed on the
+//!   pointer's line and corrected by the landing's own rounding (`Pre::land_err`).
 //!
 //! Anything else (another format, a bitstream, a latch on the player while it waits) keeps or
 //! falls back to the switch as before.
@@ -38,6 +38,11 @@ pub(super) struct Pre {
     tee: Option<Pump>,
     /// that first content frame
     j0: u64,
+    /// The landing's rounding: the ring carries client frame j where the direct timeline told
+    /// j - `land_err` (a fraction of a frame) for the instant the renderer's mapping puts that
+    /// ring frame at. The renderer's output carries the content that much late against the
+    /// direct backend's clock, which places the splice (`splice`)
+    land_err: f64,
     since: u64,
     said: bool,
 }
@@ -113,14 +118,14 @@ impl Shadow {
 /// while it does not run. The clock the renderer's output is taken at until the splice:
 /// the hardware's, whatever the player writes (an idle player's timeline stands)
 fn dma_heard(be: *mut Backend, t: u64) -> Option<f64> {
-    let (hw, ns) = hw_pair(be);
+    let (hw, ns) = hw_line(be);
     if ns == 0 {
         return None;
     }
     let rate = rd!(be, rate) as f64;
     let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
     let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
-    Some(hw as f64 + (t as f64 - ns as f64) * rate / 1e9 - fifo)
+    Some(hw + (t as f64 - ns as f64) * rate / 1e9 - fifo)
 }
 
 /// the client frame a stream on a backend has at its driver point at `t`, now or ahead: its
@@ -135,6 +140,15 @@ fn client_at(st: *mut Stream, t: u64) -> Option<f64> {
     }
     let x = tl.x0 as f64 + (t as f64 - tl.t0_ns as f64) / tl.ns_per_frame;
     Some(tl.c_e as f64 - (tl.e as f64 - x))
+}
+
+/// YSE_CORE_FAULT=shadow-phase:F (tests): the renderer's output taken at the direct backend's
+/// clock with its frames F of a frame (0 to 1) past the DMA's frames (`Shadow::m0`'s fraction),
+/// as any phase the shadow's start can take; the landing's fraction follows it (the rig: to
+/// within 0.2 of a frame), so the splice's rounding is aimed at
+fn fault_shadow_phase() -> Option<f64> {
+    static F: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("shadow-phase:").and_then(|f| f.parse().ok())))
 }
 
 impl Engine {
@@ -153,7 +167,7 @@ impl Engine {
         let c = self.streams.get_mut(&s).unwrap();
         let p = c.pump.as_ref().unwrap();
         ro.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
-        c.pre = Some(Pre { ro, tee: None, j0: 0, since: now, said: false });
+        c.pre = Some(Pre { ro, tee: None, j0: 0, land_err: 0.0, since: now, said: false });
         log!("stream {s}: to the renderer, make before break: it plays direct until the renderer's output carries it");
     }
 
@@ -222,7 +236,12 @@ impl Engine {
         // what the splice may still need behind the play position
         let cap = rate as u64;
         // its frame 0 plays a pipeline's target after now, as a fresh backend's first frame
-        let x = -(target as f64);
+        let mut x = -(target as f64);
+        if let Some(f) = fault_shadow_phase() {
+            // (the fault: its frames' phase against the backend's DMA frames, m0's fraction, set)
+            let m0 = m_now - x;
+            x -= f - (m0 - m0.floor());
+        }
         let mut sh = Shadow { player: p, be, m0: m_now - x, buf: vec![0u8; cap as usize * fb], cap, fb, w: 0, x, npf: 1e9 / rate as f64, c_e: pm.c_e, generation: pm.generation, applied: pm.latch_applied, cut: None };
         crate::pump::Output::commit(&mut sh, pm.c_e, pm.generation, pm.latch_applied, None, pm.hide_shift);
         c.pump = Some(pm);
@@ -342,6 +361,7 @@ impl Engine {
                 && let Some(off) = pre.ro.landing_off()
                 && let Some(j) = client_at(st, (off + pre.ro.core_w as f64 * pre.ro.npf) as u64)
             {
+                let told = j;
                 let j = j.round().max(0.0) as u64;
                 let mut t = Pump::new(main.fb, false, main.format, main.channels, main.rate, main.codec);
                 t.rd = j.max(main_rd);
@@ -356,6 +376,7 @@ impl Engine {
                     main.write_silence((t.rd - j) as usize, &mut pre.ro);
                 }
                 pre.j0 = t.rd;
+                pre.land_err = j as f64 - told;
                 pre.tee = Some(t);
                 pre.ro.reanchor();
                 log!("stream {s}: the renderer's latency measured while it plays direct: its ring carries client frame {} on", pre.j0);
@@ -404,6 +425,8 @@ impl Engine {
             dma_p = dma_p.max(appl).max(hw + ahead as u64);
         }
         let m_now = self.streams[&r].shadow.as_ref().and_then(|h| dma_heard(h.be, now));
+        // (idle: no content landed in the ring, none carried late)
+        let land_err = if idle { 0.0 } else { self.streams[&s].pre.as_ref().map_or(0.0, |p| p.land_err) };
         // the renderer's output frame for the direct write end, and what it holds there
         let (n_p, ok) = {
             let rc = self.streams.get_mut(&r).unwrap();
@@ -412,7 +435,13 @@ impl Engine {
             if pm.pending_fill.is_some() || inp.latch_seq() != pm.latch_done {
                 return false;
             }
-            let n = (dma_p as f64 - sh.m0).round();
+            // the renderer's output frame heard with the direct DMA frame P is the one that
+            // carries content frame `main_c_e` less the landing's rounding: it carries the
+            // content `land_err` late. Taken as the clock has it alone, the splice stepped a
+            // frame whenever that and the shadow's own fraction passed half a frame between
+            // them (the rig: 2 runs in 4 with the integer pointer, "spliced at client frame
+            // 74494" with 74494 never heard)
+            let n = (dma_p as f64 - sh.m0 - land_err).round();
             if n < sh.oldest() as f64 {
                 return false;
             }

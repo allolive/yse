@@ -219,8 +219,42 @@ fn a_late_takeover_at_an_off_skips_no_content() {
     assert!(!fault.is_empty(), "{rig_core}");
     assert!(rig_core.contains("from the renderer: its next frame plays"), "{rig_core}");
     assert_eq!(dup, 0, "no content plays twice");
-    // the splice and the takeover each step a frame at most (as the test below)
-    assert!(at.iter().all(|h| h.1 <= 1), "a switch left a hole: {at:?}");
+    // nothing skipped at the splice or the takeover (as the test below)
+    assert!(at.is_empty(), "a switch left a hole: {at:?}");
+}
+
+/// The On's splice at every phase of the renderer's output frames against the direct
+/// backend's (YSE_CORE_FAULT=shadow-phase:F; the landing's fraction follows it). The splice put
+/// the renderer's output frame the clock gave for the direct write end, rounded: off by the
+/// landing's own rounding and, with the integer pointer, by up to a frame more, so it stepped a
+/// frame whenever those passed half a frame (2 runs in 4 on the rig, "(74494, 1)"). Corrected by
+/// the landing's rounding, on the pointer's line, it lands on the content frame that follows
+/// the direct stream's last at every phase: nothing skipped or played twice at either switch
+#[test]
+fn the_on_splice_skips_and_doubles_no_frame_at_any_phase() {
+    for f in ["0.05", "0.3", "0.5", "0.7", "0.95"] {
+        let tag = format!("render_on_phase_{}", &f[2..]);
+        let Some(mut rig) = Rig::new(&tag, &fakes(), CORE).rt() else { return };
+        rig.reap_core();
+        let fault = format!("shadow-phase:{f}");
+        rig.start_core_env(&[("YSE_CORE_FAULT", &fault)]);
+        let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "1500"]);
+        let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "4"]].concat());
+        std::thread::sleep(Duration::from_millis(1000));
+        rig.go("r");
+        wait_for(&rig, "core.log", "to the renderer", 1, 5);
+        wait_for(&rig, "core.log", "from the renderer", 1, 8);
+        let _ = stub.wait();
+        assert!(c.wait().unwrap().success());
+        let rig_core = rig.read("core.log");
+        rig.stop();
+        let played = Played::new(&rig.output());
+        let (lost, dup, at) = holes(&played);
+        let splice = rig_core.lines().find(|l| l.contains("spliced to the renderer at client frame")).unwrap_or("").to_string();
+        eprintln!("phase {f}: content lost {lost} in {at:?}, played twice {dup}; {splice}");
+        assert!(!splice.is_empty() && !splice.contains("(idle)"), "{tag}: {rig_core}");
+        assert_eq!((lost, dup), (0, 0), "{tag}: a switch skipped or doubled content: {at:?}");
+    }
 }
 
 #[test]
@@ -268,14 +302,12 @@ fn virtual_sound_on_and_off_mid_stream_keep_the_timeline() {
     assert_eq!(codecs_after, 0, "Off: the file says no renderer");
     assert_eq!(dup, 0, "no content plays twice");
     // The Off in the renderer's own format takes its backend over, make before break: no gap in
-    // what played, and the content goes on from the frame the renderer route told for the
-    // takeover's instant. That told frame is exact to RENDER_EXACT_FRAMES against what the
-    // renderer's output really played, so the content may step by at most one whole frame
-    // there (measured: 0 in 2 of 4 runs, 1 in 2)
-    // and the On in the renderer's own format is make before break too (engine/mbb.rs): the
-    // player plays direct until the renderer's output carries it, then the splice, a step of a
-    // frame at most there as well
-    assert!(at.iter().all(|h| h.1 <= 1), "a switch left a hole: {at:?}");
+    // what played, and the content goes on from the frame after the renderer's last. The On in
+    // the renderer's own format is make before break too (engine/mbb.rs): the player plays
+    // direct until the renderer's output carries it, then the splice, on the frame after the
+    // direct stream's last. No frame skipped or played twice at either (a step of one at the On
+    // was allowed here, 2 runs in 4: the splice's rounding, `the_on_splice_skips_and_doubles_no_frame_at_any_phase`)
+    assert!(at.is_empty(), "a switch left a hole: {at:?}");
     let at: Vec<(u32, u64)> = at.iter().copied().filter(|h| h.1 > 1).collect();
     // (and the heard-time step of that frame, none: under a frame, its content's step is not one)
     // (the takeover's instant stays one of the switches the samples across it are judged at)

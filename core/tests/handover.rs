@@ -138,8 +138,8 @@ fn off_playing(tag: &str, client: &[&str], out: &[&str], same: bool) {
     eprintln!("{tag}: core at the On: {:#?}", core.lines().filter(|l| l.contains("make before break") || l.contains("spliced") || l.contains("measured") || l.contains("to the renderer")).collect::<Vec<_>>());
     if same {
         // make before break (engine/mbb.rs): the player plays direct until the renderer's
-        // output carries it, then the splice: no gap, no pad, a content step of a frame at most
-        assert!(on_holes.iter().all(|h| h.0 <= 1), "{tag}: the On left a hole: {on_holes:?}");
+        // output carries it, then the splice: no gap, no pad, no content step
+        assert!(on_holes.is_empty(), "{tag}: the On left a hole: {on_holes:?}");
         assert_eq!(on_pads, 0, "{tag}: frames not the content heard at the On");
         assert_eq!(on_fill, 0, "{tag}: the DMA ran dry at the On");
         assert_eq!(played_twice(&played), 0, "{tag}: content heard twice");
@@ -150,8 +150,8 @@ fn off_playing(tag: &str, client: &[&str], out: &[&str], same: bool) {
     assert_eq!(played.inner_underrun, 0, "{tag}: the DMA ran dry inside the stream");
     if same {
         assert_eq!(fill, 0, "{tag}: the DMA ran dry after the BYE");
-        // make before break: no gap, no pad, the content on from the frame told (a frame's step)
-        assert!(off_holes.iter().all(|h| h.0 <= 1), "{tag}: the Off left a hole: {off_holes:?}");
+        // make before break: no gap, no pad, the content on from the frame after the renderer's last
+        assert!(off_holes.is_empty(), "{tag}: the Off left a hole: {off_holes:?}");
         assert_eq!(pads, 0, "{tag}: frames not the content heard after the Off");
     } else {
         // another format: one gap, the renderer's output played out whole before it
@@ -255,6 +255,7 @@ fn a_renderer_killed_while_playing_sends_the_stream_direct_until_one_is_back() {
     assert!(d.is_empty(), "{d:#?}");
     assert_eq!(fill, 0, "the DMA ran dry after the renderer died");
     assert_eq!(pads, 0, "silence heard while the content could play");
-    assert!(hs.iter().all(|h| h.0 <= 1), "{hs:?}");
+    // nothing skipped where it went direct nor where it went back (the On's splice)
+    assert!(hs.is_empty(), "{hs:?}");
     assert_eq!(twice, 0);
 }
