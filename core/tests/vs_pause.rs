@@ -203,6 +203,35 @@ fn a_long_hold_overflowing_with_silence_drops_only_the_silence() {
     assert!(n > 10 && worst < RENDER_EXACT_FRAMES, "{n} {worst}");
 }
 
+/// The renderer's output started over at the hold's release (dropped and prepared again right
+/// after its RESUME: a new generation, what it held gone), as the stand-in recovering from the
+/// xrun its plugin said there did on the rig under load (12-06), the holder acting on the
+/// release 20 ms late (YSE_HOLDER_FAULT=late-release) so the start-over comes before the
+/// release is placed. The stop's frame then never plays, and the output's client frames count
+/// from the new generation's start: no place of the release. Read as one, it ran a frame later
+/// with each frame of the holder's silence fill under the empty output, the release clock
+/// waiting on it at every tick: the renderer was fed nothing more and the player's stream was
+/// never read again (on the rig its write blocked until the 120 s timeout). The player's
+/// content plays on to its end, every frame of it once, but what the output held
+#[test]
+fn a_renderer_output_started_over_at_the_release_is_fed_on() {
+    let tag = "vs_restart_out";
+    let Some((rig, _log, text)) = run_vs_env(tag, "3", "1.0:stop:600", &["--late-ms", "140"], &["--restart-at-resume"], &[], &[("YSE_HOLDER_FAULT", "late-release:20000")]) else { return };
+    let core = rig.read("core.log");
+    let stub = rig.read("r.stub");
+    let played = Played::new(&rig.output());
+    let written: u64 = text.lines().filter(|l| l.starts_with("d ")).filter_map(|l| l.split_whitespace().nth(4)?.parse().ok()).max().unwrap_or(0);
+    let last = played.runs.iter().filter(|r| r.0 == 0).map(|r| r.1 as u64 + r.3).max().unwrap_or(0);
+    let (lost, dup) = content_holes(&played);
+    eprintln!("{tag}: the player wrote {written} frames, the last heard {last}; holes {lost} lost, {dup} doubled");
+    assert!(stub.contains("output started over at resume"), "{stub}");
+    assert!(core.contains("the renderer's output started over before the release was placed"), "{core}");
+    assert!(written >= 144000 && last + 9600 >= written, "{tag}: the player's content stopped at {last} of {written}");
+    assert_eq!(dup, 0, "{tag}: nothing doubled");
+    // lost: what the output held when it started over, no more than its ring and the DMA hold
+    assert!(lost > 0 && lost < 1920 + 768, "{tag}: {lost} lost");
+}
+
 /// The timed start's un-pause on the renderer route: the renderer's output
 /// history (what was heard before the stop) plays again as the lead-in from
 /// the release, 500 ms exactly, then the held output, then the renderer from
