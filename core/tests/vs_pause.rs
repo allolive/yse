@@ -400,14 +400,20 @@ fn releases_acted_on_late_place_the_first_held_frame_where_it_was_told() {
 }
 
 /// (released, heard) of the renderer route's ring in the core's report
-/// lines (every second), with the instant order they came in
+/// lines (every second), with the instant order they came in. A report with
+/// all the player wrote released is none of the renderer's level: the
+/// release stands at the stream's end, and what it held plays out (the rig
+/// under load 12-07, a report 1 s after the last ones fell in the
+/// drain: "held 902 before the stop, 802 after the restart", there
+/// written 144000 released 144000)
 fn ring_reports(core: &str) -> Vec<(f64, f64)> {
     core.lines()
         .filter(|l| l.contains("renderer route: written"))
         .filter_map(|l| {
+            let written: f64 = l.split("written ").nth(1)?.split_whitespace().next()?.parse().ok()?;
             let rel: f64 = l.split("released ").nth(1)?.split_whitespace().next()?.parse().ok()?;
             let heard: f64 = l.split("heard Some(").nth(1)?.split(')').next()?.parse().ok()?;
-            Some((rel, heard))
+            (rel < written).then_some((rel, heard))
         })
         .collect()
 }
@@ -419,10 +425,14 @@ fn ring_reports(core: &str) -> Vec<(f64, f64)> {
 /// ring's timing moves with it. Every delay told after the restart is when
 /// its frame is heard, nothing is lost or doubled, and the renderer is fed
 /// as before the stop: it holds what it held then (released, not heard)
+///
+/// The player keeps its device open 1.1 s after its drain (--close-after-ms), so a report of the
+/// core's always falls after its stream's end, where the release has nothing more to take: the
+/// renderer's level is read from the reports before it
 #[test]
 fn a_restart_published_late_is_followed_where_the_release_took_effect() {
     let tag = "vs_late_restart";
-    let Some((rig, log, text)) = run_vs(tag, "3", "1.5:stop:600", &["--late-ms", "140", "--restart-late-ms", "30"], &[]) else { return };
+    let Some((rig, log, text)) = run_vs(tag, "3", "1.5:stop:600", &["--late-ms", "140", "--restart-late-ms", "30", "--close-after-ms", "1100"], &[]) else { return };
     let core = rig.read("core.log");
     let played = Played::new(&rig.output());
     let clock = Clock::from_log(&text);

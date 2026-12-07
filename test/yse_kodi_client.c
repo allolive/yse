@@ -237,6 +237,7 @@ static int64_t clock_at(uint64_t raw)
 
 /* a restart's publish this long after the instant it stamps (--restart-late-ms) */
 static double restart_late_ms;
+static double close_after_ms;
 
 /* Kodi's SetSpeed publish: the clock's speed, its value and the instant it
  * stamps, which it returns (what the log says: the engine is told that one) */
@@ -722,6 +723,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--delay-every-ms")) delay_every_ms = atof(v);
 		else if (!strcmp(a, "--resume-gap-ms")) resume_gap_ms = atof(v);
 		else if (!strcmp(a, "--restart-late-ms")) restart_late_ms = atof(v);
+		else if (!strcmp(a, "--close-after-ms")) close_after_ms = atof(v);
 		else if (!strcmp(a, "--seg")) seg = atoi(v);
 		/* prepared, then the first write that much later (Kodi demuxing) */
 		else if (!strcmp(a, "--first-write-after-ms")) first_write_after_ms = atof(v);
@@ -1086,6 +1088,10 @@ int main(int argc, char **argv)
 	drain_said();
 	snd_pcm_prepare(pcm);
 	double drain_ms = (now_raw() - t0) / 1e6;
+	/* --close-after-ms N: the device kept open N ms after the drain, idle, before it is
+	 * closed (Kodi's sink idle after a stream's end until its Deinitialize) */
+	if (close_after_ms > 0)
+		usleep((useconds_t)(close_after_ms * 1000));
 	snd_pcm_drop(pcm);
 	snd_pcm_close(pcm);
 	if (end_session && kp) {
