@@ -281,10 +281,12 @@ fn a_renderer_output_started_over_at_the_release_is_fed_on() {
 /// lead with it. The release clock went on at the real-time rate from where the player's
 /// content stopped, so the lead (released ahead of what the renderer has read) never came back:
 /// on the box (12-07, S/PDIF, TrueHD) the renderer starved once at every resume ("101.3 ms since
-/// a read was published"). The release clock now stops when the content has run out and the
-/// renderer has read it all, and starts again with the lead at the content's return, as at a
-/// start. Measured from every release (YSE_CORE_RELEASE_TRACE): released less read in the
-/// 100 ms after the restart's first release against the 100 ms before the clock's stop
+/// a read was published"), going on in the session that ran dry with no prime. The release
+/// clock now stops when the content has run out and the renderer has read it all; at the
+/// content's return the ring is cut where the renderer has read (nothing of the programme
+/// dropped: every frame once) and the clock starts again with the lead, as at a start, the
+/// renderer starting over. Measured from every release (YSE_CORE_RELEASE_TRACE): the restart's
+/// first release reaches the lead past where the content stopped
 #[test]
 fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
     for (tag, script) in [("vs_own_resume", "1.5:stop:3000"), ("vs_own_resume_t", "1.5:stopt:3000")] {
@@ -302,8 +304,14 @@ fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
         let _ = stub.kill();
         let _ = stub.wait();
         let core = rig.read("core.log");
+        let stubl = rig.read("r.stub");
         rig.stop();
         assert!(out.status.success(), "{tag}");
+        // the renderer started over at the resume: one cut, at what it had read
+        let cuts: Vec<&str> = stubl.lines().filter(|l| l.starts_with("cut to")).collect();
+        let played = Played::new(&rig.output());
+        eprintln!("{tag}: the renderer's cuts {cuts:?}; holes {:?}", content_holes(&played));
+        assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once");
         assert!(core.contains("the renderer's output is not on the engine (its own device)"), "{tag}: {core}");
         let stop: f64 = text.lines().find_map(|l| l.strip_prefix("# clockstop ").and_then(|v| v.trim().parse().ok())).unwrap();
         let rels: Vec<(f64, f64, f64)> = rig
@@ -314,16 +322,16 @@ fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
                 Some((w.get(1)?.parse().ok()?, w.get(2)?.parse().ok()?, w.get(6)?.parse().ok()?))
             })
             .collect();
-        let mean = |from: f64, to: f64| {
-            let v: Vec<f64> = rels.iter().filter(|x| x.0 >= from && x.0 < to).map(|x| x.1 - x.2).collect();
-            v.iter().sum::<f64>() / v.len().max(1) as f64
-        };
-        // the restart: the first release past what was released at the stop's end
+        // the restart: the first release past what was released at the stop's end, and how
+        // far it reaches at once past that (the lead: 40 ms, 1920 frames)
         let at_stop = rels.iter().filter(|x| x.0 < stop + 1.0e9).map(|x| x.1).fold(0.0, f64::max);
-        let back = rels.iter().find(|x| x.0 > stop && x.1 > at_stop).map(|x| x.0).unwrap();
-        let (before, after) = (mean(stop - 220e6, stop - 20e6), mean(back, back + 200e6));
-        eprintln!("{tag}: released less read: {before:.0} frames before the stop, {after:.0} after the restart");
-        assert!(after > before - 48.0, "{tag}: the renderer had {before:.0} frames released ahead of its reads before the stop, {after:.0} after the restart");
+        let first = rels.iter().find(|x| x.0 > stop && x.1 > at_stop).map(|x| x.1).unwrap();
+        eprintln!("{tag}: at the restart {:.0} frames released at once past the stop's {at_stop:.0}", first - at_stop);
+        assert!(first - at_stop >= 1920.0, "{tag}: the restart released {:.0} frames at once, not the lead's 1920", first - at_stop);
+        // and the renderer started over there: a cut where the content had stopped, all read
+        let at = format!("cut to {} ", at_stop as u64);
+        assert!(cuts.iter().any(|c| c.starts_with(&at)), "{tag}: no cut at {at_stop} for the renderer to start over: {cuts:?}");
+        assert!(core.contains("the renderer starts over with its lead"), "{tag}: {core}");
     }
 }
 

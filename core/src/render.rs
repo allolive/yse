@@ -1373,10 +1373,15 @@ impl RenderOut {
             Some((t, _)) if now < t => return,
             Some(c) => c,
             None if self.core_w > self.rel => {
-                self.lead_to = Some(self.rel + self.lead);
                 if std::mem::take(&mut self.ran_out) {
-                    crate::yse_log!("renderer route: the player's content back after the renderer had read all of it: its lead ({} frames) released again", self.lead);
+                    // the renderer starts over there: a cut at what it has read (nothing of
+                    // the programme in it: all it holds is what it played out, then its own
+                    // silence), so it takes the content as at a start, its prime first
+                    let r = self.rel;
+                    crate::pump::Output::commit(self, self.c_e, self.generation, self.applied, Some(r), self.hide_shift);
+                    crate::yse_log!("renderer route: the player's content back after the renderer had read and played all of it: the ring cut at {r}, the renderer starts over with its lead ({} frames)", self.lead);
                 }
+                self.lead_to = Some(self.rel + self.lead);
                 (now, (self.rel + self.lead) as f64)
             }
             None => return,
@@ -1397,12 +1402,15 @@ impl RenderOut {
         }
         // The player's content ran out under the clock (the player paused or late, no pause
         // hold: the renderer on its own device), and the renderer has read all of it: what it
-        // held ahead of what it plays, its lead, it plays out. Run on at the real-time rate
-        // from there when the content comes back, the release never gave the lead again: the
-        // renderer held that much less for good, and one that needs it starved at every resume
-        // (the box 12-07, S/PDIF: "101.3 ms since a read was published", once at each of three
-        // resumes). The clock stops here and starts again at the content's return, with the
-        // lead, as at a start
+        // held ahead of what it plays, its lead, it plays out, then its own silence. Run on at
+        // the real-time rate from there when the content came back, the renderer went on in the
+        // session that ran dry, with no lead and no prime: binaurald starved at the first block
+        // of every resume (the box 12-07, S/PDIF, TrueHD: "1080 of 1360 frames ... padded 5056,
+        // prime 4776"). Before 5115e36 the player's plugin said its resume a stall, Kodi
+        // prepared its device again, and the GEN's cut started the renderer over: 0 starves
+        // (image 001054), Kodi's 200 ms written before the pause dropped with it. The clock stops
+        // here; at the content's return the ring is cut where the renderer has read and the
+        // clock starts again with the lead, as at a start
         if f >= self.core_w as f64 && self.rel == self.core_w && self.read_pos() >= self.rel && self.lead_to.is_none() && self.extra_to.is_none() {
             self.clock = None;
             self.ran_out = true;
