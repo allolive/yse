@@ -637,6 +637,21 @@ fn fault_drop_after_close() -> bool {
     *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "drop-after-close"))
 }
 
+/// YSE_CORE_FAULT=late-takeover:MS (tests): a player's stream takes the backend of the
+/// renderer's output it follows over (`to_backend`'s ASSIGN, or `fast_takeover`) no sooner than
+/// MS after that output went, as a core that took that long to get there does (the rig under load
+/// 12-07: the output let go, its STREAM_GONE, then the player's ASSIGN). The output's DMA plays
+/// on meanwhile, the holder padding it once it runs low
+pub(crate) fn fault_late_takeover_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("late-takeover:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
+    })
+}
+
+/// when the renderer's output last went (`fault_late_takeover_ns`)
+pub(crate) static FAULT_OUT_WENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// YSE_CORE_SWITCH=claim,ack,data (tests): a route change posted at a
 /// defined point of each stream's life, once: in the tick its pump starts
 /// (before its generation is acknowledged), the tick its generation is

@@ -2704,7 +2704,19 @@ static void be_request(int i)
 		hb[i].pad_phase = 0;
 		break;
 	case YSE_BE_ASSIGN: {
-		/* the new stream starts where everything committed so far ends */
+		/* the new stream starts where everything committed so far ends: the last core
+		 * frame, the pads written past it since (a carrier's, its stream gone or let go)
+		 * cut where they have not played. Kept, they were taken for frames committed, and
+		 * played before the new stream's first frame, which the core places by the DMA's
+		 * end after the last core frame (an Off taken over late on the rig under load
+		 * 12-07: 84 frames of pads, the player's content skipping as many) */
+		if (hb[i].appl > hb[i].appl_core_end) {
+			uint64_t before = hb[i].appl;
+			cut_dma_to(i, hb[i].appl_core_end);
+			if (before != hb[i].appl)
+				DBG("backend %d: %llu pad frames past the last core frame cut at the assign (%lld past it left)", i,
+				    (unsigned long long)(before - hb[i].appl), (long long)hb[i].appl - (long long)hb[i].appl_core_end);
+		}
 		struct cview v;
 		cview_read(b, &v);
 		uint64_t unread = v.core_w - atomic_load(&b->core_r);

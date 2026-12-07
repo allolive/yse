@@ -254,6 +254,13 @@ impl Engine {
         let kept = (0..MAX_BACKENDS).find(|&k| {
             matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) && name_str(&rd!(self.be(k), pcm)) == class.pcm && self.carriers(k).is_none() && self.class_of(k) == (class.pcm.clone(), class.format, class.rate, class.channels, class.codec, class.iec as u32)
         });
+        if kept.is_some() && fault_late_takeover_ns() != 0 {
+            let went = FAULT_OUT_WENT_NS.load(Ordering::Relaxed);
+            if went == 0 || now_raw_ns() < went + fault_late_takeover_ns() {
+                return false;
+            }
+            log!("stream {s}: fault: the takeover {:.1} ms after the renderer's output went", (now_raw_ns() - went) as f64 / 1e6);
+        }
         let Some(i) = self.place(s) else { return false };
         self.trim_route(i);
         let be = self.be(i);
@@ -416,6 +423,11 @@ impl Engine {
         if i >= MAX_BACKENDS || !matches!(self.hstate(i), bstate::RUNNING) || self.carriers(i).is_some() || self.busy(i) {
             return;
         }
+        if fault_late_takeover_ns() != 0 {
+            // (the fault: taken over by `to_backend`, late)
+            let _ = FAULT_OUT_WENT_NS.compare_exchange(0, now_raw_ns(), Ordering::Relaxed, Ordering::Relaxed);
+            return;
+        }
         let key = self.class_of(i);
         let mut slots = [usize::MAX; MAX_STREAMS];
         let mut n = 0;
@@ -567,6 +579,9 @@ impl Engine {
             seq_write(unsafe { &(*be).cseq }, || wr!(be, 1u32, write_closed));
         }
         let _ = self.slot(k).backend.compare_exchange(i, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
+        if fault_late_takeover_ns() != 0 {
+            let _ = FAULT_OUT_WENT_NS.compare_exchange(0, now_raw_ns(), Ordering::Relaxed, Ordering::Relaxed);
+        }
         log!("stream {k}: the renderer's output lets go of backend {i}, its renderer gone: {why}");
     }
 
