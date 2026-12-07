@@ -21,7 +21,11 @@
  *            player wrote stays; Kodi's pause on a sink that can hold),
  *            holddrop:MS (paused MS, then a drop + prepare: a seek while held),
  *            holdclose:MS (paused MS, then the PCM closed and the client ends:
- *            Kodi's stop or device change while held)
+ *            Kodi's stop or device change while held),
+ *            spot:MS (a seek under the timed start: the clock stopped, drop +
+ *            prepare and the flush mark, MS with nothing written, the SPOT
+ *            request and its answer, --spot-kodi-ms, then new content;
+ *            --spot-offset-ms: the first frame that long after the clock's start)
  *   the clock stopped before the pause reaches the device (Kodi: the page's
  *   SetSpeed publish, then --late-ms of writes before snd_pcm_pause):
  *            stop:MS (paused MS, then the clock's restart and, --resume-gap-ms
@@ -353,6 +357,72 @@ static int timed_restart(void)
 	if (logfp)
 		fprintf(logfp, "# timedstart seq %u at %llu leadin %u frames %u ms asked %llu answered %llu\n", seq, (unsigned long long)at, a.leadin,
 			a.leadin_ms, (unsigned long long)t0, (unsigned long long)raw);
+	return 0;
+}
+
+/* the timed start of a stream (Kodi's start, seek or saved spot under T): with
+ * the clock stopped and nothing of the new generation written, the request on
+ * the page (kind SPOT, the first frame --spot-offset-ms after the clock's
+ * start); the engine's answer: the instant the clock reads its start value,
+ * which the clock is then put on. -1: no answer within the configured lead-in */
+static double spot_offset_ms;
+/* the player's path from the answer to its first write (--spot-kodi-ms) */
+static double spot_kodi_ms = 5;
+static int timed_spot(void)
+{
+	struct yse_start_answer a = { 0 };
+	FILE *f = start_path ? fopen(start_path, "rb") : NULL;
+	if (!f || fread(&a, sizeof(a), 1, f) != 1 || a.magic != YSE_START_MAGIC || a.proto != YSE_START_PROTO) {
+		if (f)
+			fclose(f);
+		return -1;
+	}
+	fclose(f);
+	uint32_t wait_ms = a.leadin_cfg_ms;
+	uint32_t seq = atomic_load_explicit(&kp->start_seq, memory_order_relaxed) + 1;
+	if (!seq)
+		seq = 1;
+	kp->start_kind = YSE_START_SPOT;
+	kp->start_frame = 0;
+	/* the player's grid: here the display's refresh from now (--start-grid) */
+	uint64_t t0 = now_raw();
+	kp->start_grid_ns = start_grid ? (int64_t)t0 : 0;
+	kp->start_period_ns = start_grid && refresh_ms > 0 ? (int64_t)llround(refresh_ms * 1e6) : 0;
+	kp->start_offset_ns = (int64_t)llround(spot_offset_ms * 1e6);
+	if (kp->proto < YSE_KPAGE_PROTO_OFFSET)
+		kp->proto = YSE_KPAGE_PROTO_OFFSET;
+	atomic_store_explicit(&kp->start_seq, seq, memory_order_release);
+	for (;;) {
+		f = fopen(start_path, "rb");
+		if (f) {
+			int ok = fread(&a, sizeof(a), 1, f) == 1;
+			fclose(f);
+			if (ok && a.magic == YSE_START_MAGIC && a.seq == seq)
+				break;
+		}
+		if (now_raw() - t0 > (uint64_t)wait_ms * 1000000ull)
+			return -1;
+		struct timespec ts = { 0, 200000 };
+		nanosleep(&ts, NULL);
+	}
+	uint64_t at = (uint64_t)a.at_ns, raw = now_raw();
+	/* the clock reads its start value at at_ns */
+	if (clock_stop_raw) {
+		clock_paused_ns += at - clock_stop_raw;
+		clock_stop_raw = 0;
+	}
+	uint64_t mono = now_mono();
+	page_begin();
+	kp->gen++;
+	kp->pair_raw_ns = raw;
+	kp->pair_mono_ns = mono;
+	kp->clock_raw_ns = raw;
+	kp->clock_us = clock_at(raw);
+	kp->clock_speed = 1.0;
+	atomic_fetch_add_explicit(&kp->seq, 1, memory_order_release);
+	if (logfp)
+		fprintf(logfp, "# spotstart seq %u at %llu offset_ns %lld asked %llu answered %llu\n", seq, (unsigned long long)at,
+			(long long)kp->start_offset_ns, (unsigned long long)t0, (unsigned long long)raw);
 	return 0;
 }
 
@@ -710,6 +780,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--start-file")) start_path = v;
 		else if (!strcmp(a, "--refresh-ms")) refresh_ms = atof(v);
 		else if (!strcmp(a, "--start-grid")) start_grid = atoi(v);
+		else if (!strcmp(a, "--spot-offset-ms")) spot_offset_ms = atof(v);
+		else if (!strcmp(a, "--spot-kodi-ms")) spot_kodi_ms = atof(v);
 		else if (!strcmp(a, "--truehd-sync-every")) truehd_sync_every = atoi(v) > 0 ? atoi(v) : 1;
 		else if (!strcmp(a, "--truehd-sync-at")) truehd_sync_at = (unsigned)atoi(v) & ~1u;
 		else if (!strcmp(a, "--delta-ms")) delta_ms = atof(v);
@@ -845,6 +917,30 @@ int main(int argc, char **argv)
 				snd_pcm_prepare(pcm);
 				written_gen = 0;
 				seg++;
+			} else if (!strcmp(ev[k].what, "spot")) {
+				/* Kodi's seek under the timed start: the clock stops, the sink
+				 * is flushed (drop + prepare, the page's flush mark), MS of
+				 * caching with nothing written, the request with the clock
+				 * still stopped, the answer, then the new content after the
+				 * player's path to its first write */
+				page_clock(1);
+				snd_pcm_drop(pcm);
+				snd_pcm_prepare(pcm);
+				if (page_path)
+					page_flush();
+				written_gen = 0;
+				seg++;
+				struct timespec ts = { (time_t)(ev[k].arg / 1000), (long)(fmod(ev[k].arg, 1000.0) * 1e6) };
+				nanosleep(&ts, NULL);
+				if (timed_spot() < 0) {
+					page_clock(0);
+					if (logfp)
+						fprintf(logfp, "# spotstart none\n");
+				}
+				struct timespec kt = { (time_t)(spot_kodi_ms / 1000), (long)(fmod(spot_kodi_ms, 1000.0) * 1e6) };
+				nanosleep(&kt, NULL);
+				settled = 0;
+				t_start = now_raw();
 			} else if (!strcmp(ev[k].what, "drain")) {
 				uint64_t t0 = now_raw();
 				drain_said();

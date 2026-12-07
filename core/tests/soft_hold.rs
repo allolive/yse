@@ -78,13 +78,14 @@ fn run_stop(tag: &str, mode: &str, dev: &str, script: &str, extra: &[&str]) -> O
 }
 
 /// The timed start, un-pause (as Kodi asks for it): the player asks on the page,
-/// the engine replays its last 500 ms (the lead-in) from the release and
-/// answers when the player's clock is to read its stop (at_ns); the clock
-/// restarts so. The lead-in plays once more, everything else once, in
-/// order; the content after it stands where it stood on the clock before
-/// the stop, and the sound had stopped at the stop
+/// the engine releases its hold with nothing played again and answers when the
+/// player's clock is to read its stop (at_ns): the instant the first held frame
+/// plays. The clock restarts so. Every frame plays once, in order, the sound
+/// going on from the sample the pause stopped at; the content stands where it
+/// stood on the clock before the stop, and the sound had stopped at the stop
+/// (Olivier, 12-07: an ordinary un-pause replays no lead-in)
 #[test]
-fn an_unpause_with_the_timed_start_replays_the_lead_in_where_the_clock_wants_it() {
+fn an_unpause_with_the_timed_start_goes_on_from_the_paused_sample_where_the_clock_wants_it() {
     let tag = "tstart_pcm";
     let Some((rig, log, text)) = run_stop(tag, "pcm", "yse", "1.5:stopt:600", &["--late-ms", "140"]) else { return };
     let core = rig.read("core.log");
@@ -97,28 +98,25 @@ fn an_unpause_with_the_timed_start_replays_the_lead_in_where_the_clock_wants_it(
     let (heard, told) = pcm_heard(&played, &log, 0);
     let h = assess(&heard, &clock, &told, 48000.0);
     eprintln!("{tag}: lead-in {n} frames ({ms} ms), at_ns {at:.0}; lost {lost}, twice {dup}; {h:?}");
-    assert_eq!(ms, 500, "{tag}: the lead-in configured");
-    assert_eq!(n, 24000);
-    assert_eq!(lost, 0, "{tag}: nothing lost");
-    // one jump back, by the lead-in exactly
+    assert_eq!((n, ms), (0, 0), "{tag}: nothing replayed");
+    assert_eq!((lost, dup), (0, 0), "{tag}: every frame once");
     let back: Vec<u64> = played.runs.windows(2).filter(|w| w[0].0 == w[1].0 && (w[1].1 as u64) < w[0].1 as u64 + w[0].3).map(|w| w[0].1 as u64 + w[0].3 - w[1].1 as u64).collect();
-    assert_eq!((dup, back.clone()), (1, vec![n]), "{tag}: the lead-in, and only it, plays twice");
+    assert!(back.is_empty(), "{tag}: the content went back {back:?}");
     assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
-    // the sound stopped at the stop, and came back with the lead-in, as long
-    // before at_ns as it lasts (the hold's lead after it: the release's place)
+    // the sound stopped at the stop, and came back at at_ns, where the clock
+    // reads its stop
     let t_stop = clock.stops[0].0;
-    let lead_from = at - ms as f64 * 1e6;
-    let tail = heard.iter().filter(|x| x.0 < lead_from - 5e6).map(|x| x.0).fold(f64::MIN, f64::max);
+    let tail = heard.iter().filter(|x| x.0 < at - 5e6).map(|x| x.0).fold(f64::MIN, f64::max);
     let back = heard.iter().filter(|x| x.0 > t_stop + 50e6).map(|x| x.0).fold(f64::MAX, f64::min);
-    eprintln!("{tag}: sound until {:.2} ms after the stop, back {:+.2} ms from the lead-in's place", (tail - t_stop) / 1e6, (back - lead_from) / 1e6);
+    eprintln!("{tag}: sound until {:.2} ms after the stop, back {:+.2} ms from at_ns", (tail - t_stop) / 1e6, (back - at) / 1e6);
     assert!((tail - t_stop) / 1e6 < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", (tail - t_stop) / 1e6);
-    assert!(((back - lead_from) / 1e6).abs() < TAIL_MS, "{tag}: the lead-in came {:+.2} ms from its place", (back - lead_from) / 1e6);
+    assert!(((back - at) / 1e6).abs() < TAIL_MS, "{tag}: the sound came back {:+.2} ms from at_ns", (back - at) / 1e6);
 }
 
 /// The timed start's anchor on the display's grid: Kodi puts its clock's
 /// stop on at_ns, and the display draws on its refresh grid; at_ns off it by
 /// r moved the picture's phase by r (on 29d +14 to -18 ms). at_ns is the stop
-/// instant plus whole refreshes (here a 41.708 ms display); the lead-in whole
+/// instant plus whole refreshes (here a 41.708 ms display); nothing replayed
 #[test]
 fn a_timed_unpause_lands_the_clock_on_the_display_grid() {
     // the engine's own grid (page proto 2: none given), then the player's (proto 3)
@@ -131,20 +129,15 @@ fn a_timed_unpause_lands_the_clock_on_the_display_grid() {
     let off = r.min(p - r) / 1e6;
     eprintln!("{tag}: at_ns {:.3} ms after the stop: {:.3} refreshes, off the grid {off:.3} ms; lead-in {n} frames ({ms} ms)", (at - stop) / 1e6, (at - stop) / p);
     assert!(off < 0.1, "{tag}: at_ns {off:.3} ms off the display's grid");
-    assert_eq!(n, 24000, "{tag}: the lead-in whole");
+    assert_eq!(n, 0, "{tag}: nothing replayed");
     let _ = rig;
     }
 }
 
-/// The timed start on a bitstream: the lead-in starts on a data burst the
-/// core wrote whole, on TrueHD one whose MAT frame opens with a major sync
-/// (the receiver's decoder starts there; here one burst in 8 has one), the
-/// last at or before 500 ms back: up to a burst (E-AC-3) or 8 MAT frames
-/// (TrueHD) longer than 500 ms, never shorter
+/// The timed start on a bitstream: the un-pause goes on from the first held
+/// burst, whole, nothing played again (no jump back), the content on the clock
 #[test]
-fn an_unpause_with_the_timed_start_replays_whole_bursts_from_a_major_sync() {
-    // (mode, fb, pause rep, slot, bursts a sync comes in, where in the payload):
-    // on the box a MAT frame's sync is seldom in its first access unit
+fn an_unpause_with_the_timed_start_goes_on_from_the_held_burst() {
     for (mode, fb, rep, slot, every, at) in [("mat", 16usize, 4u64, 3840u64, 8u64, 16u32), ("mat", 16, 4, 3840, 8, 30000), ("eac3", 4, 4, 6144, 1, 16)] {
         let tag = format!("tstart_{mode}_{at}");
         let ev = every.to_string();
@@ -156,16 +149,10 @@ fn an_unpause_with_the_timed_start_replays_whole_bursts_from_a_major_sync() {
         let h = assess(&heard, &clock, &told, 192000.0);
         let seqs: Vec<u64> = heard.iter().map(|x| (x.1 * 192000.0 / slot as f64).round() as u64).collect();
         let jumps: Vec<(u64, u64)> = seqs.windows(2).filter(|w| w[1] != w[0] + 1).map(|w| (w[0], w[1])).collect();
-        eprintln!("{tag}: timed start {seq}: lead-in {n} frames ({ms} ms), at {at:.0}; bad {bad}, jumps {jumps:?}; moved {:.3} ms", h.moved_ms);
+        eprintln!("{tag}: timed start {seq}: lead-in {n} frames ({ms} ms), at {at:.0}; bad {bad}, holes {holes}, jumps {jumps:?}; moved {:.3} ms", h.moved_ms);
         assert_eq!(bad, 0, "{tag}");
-        assert_eq!(n % slot, 0, "{tag}: whole bursts");
-        // at least the 500 ms configured: from the major sync (burst) at or before it
-        assert!(ms >= 500 && (ms as u64) < 500 + every * slot * 1000 / 192000, "{tag}: {ms} ms");
-        // one jump back, to the lead-in's first burst, by the lead-in exactly
-        assert_eq!((holes, jumps.len()), (1, 1), "{tag}: {jumps:?}");
-        let (from, to) = jumps[0];
-        assert_eq!(from + 1 - to, n / slot, "{tag}: back by the lead-in");
-        assert_eq!(to % every, 0, "{tag}: the lead-in starts on a major sync");
+        assert_eq!((n, ms), (0, 0), "{tag}: nothing replayed");
+        assert!(jumps.is_empty(), "{tag}: {jumps:?}");
         assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
     }
 }

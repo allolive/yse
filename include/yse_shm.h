@@ -100,6 +100,9 @@ enum yse_latch_kind {
 	YSE_LATCH_FLUSH = 2, /* the player flushed (page): cut the tail before wpos, land H */
 	YSE_LATCH_DROP = 3,  /* snd_pcm_drop: cut everything not yet past the driver point */
 	YSE_LATCH_LAND = 4,  /* a page generation without a flush: land H, cut nothing */
+	YSE_LATCH_SPOT = 5,  /* the timed start (kind SPOT): `insert` frames of the carrier ahead of
+			      * the generation's first client frame, so it plays at the instant the
+			      * engine answered; H unchanged, nothing cut */
 };
 
 enum yse_owner {
@@ -222,6 +225,19 @@ struct yse_stream {
 	YSE_ATOMIC(uint32_t) tl_latch;
 	uint32_t _r4;
 	struct yse_timeline tl_b;
+
+	/* core-written: a timed start (the page's start_kind SPOT): the stream's
+	 * next content start (the first write of a generation, or the first after
+	 * the page's flush mark) is told and placed to play at spot_at_ns
+	 * (CLOCK_MONOTONIC_RAW, as the told delay counts: H hidden). Asked at
+	 * spot_pub_ns: a content start before it is not this one. spot_pub_ns and
+	 * spot_at_ns first, then spot_seq (the request answered) with release; the
+	 * plugin takes it once, with a SPOT latch. In the page before ring_off as
+	 * tl_latch is: zero for a core before it */
+	YSE_ATOMIC(uint32_t) spot_seq;
+	uint32_t _r5;
+	uint64_t spot_pub_ns;
+	int64_t spot_at_ns;
 };
 
 /* ------------------------------------------------------------------------
@@ -269,15 +285,21 @@ struct yse_kpage {
 	 * with start_kind and start_frame, before start_seq */
 	int64_t start_grid_ns;   /* G, CLOCK_MONOTONIC_RAW: the clock reading its start value here gives genlock phase 0 */
 	int64_t start_period_ns; /* P, the vblank period; 0: no grid */
+	/* proto 4 (152 bytes), SPOT: the first frame plays this long after at_ns (the
+	 * clock reads its start value at at_ns: the first frame's time is that value
+	 * plus this; 0: the first frame is the start value) */
+	int64_t start_offset_ns;
 };
 
 #define YSE_KPAGE_PROTO_START 2u /* the first page proto with the start fields */
 #define YSE_KPAGE_PROTO_GRID 3u  /* and the grid */
+#define YSE_KPAGE_PROTO_OFFSET 4u /* and the first frame's offset (SPOT) */
 
 enum yse_start_kind {
 	YSE_START_NONE = 0,
-	YSE_START_UNPAUSE = 1, /* the engine replays its history, then the hold point plays at at_ns */
-	YSE_START_SPOT = 2,    /* a saved spot: the new stream's frame 0 at at_ns */
+	YSE_START_UNPAUSE = 1, /* the hold point plays at at_ns, nothing played again (no lead-in) */
+	YSE_START_SPOT = 2,    /* a start (film, seek, saved spot): the new stream's first frame plays
+				* at at_ns + start_offset_ns, at_ns the instant the clock reads its start */
 };
 
 /* The engine's answer, a file (default /run/yse/start) written whole (tmp +
@@ -290,10 +312,10 @@ struct yse_start_answer {
 	uint32_t magic;
 	uint32_t proto;
 	uint32_t seq;           /* the start_seq answered (0: the core's start) */
-	uint32_t leadin;        /* client frames replayed before the anchored frame */
-	int64_t at_ns;          /* CLOCK_MONOTONIC_RAW: the instant the player's clock reads its stop (UNPAUSE) or frame 0's pts (SPOT) */
+	uint32_t leadin;        /* client frames replayed before the anchored frame (0: an un-pause replays nothing) */
+	int64_t at_ns;          /* CLOCK_MONOTONIC_RAW: the instant the player's clock reads its stop (UNPAUSE) or its start value (SPOT) */
 	uint32_t leadin_ms;     /* the lead-in as played */
-	uint32_t leadin_cfg_ms; /* the configured lead-in (YSE_LEADIN_MS) */
+	uint32_t leadin_cfg_ms; /* the configured lead-in (YSE_LEADIN_MS): how far ahead of a saved spot the player starts its sound */
 };
 
 /* ------------------------------------------------------------------------
@@ -446,9 +468,9 @@ struct yse_backend {
 	uint32_t hold_cut_lead;
 	YSE_ATOMIC(int64_t) hold_lead; /* frames from the driver point at the stop to the first held
 					* frame, in thousandths (the first frame not heard, to a frame) */
-	/* core-written with an off: the timed start's lead-in, core frames before
-	 * the first held frame played again (the engine's history, still in the
-	 * core ring); they go at the release's place, the held frames after them */
+	/* core-written with an off: core frames before the first held frame
+	 * played again at the release's place, the held frames after them (the
+	 * engine writes 0: an un-pause replays nothing) */
 	uint64_t hold_replay;
 	/* holder-written with hw_total and hw_ns, under hw_seq: the fraction of a
 	 * frame (thousandths, 0 to 1000) the pointer's line (the holder's driver

@@ -65,6 +65,8 @@ pub mod latch {
     pub const FLUSH: u32 = 2;
     pub const DROP: u32 = 3;
     pub const LAND: u32 = 4;
+    /// the timed start: carrier frames ahead of the generation's first client frame
+    pub const SPOT: u32 = 5;
 }
 
 pub mod owner {
@@ -198,6 +200,12 @@ pub struct Stream {
     pub tl_latch: AtomicU32,
     pub _r4: u32,
     pub tl_b: Timeline,
+    /// core-written (yse_shm.h): a timed start (SPOT): the stream's next content start told
+    /// and placed to play at `spot_at_ns`, asked at `spot_pub_ns`; `spot_seq` last, with release
+    pub spot_seq: AtomicU32,
+    pub _r5: u32,
+    pub spot_pub_ns: u64,
+    pub spot_at_ns: i64,
 }
 
 #[repr(C)]
@@ -228,6 +236,8 @@ pub struct KPage {
     /// proto 3: the display's grid (G, raw ns; P, ns, 0 = none)
     pub start_grid_ns: i64,
     pub start_period_ns: i64,
+    /// proto 4 (SPOT): the first frame plays this long after at_ns
+    pub start_offset_ns: i64,
 }
 
 /// the proto-1 page's length: the start fields follow it
@@ -236,6 +246,9 @@ pub const KPAGE_PROTO_START: u32 = 2;
 pub const KPAGE_PROTO_GRID: u32 = 3;
 /// the proto-2 page's length: the grid follows it
 pub const KPAGE_PROTO2_LEN: usize = 128;
+pub const KPAGE_PROTO_OFFSET: u32 = 4;
+/// the proto-3 page's length: the first frame's offset follows it
+pub const KPAGE_PROTO3_LEN: usize = 144;
 pub mod start {
     pub const UNPAUSE: u32 = 1;
     pub const SPOT: u32 = 2;

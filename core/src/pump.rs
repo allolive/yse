@@ -64,6 +64,9 @@ pub struct Stats {
 }
 
 pub struct Pump {
+    /// a SPOT latch (the timed start's carrier ahead of the first frame) applied with no pad:
+    /// a renderer route's hold places the first frame on its promise itself (engine/vs.rs)
+    pub spot_placed_by_hold: bool,
     pub fb: usize,
     pub iec: bool,
     pub format: i32,
@@ -137,6 +140,7 @@ impl Pump {
             codec_rate: None,
             chunk: None,
             pending_fill: None,
+            spot_placed_by_hold: false,
             hide_shift: 0,
             landed: None,
             buf: Vec::new(),
@@ -350,6 +354,9 @@ impl Pump {
             // The told delay is continuous across it (the plugin counts the latch's insertion
             // pending, and the shift, until this commit). A LAND that keeps H keeps the shift
             let mut insert = l.insert;
+            if l.kind == latch::SPOT && self.spot_placed_by_hold {
+                insert = 0;
+            }
             if l.kind == latch::LAND && l.keep == 0 {
                 insert -= self.hide_shift;
                 self.hide_shift = 0;

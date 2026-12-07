@@ -525,15 +525,14 @@ impl Engine {
     }
 
     /// The timed start's un-pause on the renderer route: the renderer's
-    /// output history before its first held frame (exactly what was heard
-    /// before the stop) plays again from the release, the held frames after
-    /// it, the renderer from its frozen state after them; the player's clock
-    /// reads its stop when the held frames play (at_ns). None until the
-    /// holder has acted on the hold.
+    /// output goes on from its first held frame (the sound the stop held,
+    /// nothing played again), the renderer from its frozen state after it;
+    /// the player's clock reads its stop when that frame plays (at_ns, the
+    /// release). None until the holder has acted on the hold.
     fn vs_timed_start(&mut self, seq: u32, now: u64) -> Option<End> {
         let h = self.vs.as_ref().unwrap();
         let outs: Vec<usize> = h.outs.iter().filter(|&&(s, id)| self.streams.get(&s).is_some_and(|c| c.id == id && c.vs_soft)).map(|p| p.0).collect();
-        let &first_out = outs.first()?;
+        outs.first()?;
         for &s in &outs {
             let be = self.streams[&s].out.as_ref()?.be;
             if unsafe { (*be).hold_done.load(Ordering::Acquire) != (*be).hold_seq.load(Ordering::Acquire) } {
@@ -541,20 +540,8 @@ impl Engine {
             }
         }
         let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
-        let lead_in_ms = self.cfg.lead_in_ms;
-        let c = &self.streams[&first_out];
-        let (out, pump) = (c.out.as_ref()?, c.pump.as_ref()?);
-        let rate = rd!(c.st, rate);
-        let period = rd!(c.st, period_frames) as u64;
-        let first = unsafe { (*out.be).core_r.load(Ordering::Acquire) };
-        let want = lead_in_ms as u64 * rate as u64 / 1000;
-        let keep = 2 * (release_ns * rate as u64).div_ceil(1_000_000_000) + period;
-        let lo = c.hist_from.max(out.written().saturating_sub(out.ring_frames.saturating_sub(keep)));
-        let from = lead_in_from(out, first, want, lo, pump.iec, pump.codec);
-        let n = first - from;
         // the renderer's deepening: everything N later, the renderer fed meanwhile
         let deeper = self.vs_deepen_ns();
-        let lead_ns = (n as u128 * 1_000_000_000 / rate as u128) as u64;
         // the release later by less than a refresh so the clock's stop lands
         // on the display's grid, as the direct route's (engine.rs, the soft
         // hold's timed start): Kodi puts its clock's stop on at_ns and the
@@ -565,7 +552,7 @@ impl Engine {
         // four pauses, the audio on the clock)
         let mut t_p = now + release_ns + deeper;
         if let (Some(g), Some(p)) = self.grid() {
-            t_p += Self::to_grid(t_p + lead_ns, g, p);
+            t_p += Self::to_grid(t_p, g, p);
         }
         // asked ahead by the release budget: the holder places the held frames with no pad
         // (hold_pad is for a restart it acts on after it came): told so from here
@@ -578,20 +565,13 @@ impl Engine {
         if let Some(h) = self.vs.as_mut() {
             (h.pad_ns, h.timed) = (0.0, true);
         }
-        let h = self.vs.as_ref().unwrap();
-        let at = t_p + lead_ns;
-        // in the player's frames (its rate may not be the renderer's output's)
-        let p_rate = h.players.first().and_then(|(s, _)| self.streams.get(s)).map_or(rate, |c| rd!(c.st, rate));
-        let leadin = (n as u128 * p_rate as u128 / rate as u128) as u32;
-        self.start_answer = Some(crate::shm::StartAnswer { leadin, at_ns: at as i64, leadin_ms: (n * 1000 / rate as u64) as u32, ..self.start_blank(seq) });
+        self.start_answer = Some(crate::shm::StartAnswer { leadin: 0, at_ns: t_p as i64, leadin_ms: 0, ..self.start_blank(seq) });
         log!(
-            "renderer route: timed start {seq}: {:.1} ms of the renderer's output history as lead-in from the release in {:.1} ms; the clock reads its stop at +{:.1} ms{}",
-            n as f64 * 1e3 / rate as f64,
+            "renderer route: timed start {seq}: un-pause, nothing replayed: the held output from the release in {:.1} ms, where the clock reads its stop{}",
             (t_p - now) as f64 / 1e6,
-            (at - now) as f64 / 1e6,
             std::fmt::from_fn(|f| if deeper > 0 { write!(f, " (the renderer's deepening: {:.3} ms later)", deeper as f64 / 1e6) } else { Ok(()) })
         );
-        Some(End::Release { why: "the timed start", t: t_p, replay: Some((first_out, n)), land: at })
+        Some(End::Release { why: "the timed start", t: t_p, replay: None, land: t_p })
     }
 
     fn vs_end(&mut self, e: End, now: u64) {

@@ -335,14 +335,14 @@ fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
     }
 }
 
-/// The timed start's un-pause on the renderer route: the renderer's output
-/// history (what was heard before the stop) plays again as the lead-in from
-/// the release, 500 ms exactly, then the held output, then the renderer from
-/// its frozen state; the player's clock reads its stop at at_ns. The lead-in
-/// plays twice, everything else once, in order; the content keeps its place
-/// on the clock; the sound had stopped at the stop
+/// The timed start's un-pause on the renderer route: the renderer's held
+/// output goes on from its first held frame, then the renderer from its
+/// frozen state, nothing played again; the player's clock reads its stop at
+/// at_ns, when that frame plays. Everything plays once, in order; the content
+/// keeps its place on the clock; the sound had stopped at the stop and comes
+/// back at at_ns (Olivier, 12-07: an ordinary un-pause replays no lead-in)
 #[test]
-fn an_unpause_with_the_timed_start_replays_the_renderers_output_history() {
+fn an_unpause_with_the_timed_start_goes_on_from_the_renderers_held_output() {
     let tag = "vs_tstart";
     let Some((rig, log, text)) = run_vs(tag, "3", "1.5:stopt:600", &["--late-ms", "140"], &[]) else { return };
     let core = rig.read("core.log");
@@ -356,22 +356,21 @@ fn an_unpause_with_the_timed_start_replays_the_renderers_output_history() {
     let h = assess(&heard, &clock, &told, 48000.0);
     let back: Vec<u64> = played.runs.windows(2).filter(|w| w[0].0 == w[1].0 && (w[1].1 as u64) < w[0].1 as u64 + w[0].3).map(|w| w[0].1 as u64 + w[0].3 - w[1].1 as u64).collect();
     let t_stop = clock.stops[0].0;
-    let lead_from = at - ms as f64 * 1e6;
-    let tail = heard.iter().filter(|x| x.0 < lead_from - 5e6).map(|x| x.0).fold(f64::MIN, f64::max);
+    let tail = heard.iter().filter(|x| x.0 < at - 5e6).map(|x| x.0).fold(f64::MIN, f64::max);
     let came = heard.iter().filter(|x| x.0 > t_stop + 50e6).map(|x| x.0).fold(f64::MAX, f64::min);
     let (tn, _, tworst) = time_errors(&played, &log, |t| t as f64 > at + 50e6);
     eprintln!(
-        "{tag}: lead-in {n} frames ({ms} ms); lost {lost}, jumps back {back:?}; content moved {:+.3} ms; sound until {:.2} ms after the stop, back {:+.2} ms from the lead-in's place; told after at_ns {tn} samples max {tworst:.2}",
+        "{tag}: lead-in {n} frames ({ms} ms); lost {lost}, twice {dup}, jumps back {back:?}; content moved {:+.3} ms; sound until {:.2} ms after the stop, back {:+.2} ms from at_ns; told after at_ns {tn} samples max {tworst:.2}",
         h.moved_ms,
         (tail - t_stop) / 1e6,
-        (came - lead_from) / 1e6
+        (came - at) / 1e6
     );
-    assert_eq!((ms, n), (500, 24000), "{tag}: the lead-in configured");
-    assert_eq!(lost, 0, "{tag}: nothing lost");
-    assert_eq!((dup, back), (1, vec![n]), "{tag}: the lead-in, and only it, plays twice");
+    assert_eq!((ms, n), (0, 0), "{tag}: nothing replayed");
+    assert_eq!((lost, dup), (0, 0), "{tag}: every frame once");
+    assert!(back.is_empty(), "{tag}: the content went back {back:?}");
     assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
     assert!((tail - t_stop) / 1e6 < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", (tail - t_stop) / 1e6);
-    assert!(((came - lead_from) / 1e6).abs() < TAIL_MS, "{tag}: the lead-in came {:+.2} ms from its place", (came - lead_from) / 1e6);
+    assert!(((came - at) / 1e6).abs() < TAIL_MS, "{tag}: the sound came back {:+.2} ms from at_ns", (came - at) / 1e6);
     assert!(tn > 20 && tworst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {tn} samples, worst {tworst:.2}");
 }
 
@@ -393,7 +392,7 @@ fn a_timed_unpause_on_the_renderer_route_lands_the_clock_on_the_display_grid() {
         let off = r.min(p - r) / 1e6;
         eprintln!("{tag}: at_ns {:.3} ms after the stop: {:.3} refreshes, off the grid {off:.3} ms; lead-in {n} frames ({ms} ms)", (at - stop) / 1e6, (at - stop) / p);
         assert!(off < 0.1, "{tag}: at_ns {off:.3} ms off the display's grid");
-        assert_eq!(n, 24000, "{tag}: the lead-in whole");
+        assert_eq!(n, 0, "{tag}: nothing replayed");
     }
 }
 
@@ -699,11 +698,8 @@ fn deepened_aimed(tag: &str, script: &str, client: &[&str], core_extra: &[&str],
         let holder = rig.read("holder.log");
         assert!(!holder.contains("DEFECT"), "{t}: {holder}");
         assert_eq!(played.inner_underrun, 0, "{t}: no silence fill inside the programme");
-        match timed {
-            // the lead-in, and only it, plays twice
-            Some((_, _, leadin, _)) => assert_eq!((dup, back), (1, vec![leadin]), "{t}"),
-            None => assert_eq!(dup, 0, "{t}: nothing twice"),
-        }
+        // an un-pause replays nothing, timed or not
+        assert_eq!((dup, back), (0, vec![]), "{t}: nothing twice ({timed:?})");
         assert!(h.moved_ms.abs() < 0.5, "{t}: the content moved {:.3} ms on the clock", h.moved_ms);
         assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{t}: told after the restart: {n} samples, worst {worst:.2} frames");
         assert_eq!(played.inner_underrun, 0, "{t}: no silence inside the stream");
@@ -780,7 +776,7 @@ fn timed_wait_ms(text: &str) -> f64 {
 /// Kodi's sink holding more than N written ahead (its 200 ms): the N frames
 /// are released in the hold from what it wrote, granted once all are, and
 /// the timed start places the release, the held output and the clock's
-/// restart N later. Nothing lost, only the lead-in twice, no silence, the
+/// restart N later. Nothing lost, nothing twice, no silence, the
 /// renderer never dry; the content where the clock says it is; every delay
 /// told after the restart exact; the told delay longer by N from then on;
 /// the restart N later than the same run's with no deepening

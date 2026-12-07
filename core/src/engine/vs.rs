@@ -35,6 +35,30 @@ pub(super) const CORE_TL_OWNED: u32 = 2;
 /// meanwhile) before its clock is taken for one the trim does not reach
 const RENDER_OUT_AWAY_NS: u64 = 2_000_000_000;
 
+/// The timed start's SPOT latches (the carrier ahead of the first frame, counted from the
+/// promise a renderer route's hold tells) keep the hold: its promise moves later by them, and
+/// the landing puts the first frame there. The ms it moved, when it did
+fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::pump::Input) -> Option<f64> {
+    let h = ro.hold.as_mut()?;
+    if h.applied == pump.latch_applied {
+        return None;
+    }
+    let mut q = h.applied.wrapping_add(1);
+    let mut spot = 0i64;
+    while (pump.latch_applied.wrapping_sub(q) as i32) >= 0 {
+        let l = inp.latch(q);
+        if l.kind != latch::SPOT {
+            return None;
+        }
+        spot += l.insert;
+        q = q.wrapping_add(1);
+    }
+    let ns = spot.max(0) as f64 * ro.npf;
+    h.t0 = (h.t0 as f64 + ns) as u64;
+    h.applied = pump.latch_applied;
+    Some(ns / 1e6)
+}
+
 impl Engine {
     /// a player stream the attached renderer renders
     pub(super) fn wants_render(&self, s: usize) -> bool {
@@ -773,6 +797,9 @@ impl Engine {
         ro.read_mapping(now);
         // a latch applied (a seek, a new generation) while held: the promise
         // the hold keeps is gone, the renderer route goes on as after a seek
+        if let Some(ms) = spot_on_hold(ro, pump, &inp) {
+            log!("stream {s}: the timed start's first frame {ms:.2} ms later on the hold's promise");
+        }
         if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
             ro.hold = None;
             log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
@@ -849,7 +876,14 @@ impl Engine {
             if let Some(why) = ro.hold_report(now) {
                 log!("stream {s}: the renderer's latency still not measured: {why}");
             }
+            pump.spot_placed_by_hold = true;
             pump.step(&inp, ro, 0);
+            pump.spot_placed_by_hold = false;
+            // a SPOT the step applied moves the promise in the same tick (its insertion no
+            // longer pending, the told delay does not dip)
+            if let Some(ms) = spot_on_hold(ro, pump, &inp) {
+                log!("stream {s}: the timed start's first frame {ms:.2} ms later on the hold's promise");
+            }
             let f = crate::pump::Output::fill(ro);
             if f < target {
                 pump.write_silence((target - f) as usize, ro);
@@ -984,7 +1018,8 @@ impl Engine {
         if pump.latch_applied != c.last_applied {
             c.last_applied = pump.latch_applied;
             let l = inp.latch(pump.latch_applied);
-            if l.kind != latch::DROP {
+            // (a SPOT is the timed start's carrier ahead of the first frame: no landing)
+            if l.kind != latch::DROP && l.kind != latch::SPOT {
                 // as on a backend (`service`): a generation without a flush in the same display
                 // mode is a pause, resume or trick play, whose δ is that speed change's (never
                 // learned); the plugin keeps H at such a LAND

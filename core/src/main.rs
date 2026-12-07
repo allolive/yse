@@ -10,7 +10,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: yse-core [--holder @sock] [--soc FAMILY] [--pcm hdmi=NAME] [--pcm surround71=NAME] \
          [--fifo-frames [ROLE=]N] [--page PATH] [--render-sock @SOCK|none] [--renderer-file PATH|none] [--vs-offset-ms MS] [--tick-us N] [--switch-every-ms A:B] \
-         [--seed N] [--rt-cpu N] [--no-trim] [--lead-in-ms MS] [--start-file PATH|none] [--trace-reads N] [--verbose]"
+         [--seed N] [--rt-cpu N] [--no-trim] [--lead-in-ms MS] [--spot-margin-ms MS] [--start-file PATH|none] [--trace-reads N] [--verbose]"
     );
     std::process::exit(2)
 }
@@ -108,6 +108,7 @@ fn main() {
             "--trace-reads" => cfg.trace_reads = val().parse().unwrap_or_else(|_| usage()),
             "--no-trim" => cfg.trim = false,
             "--lead-in-ms" => cfg.lead_in_ms = val().parse().unwrap_or_else(|_| usage()),
+            "--spot-margin-ms" => cfg.spot_margin_ns = val().parse::<u64>().unwrap_or_else(|_| usage()) * 1_000_000,
             "--start-file" => cfg.start_file = Some(val().into()).filter(|p: &std::path::PathBuf| p.as_os_str() != "none"),
             _ => usage(),
         }

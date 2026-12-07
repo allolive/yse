@@ -747,24 +747,15 @@ fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_playe
         }
         // Off during the pause hold: on from the first frame not heard, none
         // lost, none twice (the renderer's held output, cut with it, was
-        // never heard). Off after a timed start: the lead-in (500 ms of what
-        // was heard before the stop) plays again, by design; the move to the
-        // backend keeps the timeline and skips its reopen gap (15 ms, the
-        // switch's design: vs.rs), so every lead-in frame is heard twice but
-        // those the gap skipped
+        // never heard). Off after a timed start: the un-pause replayed
+        // nothing, and the move to the backend keeps the timeline: taken over
+        // in the same format (make before break), the player's next frame
+        // placed where the renderer's last ends, none lost and none twice
         let leadin: u64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "leadin").nth(1)?.parse().ok()).unwrap_or(0);
-        if tag.starts_with("render_off_held") {
-            assert_eq!((lost, dup), (0, 0), "{tag}: content lost or played twice at the move");
-        } else {
-            // taken over in the same format (make before break): the lead-in twice, and no gap:
-            // the player's next frame placed where the renderer's last ends, none lost and
-            // none twice (a frame was allowed here while the placement was up to 1.2 frames
-            // off: the integer pointer, and the release's place read on the holder's line
-            // 500 ms ahead of the frame)
-            assert_eq!(leadin, 24_000, "{tag}: {text}");
-            assert_eq!(dup, leadin, "{tag}: the lead-in twice");
-            assert_eq!(lost, 0, "{tag}: no gap at a takeover");
+        if !tag.starts_with("render_off_held") {
+            assert_eq!(leadin, 0, "{tag}: nothing replayed: {text}");
         }
+        assert_eq!((lost, dup), (0, 0), "{tag}: content lost or played twice at the move");
         assert!(text.contains("timedstart"), "{tag}: the un-pause was answered: {text}");
         assert!(out.status.success() && !err.contains("no acknowledgement") && !err.contains("DEFECT"), "{tag}: {err}");
         assert!(!core.contains("DEFECT"), "{tag}: a safety net fired: {core}");

@@ -1,0 +1,221 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! The timed start of a stream (yse_shm.h: start_kind SPOT): a film's start, a
+//! seek or a saved spot. Kodi asks with its clock stopped and nothing of the new
+//! generation written; the engine answers the instant the clock is to read its
+//! start value (at_ns), and the stream's first frame plays there (plus the
+//! request's offset), the carrier ahead of it: the player fills nothing and the
+//! first sample's error is nothing. Every delay told from the request on is when
+//! that frame is heard.
+mod common;
+use common::hold::*;
+use common::*;
+use std::time::{Duration, Instant};
+use yse_core::iec;
+
+fn fakes() -> Vec<Fake> {
+    vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }]
+}
+const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm"];
+
+/// the core's or the holder's log says `what` within `secs`
+fn wait_for(rig: &Rig, file: &str, what: &str, secs: u64) {
+    let t0 = Instant::now();
+    while !rig.read(file).contains(what) {
+        assert!(t0.elapsed() < Duration::from_secs(secs), "no '{what}' in {file}:\n{}", rig.read(file));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+
+/// the client's timed start of a stream: (seq, at_ns, offset ns)
+fn spot_log(text: &str) -> Option<(u32, f64, f64)> {
+    text.lines().find_map(|l| {
+        let w: Vec<&str> = l.split_whitespace().collect();
+        (w.get(1) == Some(&"spotstart") && w.get(2) == Some(&"seq")).then(|| (w[3].parse().unwrap(), w[5].parse().unwrap(), w[7].parse().unwrap()))
+    })
+}
+
+/// when the segment's first frame was heard
+fn first_heard(played: &Played, seg: u32) -> Option<f64> {
+    let r = played.runs.iter().find(|r| r.0 == seg && r.1 == 0)?;
+    played.time_of(r.2)
+}
+
+struct Seen {
+    at: f64,
+    offset: f64,
+    first: f64,
+    lost: u64,
+    twice: u64,
+    told_n: usize,
+    told_worst: f64,
+    err: String,
+}
+
+fn check(tag: &str, rig: &Rig, log: &ClientLog, text: &str, err: String, seg: u32) -> Seen {
+    let (_, at, offset) = spot_log(text).unwrap_or_else(|| panic!("{tag}: no answer to the timed start: {text}\n{}", rig.read("core.log")));
+    let played = Played::new(&rig.output());
+    let first = first_heard(&played, seg).unwrap_or_else(|| panic!("{tag}: segment {seg} never heard"));
+    let (lost, twice) = content_holes(&played);
+    // every delay told from the answer on against when its frame was heard
+    let answered: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "answered").nth(1)?.parse().ok()).unwrap();
+    let (told_n, _, told_worst) = time_errors(&played, log, |t| t as f64 > answered);
+    Seen { at, offset, first, lost, twice, told_n, told_worst, err }
+}
+
+fn run(tag: &str, args: &[&str], script: &str, extra: &[&str]) -> Option<(Rig, ClientLog, String, String)> {
+    let mut rig = Rig::new(tag, &fakes(), CORE).rt()?;
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut a: Vec<&str> = args.to_vec();
+    a.extend_from_slice(&["--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start]);
+    a.extend_from_slice(extra);
+    let (out, log) = rig.client("c", &a);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let text = rig.read("c.client");
+    rig.stop();
+    assert!(out.status.success(), "{tag}: {err}");
+    Some((rig, log, text, err))
+}
+
+/// PCM on a backend: a seek under the timed start. The first frame of the new
+/// content is heard at at_ns (within a frame and the fake's pointer), nothing
+/// lost or played twice, every delay told exact, the plugin's line says where
+#[test]
+fn a_timed_start_plays_the_first_frame_at_the_instant_answered() {
+    for (tag, kodi) in [("spot_pcm", "5"), ("spot_pcm_slow_kodi", "30")] {
+        let Some((rig, log, text, err)) = run(tag, PCM, "1.0:spot:300", &["--spot-kodi-ms", kodi]) else { return };
+        let s = check(tag, &rig, &log, &text, err, 1);
+        let core = rig.read("core.log");
+        let off = (s.first - (s.at + s.offset)) / 1e6;
+        eprintln!("{tag}: first frame {off:+.3} ms from at_ns; lost {}, twice {}; told {} samples worst {:.2} frames", s.lost, s.twice, s.told_n, s.told_worst);
+        assert!(core.contains("timed start 1: a start"), "{tag}: {core}");
+        assert!(s.err.contains("yse: timed start 1: the first frame"), "{tag}: {}", s.err);
+        assert!(!s.err.contains("DEFECT"), "{tag}: {}", s.err);
+        assert!(off.abs() < 0.5, "{tag}: the first frame {off:+.3} ms from the instant answered");
+        assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
+        assert!(s.told_n > 20 && s.told_worst < 3.0, "{tag}: told {} samples, worst {:.2} frames", s.told_n, s.told_worst);
+    }
+}
+
+/// A first frame after the clock's start (the request's offset: the film's
+/// sound starting after its picture): at at_ns plus the offset
+#[test]
+fn a_timed_start_with_an_offset_plays_the_first_frame_that_much_later() {
+    let tag = "spot_pcm_offset";
+    let Some((rig, log, text, err)) = run(tag, PCM, "1.0:spot:300", &["--spot-offset-ms", "120"]) else { return };
+    let s = check(tag, &rig, &log, &text, err, 1);
+    let off = (s.first - (s.at + s.offset)) / 1e6;
+    eprintln!("{tag}: offset {:.1} ms; first frame {off:+.3} ms from at_ns + offset", s.offset / 1e6);
+    assert_eq!(s.offset, 120e6, "{tag}");
+    assert!(off.abs() < 0.5, "{tag}: the first frame {off:+.3} ms from where it was answered");
+    assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
+}
+
+/// The answer on the display's grid (a 41.708 ms refresh given from the
+/// request's instant): at_ns a whole number of refreshes after it
+#[test]
+fn a_timed_start_lands_on_the_display_grid() {
+    let tag = "spot_pcm_grid";
+    let Some((_rig, _log, text, _err)) = run(tag, PCM, "1.0:spot:300", &["--refresh-ms", "41.708", "--start-grid", "1"]) else { return };
+    let asked: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "asked").nth(1)?.parse().ok()).unwrap();
+    let (_, at, _) = spot_log(&text).unwrap();
+    let p = 41.708e6;
+    let r = (at - asked) % p;
+    let off = r.min(p - r) / 1e6;
+    eprintln!("{tag}: at_ns {:.3} ms after the request: {:.3} refreshes", (at - asked) / 1e6, (at - asked) / p);
+    assert!(off < 0.01, "{tag}: at_ns {off:.3} ms off the grid");
+}
+
+/// every data burst heard: (its start, its sequence), and the bursts with a bad CRC
+fn bursts(rig: &Rig, fb: usize, rep: u64) -> (Vec<(f64, u32)>, u64) {
+    let mut v = Vec::new();
+    let mut bad = 0;
+    for i in &rig.output() {
+        let d = i.data();
+        let st = iec::check_structure(&d, fb, rep);
+        let b = check_bursts(&d, fb, &st);
+        bad += b.bad_crc;
+        for ((off, _), seq) in st.data.iter().zip(b.seqs.iter()) {
+            v.push((i.time_of(*off), *seq));
+        }
+    }
+    v.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap());
+    (v, bad)
+}
+
+/// Bitstreams on the HDMI backend: the first data burst of the new content at
+/// at_ns (to a pause burst's repetition), every burst whole and in order
+#[test]
+fn a_timed_start_on_a_bitstream_plays_its_first_burst_at_the_instant_answered() {
+    for (mode, fb, rep) in [("eac3", 4usize, 4u64), ("mat", 16, 4)] {
+        let tag = format!("spot_{mode}");
+        let Some((rig, _log, text, err)) = run(&tag, &["--device", "yse_hdmi", "--mode", mode], "1.0:spot:300", &[]) else { return };
+        let (_, at, _) = spot_log(&text).unwrap_or_else(|| panic!("{tag}: no answer: {text}"));
+        let answered: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "answered").nth(1)?.parse().ok()).unwrap();
+        assert!(err.contains("yse: timed start 1: the first frame") && !err.contains("DEFECT"), "{tag}: {err}");
+        let (b, bad) = bursts(&rig, fb, rep);
+        let after: Vec<&(f64, u32)> = b.iter().filter(|x| x.0 > answered).collect();
+        let first = after.first().unwrap_or_else(|| panic!("{tag}: no burst after the answer"));
+        let off = (first.0 - at) / 1e6;
+        let jumps = after.windows(2).filter(|w| w[1].1 != w[0].1 + 1).count();
+        eprintln!("{tag}: first burst after the answer (seq {}) {off:+.3} ms from at_ns; bad {bad}, jumps after {jumps}", first.1);
+        assert_eq!(bad, 0, "{tag}");
+        assert_eq!(jumps, 0, "{tag}: the new content in order");
+        // a pause burst's repetition at 192 kHz is 21 us; the fake's pointer a frame
+        assert!(off.abs() < 0.5, "{tag}: the first burst {off:+.3} ms from the instant answered");
+    }
+}
+
+/// The player's first write later than the engine's margin for it (80 ms, the
+/// margin 40): the first frame cannot be at the instant; it plays as late as it
+/// came, said as a DEFECT by the plugin, and the delay told is where it plays
+#[test]
+fn a_first_write_past_the_margin_is_said_and_told_as_it_plays() {
+    let tag = "spot_pcm_late_kodi";
+    let Some((rig, log, text, err)) = run(tag, PCM, "1.0:spot:300", &["--spot-kodi-ms", "80"]) else { return };
+    let s = check(tag, &rig, &log, &text, err, 1);
+    let off = (s.first - s.at) / 1e6;
+    eprintln!("{tag}: first frame {off:+.3} ms from at_ns; told {} samples worst {:.2} frames", s.told_n, s.told_worst);
+    assert!(s.err.contains("DEFECT: timed start 1: the first frame came"), "{tag}: {}", s.err);
+    assert!(off > 0.0, "{tag}");
+    assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
+    assert!(s.told_worst < 3.0, "{tag}: told worst {:.2} frames", s.told_worst);
+}
+
+/// On the renderer route (a stand-in renderer, 20 ms declared, 10 ms lead):
+/// the seek's hold for the renderer's latency keeps the promise, the timed
+/// start's carrier moves it to the instant answered, and the landing puts the
+/// first frame there; every delay told from the answer on is when it is heard.
+/// OPEN: the cut of the player's flush mark comes with the first write, after
+/// the answer, and starts the renderer over; its latency is measured again only
+/// then, later than the instant answered (here 14 ms: 670 frames told for the
+/// gap dropped; on the box at today's seeks 190 to 290 ms). The renderer must
+/// start over at the request, its latency measured before the answer
+#[test]
+#[ignore = "open: the renderer route's cut at the first write (see the note)"]
+fn a_timed_start_on_the_renderer_route_plays_the_first_frame_at_the_instant_answered() {
+    for (tag, kodi) in [("spot_vs", "5"), ("spot_vs_slow_kodi", "30")] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20"]);
+        wait_for(&rig, "core.log", "renderer attached", 5);
+        let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", kodi];
+        let (out, log) = rig.client("c", &args);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        let text = rig.read("c.client");
+        let _ = stub.kill();
+        rig.stop();
+        assert!(out.status.success(), "{tag}: {err}");
+        let s = check(tag, &rig, &log, &text, err, 1);
+        let core = rig.read("core.log");
+        let off = (s.first - (s.at + s.offset)) / 1e6;
+        eprintln!("{tag}: first frame {off:+.3} ms from at_ns; lost {}, twice {}; told {} samples worst {:.2} frames", s.lost, s.twice, s.told_n, s.told_worst);
+        assert!(core.contains("timed start 1: a start"), "{tag}: {core}");
+        assert!(!s.err.contains("DEFECT") && !core.contains("DEFECT"), "{tag}: {}\n{core}", s.err);
+        assert!(off.abs() < 0.5, "{tag}: the first frame {off:+.3} ms from the instant answered\n{core}");
+        assert!(s.told_n > 20 && s.told_worst < 3.0, "{tag}: told {} samples, worst {:.2} frames", s.told_n, s.told_worst);
+    }
+}

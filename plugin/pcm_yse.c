@@ -108,6 +108,11 @@ struct yse {
 	uint64_t pr_wpos;
 	int64_t pr_e;
 	int64_t pr_shift; /* the timeline's hide_shift the promise was made with */
+	/* the timed start (yse_stream spot_*): the last request taken, and when the
+	 * stream's content last started (a generation's first write, or the first
+	 * after the page's flush mark): a request before it is not for the next */
+	uint32_t spot_done;
+	uint64_t content_ns;
 
 	uint64_t clamp_frames;
 	snd_pcm_uframes_t stop_threshold; /* the client's, read at prepare */
@@ -277,7 +282,8 @@ static int page_marks(struct yse *y, uint32_t *flush, uint32_t *gen)
 
 /* ---- latches ---------------------------------------------------------- */
 
-static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
+/* `spot`: a SPOT latch's insertion (frames of the carrier ahead of the first frame) */
+static void latch_push_spot(struct yse *y, uint32_t kind, uint64_t wpos, int64_t spot)
 {
 	struct yse_stream *st = y->st;
 	uint32_t seq = atomic_load_explicit(&st->latch_seq, memory_order_relaxed) + 1;
@@ -286,7 +292,8 @@ static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
 	 * cuts nothing, so a change of H would go in as silence inside the programme (the rig:
 	 * a delta learned while the stream played, 1036 frames inserted at a pause's restart).
 	 * H changes at a cut (GEN, FLUSH), or at a LAND into another display mode */
-	int keep = kind == YSE_LATCH_DROP || (kind == YSE_LATCH_LAND && y->hide_mode_ok && y->kp_mode == y->hide_mode);
+	int keep = kind == YSE_LATCH_DROP || kind == YSE_LATCH_SPOT ||
+		   (kind == YSE_LATCH_LAND && y->hide_mode_ok && y->kp_mode == y->hide_mode);
 	int64_t hide = keep ? y->hide_cur : atomic_load(&st->hide_next);
 	if (!keep) {
 		y->hide_mode = y->kp_mode;
@@ -300,13 +307,25 @@ static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
 	/* GEN and FLUSH: the cut rebuilds the pipeline from the driver point, the
 	 * H inserted before goes with it, so the whole H goes in again; LAND
 	 * cuts nothing and moves by the difference; DROP keeps nothing to move */
-	l->insert = kind == YSE_LATCH_GEN || kind == YSE_LATCH_FLUSH ? hide : kind == YSE_LATCH_DROP ? 0 : hide - y->hide_cur;
+	l->insert = kind == YSE_LATCH_GEN || kind == YSE_LATCH_FLUSH ? hide
+		    : kind == YSE_LATCH_DROP ? 0
+		    : kind == YSE_LATCH_SPOT ? spot
+		    : hide - y->hide_cur;
 	y->hide_cur = hide;
-	y->pr_valid = 0; /* a latch moves where the next frame goes: a new promise follows */
+	/* a latch moves where the next frame goes: a new promise follows. Not a
+	 * SPOT: its insertion is counted from the promise in force (pending until
+	 * applied), which stands */
+	if (kind != YSE_LATCH_SPOT)
+		y->pr_valid = 0;
 	atomic_store_explicit(&st->latch_seq, seq, memory_order_release);
 	if (y->verbose)
 		fprintf(stderr, "yse: latch %u kind %u gen %u wpos %llu hide %lld insert %lld\n", seq, kind, y->gen,
 			(unsigned long long)wpos, (long long)l->hide, (long long)l->insert);
+}
+
+static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
+{
+	latch_push_spot(y, kind, wpos, 0);
 }
 
 /* ---- the told delay --------------------------------------------------- */
@@ -377,10 +396,50 @@ static double tl_x(const struct yse_timeline *tl, uint64_t now)
 	return x;
 }
 
+/* The timed start in force (yse_stream spot_*): the engine answered the
+ * player's start with the instant the stream's next content start plays, as
+ * told; asked after the last content start, not taken yet. 1 and the
+ * instant, else 0 */
+static int64_t rnd(double v)
+{
+	return (int64_t)(v >= 0 ? v + 0.5 : v - 0.5);
+}
+
+static int spot_armed(struct yse *y, uint64_t *at, uint32_t *seq)
+{
+	struct yse_stream *st = y->st;
+	uint32_t q = atomic_load_explicit(&st->spot_seq, memory_order_acquire);
+	if (!q || q == y->spot_done || st->spot_pub_ns <= y->content_ns || st->spot_at_ns <= 0)
+		return 0;
+	*at = (uint64_t)st->spot_at_ns;
+	*seq = q;
+	return 1;
+}
+
+static int64_t told_frames_now(struct yse *y);
+
+/* frames, exact (before the clamp), at the instant after the timeline copy.
+ * A timed start armed (spot_armed): the first frame is told the instant the
+ * engine answered, where it is placed (yse_transfer), as long as that lies
+ * past where it would go */
+static int64_t told_frames(struct yse *y)
+{
+	int64_t d = told_frames_now(y);
+	uint64_t at;
+	uint32_t q;
+	if (spot_armed(y, &at, &q)) {
+		uint64_t now = now_raw_ns();
+		int64_t spot = at > now ? rnd((double)(at - now) * (double)y->st->rate / 1e9) : 0;
+		if (spot > d)
+			d = spot;
+	}
+	return d;
+}
+
 /* frames, exact (before the clamp), at the instant after the timeline
  * copy (a read that waited out the holder's write tells the frames as at
  * its end, not at its start) */
-static int64_t told_frames(struct yse *y)
+static int64_t told_frames_now(struct yse *y)
 {
 	struct yse_timeline tl;
 	int ok = tl_read(y, &tl) == 0;
@@ -735,22 +794,24 @@ static void wait_cut(struct yse *y, uint32_t seq)
 	}
 }
 
-static void check_page(struct yse *y, uint64_t w)
+/* 1: the player's flush mark (a FLUSH latch at w: new content from it) */
+static int check_page(struct yse *y, uint64_t w)
 {
 	uint32_t f, g, m;
 	if (!page_marks_mode(y, &f, &g, &m))
-		return;
+		return 0;
 	y->kp_mode = m;
 	if (f != y->kp_flush) {
 		y->kp_flush = f;
 		y->kp_gen = g;
 		latch_push(y, YSE_LATCH_FLUSH, w);
 		wait_cut(y, atomic_load(&y->st->latch_seq));
-		return;
+		return 1;
 	}
 	if (g != y->kp_gen)
 		latch_push(y, YSE_LATCH_LAND, w);
 	y->kp_gen = g;
+	return 0;
 }
 
 static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t *areas,
@@ -793,7 +854,33 @@ static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channe
 		atomic_store_explicit(&st->wpos, w, memory_order_release);
 	/* the first transfer after the player's flush or generation mark is the
 	 * boundary: its first frame is the first one after it */
-	check_page(y, w);
+	int flushed = check_page(y, w);
+	/* a content start (a generation's first write, or the first after the
+	 * flush mark), the timed start's first frame if the engine answered one
+	 * since the last: carrier ahead of it up to the instant answered (a SPOT
+	 * latch, after any cut the page's marks made above), so it plays there,
+	 * as the delay told it */
+	uint64_t spot_at;
+	uint32_t spot_q;
+	int content_start = w == 0 || flushed;
+	int spot = content_start && spot_armed(y, &spot_at, &spot_q);
+	if (content_start)
+		y->content_ns = now_raw_ns();
+	if (spot) {
+		y->spot_done = spot_q;
+		int64_t d = told_frames_now(y);
+		uint64_t now = now_raw_ns();
+		double want = ((double)spot_at - (double)now) * (double)st->rate / 1e9;
+		int64_t n = rnd(want) - d;
+		if (n > 0)
+			latch_push_spot(y, YSE_LATCH_SPOT, 0, n);
+		if (n >= 0)
+			SNDERR("yse: timed start %u: the first frame %.2f ms after where it would go, at the instant answered (%.2f ms from now)",
+			       spot_q, (double)n * 1e3 / st->rate, want * 1e3 / st->rate);
+		else
+			SNDERR("yse: DEFECT: timed start %u: the first frame came %.2f ms too late for the instant answered: it plays that much after it",
+			       spot_q, (double)-n * 1e3 / st->rate);
+	}
 	const uint8_t *src = (const uint8_t *)areas[0].addr + (areas[0].first + areas[0].step * (offset + skip)) / 8;
 	ring_put(y, w, src, size - skip);
 	atomic_store_explicit(&st->wpos, w + size - skip, memory_order_release);
