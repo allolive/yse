@@ -275,6 +275,58 @@ fn a_renderer_output_started_over_at_the_release_is_fed_on() {
     assert!(lost > 0 && lost < 1920 + 768, "{tag}: {lost} lost");
 }
 
+/// The renderer on its own device (not the engine's: no pause hold, "the renderer's output is
+/// not on the engine"), the player paused 3 s and resumed, with Kodi's own restart and with a
+/// timed one. The renderer reads on through the pause and plays out all that was released, its
+/// lead with it. The release clock went on at the real-time rate from where the player's
+/// content stopped, so the lead (released ahead of what the renderer has read) never came back:
+/// on the box (12-07, S/PDIF, TrueHD) the renderer starved once at every resume ("101.3 ms since
+/// a read was published"). The release clock now stops when the content has run out and the
+/// renderer has read it all, and starts again with the lead at the content's return, as at a
+/// start. Measured from every release (YSE_CORE_RELEASE_TRACE): released less read in the
+/// 100 ms after the restart's first release against the 100 ms before the clock's stop
+#[test]
+fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
+    for (tag, script) in [("vs_own_resume", "1.5:stop:3000"), ("vs_own_resume_t", "1.5:stopt:3000")] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        rig.reap_core();
+        let trace = rig.dir.join("release.trace").display().to_string();
+        rig.start_core_env(&[("YSE_CORE_RELEASE_TRACE", &trace)]);
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "40", "--declared-ms", "60", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512"]);
+        wait_for(&rig, "core.log", "renderer attached", 5);
+        let args = [PCM, &["--seconds", "6", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--late-ms", "140"]].concat();
+        let (out, _log) = rig.client_go_after("c", &args, &[], &|| {});
+        let text = rig.read("c.client");
+        let _ = stub.kill();
+        let _ = stub.wait();
+        let core = rig.read("core.log");
+        rig.stop();
+        assert!(out.status.success(), "{tag}");
+        assert!(core.contains("the renderer's output is not on the engine (its own device)"), "{tag}: {core}");
+        let stop: f64 = text.lines().find_map(|l| l.strip_prefix("# clockstop ").and_then(|v| v.trim().parse().ok())).unwrap();
+        let rels: Vec<(f64, f64, f64)> = rig
+            .read("release.trace")
+            .lines()
+            .filter_map(|l| {
+                let w: Vec<&str> = l.split_whitespace().collect();
+                Some((w.get(1)?.parse().ok()?, w.get(2)?.parse().ok()?, w.get(6)?.parse().ok()?))
+            })
+            .collect();
+        let mean = |from: f64, to: f64| {
+            let v: Vec<f64> = rels.iter().filter(|x| x.0 >= from && x.0 < to).map(|x| x.1 - x.2).collect();
+            v.iter().sum::<f64>() / v.len().max(1) as f64
+        };
+        // the restart: the first release past what was released at the stop's end
+        let at_stop = rels.iter().filter(|x| x.0 < stop + 1.0e9).map(|x| x.1).fold(0.0, f64::max);
+        let back = rels.iter().find(|x| x.0 > stop && x.1 > at_stop).map(|x| x.0).unwrap();
+        let (before, after) = (mean(stop - 220e6, stop - 20e6), mean(back, back + 200e6));
+        eprintln!("{tag}: released less read: {before:.0} frames before the stop, {after:.0} after the restart");
+        assert!(after > before - 48.0, "{tag}: the renderer had {before:.0} frames released ahead of its reads before the stop, {after:.0} after the restart");
+    }
+}
+
 /// The timed start's un-pause on the renderer route: the renderer's output
 /// history (what was heard before the stop) plays again as the lead-in from
 /// the release, 500 ms exactly, then the held output, then the renderer from

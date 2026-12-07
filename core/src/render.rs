@@ -578,6 +578,9 @@ pub struct RenderOut {
     /// where the lead at the release clock's start takes `rel` (`release`): owed until the
     /// player's content is in the ring that far, the clock waiting there for it meanwhile
     lead_to: Option<u64>,
+    /// the release clock stopped with the player's content run out, the renderer having read
+    /// all of it (`release`): its lead is released again when the content comes back
+    ran_out: bool,
     /// the renderer's own output ran dry (the holder's silence fill under it, counted): its
     /// mapping steps that much later (ns) from the first sample published after it. Taken into
     /// the fit whole at that sample (`read_fit`), never averaged in over its window
@@ -810,6 +813,7 @@ impl RenderOut {
             extra_from: None,
             held_before: None,
             lead_to: None,
+            ran_out: false,
             out_gap_ns: 0.0,
             out_gap_since: None,
             gap_maps_until: 0,
@@ -1301,6 +1305,11 @@ impl RenderOut {
         if self.clock.is_some_and(|(t, _)| now < t) {
             return;
         }
+        // nor is one stopped with the player's content run out (`release`): the renderer plays
+        // out what it held, its level falling to nothing, the clocks' rate no part of it
+        if self.clock.is_none() {
+            return;
+        }
         let r = self.read_pos() as f64;
         let held = r - k as f64 + (t_k as f64 - now as f64) / self.npf;
         // smoothed with a one-second time constant, whatever the renderer's publish rate
@@ -1365,6 +1374,9 @@ impl RenderOut {
             Some(c) => c,
             None if self.core_w > self.rel => {
                 self.lead_to = Some(self.rel + self.lead);
+                if std::mem::take(&mut self.ran_out) {
+                    crate::yse_log!("renderer route: the player's content back after the renderer had read all of it: its lead ({} frames) released again", self.lead);
+                }
                 (now, (self.rel + self.lead) as f64)
             }
             None => return,
@@ -1382,6 +1394,18 @@ impl RenderOut {
         }
         if self.lead_to.is_some_and(|l| self.rel >= l) {
             self.lead_to = None;
+        }
+        // The player's content ran out under the clock (the player paused or late, no pause
+        // hold: the renderer on its own device), and the renderer has read all of it: what it
+        // held ahead of what it plays, its lead, it plays out. Run on at the real-time rate
+        // from there when the content comes back, the release never gave the lead again: the
+        // renderer held that much less for good, and one that needs it starved at every resume
+        // (the box 12-07, S/PDIF: "101.3 ms since a read was published", once at each of three
+        // resumes). The clock stops here and starts again at the content's return, with the
+        // lead, as at a start
+        if f >= self.core_w as f64 && self.rel == self.core_w && self.read_pos() >= self.rel && self.lead_to.is_none() && self.extra_to.is_none() {
+            self.clock = None;
+            self.ran_out = true;
         }
     }
 
@@ -1595,6 +1619,7 @@ impl RenderOut {
         self.merged = 0;
         self.fit_epoch += 1;
         self.clock = None;
+        self.ran_out = false;
         self.lead_to = None;
         self.held = None;
         self.held_target = None;
@@ -1746,6 +1771,7 @@ impl crate::pump::Output for RenderOut {
             // the renderer starts over from f: the lead again, its holding measured
             // again; the two clocks' rate (eps) is unchanged by a seek and kept
             self.clock = None;
+            self.ran_out = false;
             self.lead_to = None;
             self.held = None;
             self.held_target = None;
