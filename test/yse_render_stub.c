@@ -14,6 +14,7 @@
  *                   [--linger-ms N] [--quit-after-ms N]
  *                   [--no-pause] [--follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
+ *                   [--pointer-at-pause]
  *
  * --follow-rate: the rate the core asks (rate_ask_ppb) is played: what is
  * read goes out at 1 + rate, a content frame left out or said twice where
@@ -105,6 +106,12 @@ static int keep_out;
 /* --log-maps: each mapping the capture path publishes said with its sequence and the instant
  * of the output delay it was made from */
 static int log_maps;
+/* --pointer-at-pause: the output's pointer read (snd_pcm_avail) just before its snd_pcm_pause(1)
+ * and just after its snd_pcm_pause(0), as a renderer that reads its output's room at a PAUSE and
+ * writes at once at the RESUME does: the core took nothing of the output between the read before
+ * and the one after (the rig under load 12-06 met that order by chance). What each says is
+ * logged ("pointer at pause", "pointer at resume") */
+static int pointer_at_pause;
 /* --restart-at-resume: the output dropped and prepared again right after its snd_pcm_pause(0)
  * (what it held goes: a new generation), as a renderer recovering its output from an xrun the
  * pointer said there does (the rig under load 12-06, the plugin's stall bound): logged
@@ -413,11 +420,19 @@ static void take(int sock)
 		int err = 0;
 		if (on)
 			take_tail(g);
+		if (g->out && on && pointer_at_pause && !g->paused) {
+			snd_pcm_sframes_t a = snd_pcm_avail(g->out);
+			LOG("pointer at pause: avail %ld (%s)", (long)a, a < 0 ? snd_strerror((int)a) : "ok");
+		}
 		if (g->out && on != g->paused)
 			err = snd_pcm_pause(g->out, on);
 		g->paused = on;
 		LOG("%s at %llu (t %lld, shift %lld, flags %u): pause %d", on ? "paused" : "resumed", (unsigned long long)now_raw(),
 		    (long long)m.t_ns, (long long)m.shift_ns, m.flags, err);
+		if (!on && g->out && pointer_at_pause) {
+			snd_pcm_sframes_t a = snd_pcm_avail(g->out);
+			LOG("pointer at resume: avail %ld (%s)", (long)a, a < 0 ? snd_strerror((int)a) : "ok");
+		}
 		if (!on && g->out && restart_at_resume) {
 			int d = snd_pcm_drop(g->out), p = snd_pcm_prepare(g->out);
 			LOG("output started over at resume at %llu: drop %d prepare %d", (unsigned long long)now_raw(), d, p);
@@ -1086,6 +1101,10 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(a, "--restart-at-resume")) {
 			restart_at_resume = 1;
+			continue;
+		}
+		if (!strcmp(a, "--pointer-at-pause")) {
+			pointer_at_pause = 1;
 			continue;
 		}
 		if (!v)

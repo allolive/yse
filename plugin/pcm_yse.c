@@ -515,6 +515,13 @@ static int yse_pause(snd_pcm_ioplug_t *io, int enable)
 	} else {
 		y->paused = 0;
 		y->pr_valid = 0; /* the carrier ran on: a new promise from the timeline */
+		/* the stall bound counts from the resume (engine_stalled): the time paused is no
+		 * stall. Its count stood at the last pointer read before the pause, and nothing
+		 * reads the pointer while paused; a read right after the resume, the engine not
+		 * yet taking the stream again (the core's hold on the renderer route released a
+		 * holder tick later), counted the whole pause: the renderer's output, paused 4.0 s
+		 * in a long hold on the rig, was put in XRUN at its resume and what it held cut */
+		y->r_seen_ns = 0;
 		atomic_store(&y->st->state, YSE_ST_RUNNING);
 	}
 	if (y->verbose)
