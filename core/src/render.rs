@@ -469,6 +469,10 @@ impl Fit {
     }
 }
 
+/// The rate a late release's displacement is owed back at: 500 ppm (binaurald's warp::OWED),
+/// about 0.9 cent, under pitch discrimination
+pub const OWED: f64 = 500e-6;
+
 pub struct RenderOut {
     map: crate::shm::Map,
     /// the memfd, kept to pass to a renderer
@@ -568,6 +572,19 @@ pub struct RenderOut {
     /// against CLOCK_MONOTONIC_RAW, and a rate asked of it, are in it
     meter: Option<(u64, f64)>,
     disp_ns: f64,
+    /// A release placed late moved the content later (`owe`): `owed` ns left to repay at
+    /// `OWED` faster; what was repaid by `repay_t` (raw ns) is `repaid`, at the rate the
+    /// renderer said it applied on top of the law's since (`repay_rate`), each tick's (`owed_ask`).
+    /// The mapping's offsets are kept with what was repaid by then taken back out
+    /// (`repaid_at`), so its fit (and the trim's displacement from it) stays on the output's own
+    /// line and the told delay adds the repay back at each instant: told as it plays
+    /// throughout, the fit's window lagging none of it
+    owed: f64,
+    repaid: f64,
+    repay_t: f64,
+    repay_rate: f64,
+    /// the repay's rate asked at the last tick, on top of the law's
+    pub owed_rate: f64,
     /// the renderer's rate where the clock trim does not reach its output
     pub speed: crate::trim::RenderRate,
     /// a deepening still to release (`deepen`): `rel` goes up to here as the
@@ -812,6 +829,11 @@ impl RenderOut {
             fit_epoch: 0,
             meter: None,
             disp_ns: 0.0,
+            owed: 0.0,
+            repaid: 0.0,
+            repay_t: 0.0,
+            repay_rate: 0.0,
+            owed_rate: 0.0,
             speed: crate::trim::RenderRate::default(),
             extra_to: None,
             extra_from: None,
@@ -926,7 +948,7 @@ impl RenderOut {
     /// the content frame at the renderer's output driver point at t (fractional), from the fit
     pub fn heard_at(&self, t: u64) -> Option<f64> {
         let f = self.fit?;
-        Some((t as f64 - f.off_at(t as f64)) / self.npf)
+        Some((t as f64 - f.off_at(t as f64) + self.repaid_at(t as f64)) / self.npf)
     }
 
     /// The content frame at the renderer's driver point at t (fractional):
@@ -940,7 +962,7 @@ impl RenderOut {
             return (x, f.running);
         }
         if let Some(f) = self.declared_fit.filter(|_| !self.cut_pending) {
-            return ((t as f64 - f.off_at(t as f64)) / self.npf, true);
+            return ((t as f64 - f.off_at(t as f64) + self.repaid_at(t as f64)) / self.npf, true);
         }
         (self.read_pos() as f64 - self.declared as f64, false)
     }
@@ -1079,7 +1101,8 @@ impl RenderOut {
             return;
         }
         self.last_t_k = t_k;
-        let off = t_k as f64 - k as f64 * self.npf;
+        // (what a repay moved taken back out: the fit stays on the output's own line, `repay`)
+        let off = t_k as f64 - k as f64 * self.npf + self.repaid_at(t_k as f64);
         if self.hold.is_some() {
             let epoch = self.fit_epoch;
             let d = self.hold_diag.get_or_insert(HoldDiag { since: now, next: now + HOLD_REPORT_NS, epoch, ..Default::default() });
@@ -1240,6 +1263,43 @@ impl RenderOut {
     /// the audio's displacement since the landing (`meter`), once the mapping measured one
     pub fn displacement_ns(&self) -> Option<f64> {
         self.meter.map(|_| self.disp_ns)
+    }
+
+    /// A release that took effect `ns` later than asked (a late tick: it cannot be placed in
+    /// the past): the content stands that much late on the clock; it is owed back at once,
+    /// played `OWED` faster by the renderer (`owed_ask`) until repaid, as binaurald owes back
+    /// a late pass (warp::OWED: 500 ppm, about 0.9 cent, under pitch discrimination)
+    pub fn owe(&mut self, ns: f64, now: u64) {
+        self.repaid = self.repaid_at(now as f64);
+        (self.repay_t, self.owed) = (now as f64, self.owed + ns);
+    }
+
+    /// what was repaid by `t` (ns), all repays together: the last tick's, run on at the rate
+    /// the renderer said it applied then
+    pub fn repaid_at(&self, t: f64) -> f64 {
+        self.repaid + (t - self.repay_t) * self.repay_rate
+    }
+
+    /// Frames sooner the last of `queued` frames is heard for the repay under way: what plays
+    /// faster of them, up to what is left owed (0 when nothing is)
+    pub fn repay_ahead(&self, queued: f64) -> f64 {
+        // (at the rate the renderer says it applies for it: none for one that does not
+        // follow the rate asked, whose content stays where it is and is told so)
+        if self.owed <= 0.0 || queued <= 0.0 || self.repay_rate <= 0.0 {
+            return 0.0;
+        }
+        (queued * self.repay_rate / (1.0 + self.repay_rate)).min(self.owed / self.npf)
+    }
+
+    /// The rate asked on top of the trim's while something is owed (`owe`): `OWED` until the
+    /// repay is through, else 0. What the renderer said it applied beyond `law` since the last
+    /// tick is what was repaid
+    pub fn owed_ask(&mut self, now: u64, law: f64) -> f64 {
+        let t = now as f64;
+        let paid = (self.repaid_at(t) - self.repaid).min(self.owed).max(0.0);
+        (self.repaid, self.owed, self.repay_t) = (self.repaid + paid, self.owed - paid, t);
+        self.repay_rate = if self.owed > 0.0 { (self.rate_applied() - law).max(0.0) } else { 0.0 };
+        if self.owed > 0.0 { OWED } else { 0.0 }
     }
 
     /// a new landing: the displacement counts from here
@@ -1825,6 +1885,13 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
         // latency behind what it read
         _ => ro.told_at(now),
     };
+    // A repay under way (`owe`): what is queued for the renderer (the render ring's not read
+    // yet and the player's own, not taken yet) plays that much faster, up to what is left
+    // owed: the frame written next is heard that much sooner than its frames say at the
+    // nominal rate. The driver point is told that much further on (only while repaying)
+    // (what the renderer has not read yet: what it read is resampled already)
+    let unread = ro.core_w.saturating_sub(ro.read_pos()) + unsafe { (*st).wpos.load(Ordering::Acquire).saturating_sub(ro.c_e) };
+    let x = x + ro.repay_ahead(unread as f64);
     let fl = x.floor();
     let x0 = fl as i64;
     let t0 = now.saturating_sub(((x - fl) * ro.npf) as u64);

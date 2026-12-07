@@ -911,6 +911,8 @@ pub struct Instance {
     pub underrun: u64,
     /// (first frame, frames) where the fake played silence fill
     pub under: Vec<(u64, u64)>,
+    /// (frame, ns) each snd_pcm_pause stood at: the frames from it that much later
+    pub pauses: Vec<(u64, u64)>,
     pub path: PathBuf,
 }
 
@@ -938,6 +940,7 @@ impl Instance {
                             frames: 0,
                             underrun: 0,
                             under: Vec::new(),
+                            pauses: Vec::new(),
                             path: dir.join(format!("{fake}.{n}.raw")),
                         },
                     );
@@ -950,6 +953,20 @@ impl Instance {
                 Some(&"under") => {
                     if let Some(i) = by.get_mut(&w[1].parse().unwrap()) {
                         i.under.push((w[2].parse().unwrap(), w[3].parse().unwrap()));
+                    }
+                }
+                Some(&"pause") => {
+                    if let Some(i) = by.get_mut(&w[1].parse().unwrap()) {
+                        let (k, t): (u64, u64) = (w[2].parse().unwrap(), w[3].parse().unwrap());
+                        i.pauses.push((k, t));
+                    }
+                }
+                Some(&"resume") => {
+                    if let Some(i) = by.get_mut(&w[1].parse().unwrap())
+                        && let Some(p) = i.pauses.last_mut()
+                    {
+                        // the pause's length, in place of its instant
+                        p.1 = w[2].parse::<u64>().unwrap().saturating_sub(p.1);
                     }
                 }
                 Some(&"stop") => {
@@ -977,7 +994,8 @@ impl Instance {
 
     /// when frame k reached the driver point (CLOCK_MONOTONIC_RAW)
     pub fn time_of(&self, k: u64) -> f64 {
-        self.t_start as f64 + k as f64 * 1e9 / self.real_rate()
+        let stood: u64 = self.pauses.iter().filter(|p| p.0 <= k).map(|p| p.1).sum();
+        self.t_start as f64 + stood as f64 + k as f64 * 1e9 / self.real_rate()
     }
 }
 
@@ -1101,6 +1119,14 @@ impl Played {
             }
             if n > at {
                 pieces.push((at, n - at));
+            }
+            // and at each pause (snd_pcm_pause): the frames from it that much later
+            for &(kp, _) in &i.pauses {
+                if let Some(j) = pieces.iter().position(|&(a, l)| kp > a && kp < a + l) {
+                    let (a, l) = pieces[j];
+                    pieces[j] = (a, kp - a);
+                    pieces.insert(j + 1, (kp, a + l - kp));
+                }
             }
             // the instance's last client frame
             let mut last_content = 0u64;

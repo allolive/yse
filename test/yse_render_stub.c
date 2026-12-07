@@ -158,6 +158,7 @@ struct ring {
 	uint8_t *data;
 	snd_pcm_t *out;
 	uint32_t slot, id;
+	uint64_t paused_at, stop_ns; /* its PAUSE: when its output paused, and the clock's stop it said (raw ns) */
 	uint32_t cut_ack;
 	uint64_t r;
 	int fb;
@@ -424,8 +425,24 @@ static void take(int sock)
 			snd_pcm_sframes_t a = snd_pcm_avail(g->out);
 			LOG("pointer at pause: avail %ld (%s)", (long)a, a < 0 ? snd_strerror((int)a) : "ok");
 		}
+		/* its output on its own device (not the engine's), as binaurald's: it goes on at the
+		 * RESUME's instant, as long after it as it paused after the clock's stop (what it
+		 * played past the stop), where its held output plays again; the engine holds nothing */
+		if (!on && g->out && g->paused && strncmp(out_name, "yse", 3) && m.t_ns > 0) {
+			uint64_t now = now_raw(), at = (uint64_t)m.t_ns;
+			if (g->paused_at > g->stop_ns)
+				at += g->paused_at - g->stop_ns;
+			if (at > now) {
+				struct timespec ts = { (time_t)((at - now) / 1000000000ull), (long)((at - now) % 1000000000ull) };
+				nanosleep(&ts, NULL);
+			}
+		}
 		if (g->out && on != g->paused)
 			err = snd_pcm_pause(g->out, on);
+		if (on) {
+			g->paused_at = now_raw();
+			g->stop_ns = (uint64_t)m.t_ns;
+		}
 		g->paused = on;
 		LOG("%s at %llu (t %lld, shift %lld, flags %u): pause %d", on ? "paused" : "resumed", (unsigned long long)now_raw(),
 		    (long long)m.t_ns, (long long)m.shift_ns, m.flags, err);

@@ -275,8 +275,8 @@ fn a_renderer_output_started_over_at_the_release_is_fed_on() {
     assert!(lost > 0 && lost < 1920 + 768, "{tag}: {lost} lost");
 }
 
-/// The renderer on its own device (not the engine's: no pause hold, "the renderer's output is
-/// not on the engine"), the player paused 3 s and resumed, with Kodi's own restart and with a
+/// The renderer on its own device that does not pause (no pause hold: one that pauses holds its
+/// own output, below), the player paused 3 s and resumed, with Kodi's own restart and with a
 /// timed one. The renderer reads on through the pause and plays out all that was released, its
 /// lead with it. The release clock went on at the real-time rate from where the player's
 /// content stopped, so the lead (released ahead of what the renderer has read) never came back:
@@ -296,7 +296,7 @@ fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
         rig.start_core_env(&[("YSE_CORE_RELEASE_TRACE", &trace)]);
         let page = rig.page.display().to_string();
         let start = rig.start_file().display().to_string();
-        let mut stub = rig.stub_spawn("r", &["--lead-ms", "40", "--declared-ms", "60", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512"]);
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "40", "--declared-ms", "60", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512", "--no-pause"]);
         wait_for(&rig, "core.log", "renderer attached", 5);
         let args = [PCM, &["--seconds", "6", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--late-ms", "140"]].concat();
         let (out, _log) = rig.client_go_after("c", &args, &[], &|| {});
@@ -312,7 +312,7 @@ fn a_renderer_on_its_own_device_has_its_lead_again_after_a_resume() {
         let played = Played::new(&rig.output());
         eprintln!("{tag}: the renderer's cuts {cuts:?}; holes {:?}", content_holes(&played));
         assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once");
-        assert!(core.contains("the renderer's output is not on the engine (its own device)"), "{tag}: {core}");
+        assert!(core.contains("the renderer does not pause"), "{tag}: {core}");
         let stop: f64 = text.lines().find_map(|l| l.strip_prefix("# clockstop ").and_then(|v| v.trim().parse().ok())).unwrap();
         let rels: Vec<(f64, f64, f64)> = rig
             .read("release.trace")
@@ -897,16 +897,15 @@ fn a_seek_in_the_hold_leaves_an_output_paced_renderer_its_release_lead() {
     assert!(seg1 > 48000, "{tag}: {seg1} frames heard after the seek:\n{stubl}\n{core}");
 }
 
-/// OPEN (12-07): the pause hold with the renderer's output on its own device (S/PDIF on the
-/// box, Olivier's): the renderer would hold its own output (freeze, snd_pcm_pause at the PAUSE,
-/// go on at the RESUME's instant), the engine the player's content in the ring and the timed
-/// un-pause's instant. Tried in yse on 12-07 with the stand-in pausing its own device: the hold
-/// taken, the release timed, but the stand-in's paced reads starved after the resume and the
-/// content came back 34.5 ms early with frames lost; the engine side was taken out again.
-/// Today: no hold there, the renderer starts over with its lead at the resume (the box 12-07:
-/// the clock stepped +134.7 ms TrueHD, +52.6 ms E-AC-3 after the un-pause). The criteria:
+/// The renderer on its own device (S/PDIF on the box, Olivier's) that pauses: the pause hold is
+/// the renderer's own, as binaurald's (`audio/run.rs vs_frozen`): it freezes and pauses its
+/// output at the PAUSE and goes on at the RESUME's instant, as long after it as it paused after
+/// the stop. Kodi's un-pause (timed) and its caching restart: the sound stops at the clock's
+/// stop and goes on from the paused sample where the clock reads its stop, every frame once,
+/// the content where it stood on the clock. Before, no hold was taken there: the renderer
+/// started over at the resume with its lead (the box 12-07: the clock stepped +134.7 ms
+/// TrueHD, +52.6 ms E-AC-3 after the un-pause)
 #[test]
-#[ignore = "open: the pause hold with the renderer on its own device (see the note)"]
 fn a_renderer_on_its_own_device_holds_the_pause_and_goes_on_from_the_paused_sample() {
     for (tag, script) in [("vs_own_hold_t", "1.5:stopt:600"), ("vs_own_hold", "1.5:stop:600")] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
@@ -922,6 +921,7 @@ fn a_renderer_on_its_own_device_holds_the_pause_and_goes_on_from_the_paused_samp
         let core = rig.read("core.log");
         rig.stop();
         assert!(out.status.success(), "{tag}");
+        assert!(core.contains("the renderer's output is on its own device: the renderer holds it"), "{tag}: {core}");
         let p = stub_pauses(&rig);
         assert_eq!(p.iter().map(|x| (x.0.as_str(), x.2)).collect::<Vec<_>>(), vec![("paused", 0), ("resumed", 0)], "{tag}: the renderer froze once and went on");
         let played = Played::new(&rig.output());
@@ -929,9 +929,18 @@ fn a_renderer_on_its_own_device_holds_the_pause_and_goes_on_from_the_paused_samp
         let (t_stop, t_restart) = clock.stops[0];
         let (heard, told) = pcm_heard(&played, &log, 0);
         let h = assess(&heard, &clock, &told, 48000.0);
-        let (n, _, worst) = time_errors(&played, &log, |t| t as f64 > t_restart + 50e6);
+        // the told delay's error after the restart against the same before the stop: what the
+        // hold changed in it (the stand-in on its own device tells its mapping without its
+        // device's FIFO, 16 frames here, before and after alike: not the hold's)
+        let mean = |from: f64, to: f64| {
+            let v = told_errs(&played, &log, |t| (t as f64) > from && (t as f64) < to);
+            (v.len(), v.iter().sum::<f64>() / v.len().max(1) as f64, v.iter().cloned().fold(f64::MIN, f64::max) - v.iter().cloned().fold(f64::MAX, f64::min))
+        };
+        // (before: frames written then play before the stop, the player's queue, 200 ms, ahead)
+        let (nb, before, spread_b) = mean(t_stop - 0.7e9, t_stop - 0.3e9);
+        let (n, after, spread_a) = mean(t_restart + 50e6, t_restart + 1.2e9);
         eprintln!(
-            "{tag}: sound until {:.2} ms after the stop, back {:+.2} ms from the restart; content moved {:+.3} ms; told after the restart {n} samples worst {worst:.2} frames; renderer paused {:.2} ms after the stop, resumed {:.2} ms after the restart",
+            "{tag}: sound until {:.2} ms after the stop, back {:+.2} ms from the restart; content moved {:+.3} ms; told error before the stop {before:.2} frames ({nb}, spread {spread_b:.2}), after the restart {after:.2} ({n}, spread {spread_a:.2}); renderer paused {:.2} ms after the stop, resumed {:.2} ms after the restart",
             h.tail_ms,
             h.back_ms,
             h.moved_ms,
@@ -941,6 +950,24 @@ fn a_renderer_on_its_own_device_holds_the_pause_and_goes_on_from_the_paused_samp
         assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once");
         assert!(h.tail_ms < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", h.tail_ms);
         assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock\n{core}", h.moved_ms);
-        assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2} frames");
+        assert!(nb > 5 && n > 10 && (after - before).abs() < RENDER_EXACT_FRAMES && spread_a < 2.0 * RENDER_EXACT_FRAMES, "{tag}: the told delay moved by the hold: before {before:.2}, after {after:.2} frames (spread {spread_a:.2})");
     }
+}
+
+/// every told delay's error against when its frame was heard, frames (`time_errors`' each)
+fn told_errs(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> Vec<f64> {
+    let mut v = Vec::new();
+    for s in &log.samples {
+        if !keep(s.t1) {
+            continue;
+        }
+        let Some(g) = p.global_of_after(s.seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
+        let Some(t) = p.time_of(g) else { continue };
+        let rate = log.opens[s.open].0 as f64;
+        if (s.t2 - s.t1) as f64 * rate / 1e9 > 1.0 {
+            continue;
+        }
+        v.push(s.delay as f64 - (t - (s.t1 as f64 + s.t2 as f64) / 2.0) * rate / 1e9);
+    }
+    v
 }

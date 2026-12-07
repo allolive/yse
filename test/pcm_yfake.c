@@ -14,6 +14,9 @@
  *   start <inst> <t_start_ns>
  *   under <inst> <first frame> <frames>      (nothing written there: silence fill)
  *   stop <inst> frames <n> underrun <u>
+ *   pause <inst> <frame> <t_ns> / resume <inst> <t_ns>  (snd_pcm_pause: the DMA stands at
+ *                                            that frame from t_ns until the resume, its
+ *                                            frames after it that much later)
  * That is the tests' independent reference: when each frame left, and what it
  * was, without any figure of the engine's.
  */
@@ -42,7 +45,8 @@ struct fake {
 	uint64_t priv_frames;
 	_Atomic uint64_t valid_end; /* end of the last write (absolute) */
 	uint64_t appl_last, appl_abs;
-	_Atomic uint64_t t_start;   /* 0 until started */
+	_Atomic uint64_t t_start;   /* 0 until started; moved on by each pause's length */
+	_Atomic uint64_t paused_at; /* snd_pcm_pause(1)'s instant, 0 while it plays */
 	_Atomic int running;
 	uint64_t out;               /* frames written to the sink */
 	uint64_t underrun;
@@ -65,6 +69,9 @@ static uint64_t now_raw(void)
 static uint64_t consumed_at(struct fake *f, uint64_t t)
 {
 	uint64_t t0 = atomic_load(&f->t_start);
+	uint64_t p = atomic_load(&f->paused_at);
+	if (p && t > p)
+		t = p; /* paused: the DMA stands where it was */
 	if (!t0 || t <= t0)
 		return 0;
 	return (uint64_t)((double)(t - t0) * f->io.rate * (1.0 + f->ppm * 1e-6) / 1e9);
@@ -351,8 +358,29 @@ static int fk_set_chmap(snd_pcm_ioplug_t *io, const snd_pcm_chmap_t *map)
 	return 0;
 }
 
+/* snd_pcm_pause: the DMA stands where it is, what was written kept, and goes on from there */
+static int fk_pause(snd_pcm_ioplug_t *io, int enable)
+{
+	struct fake *f = io->private_data;
+	uint64_t t = now_raw();
+	if (enable && !atomic_load(&f->paused_at)) {
+		uint64_t k = consumed_at(f, t);
+		atomic_store(&f->paused_at, t);
+		fprintf(f->meta, "pause %d %llu %llu\n", f->inst, (unsigned long long)k, (unsigned long long)t);
+		fflush(f->meta);
+	} else if (!enable && atomic_load(&f->paused_at)) {
+		uint64_t p = atomic_load(&f->paused_at);
+		atomic_store(&f->t_start, atomic_load(&f->t_start) + (t - p));
+		atomic_store(&f->paused_at, 0);
+		fprintf(f->meta, "resume %d %llu\n", f->inst, (unsigned long long)t);
+		fflush(f->meta);
+	}
+	return 0;
+}
+
 static const snd_pcm_ioplug_callback_t fk_cb = {
 	.start = fk_start,
+	.pause = fk_pause,
 	.stop = fk_stop,
 	.pointer = fk_pointer,
 	.transfer = fk_transfer,

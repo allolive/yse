@@ -985,12 +985,17 @@ impl Engine {
                 self.trim.reanchor();
             }
             let d = ro.displacement_ns();
-            ro.speed.set_applied(ro.rate_applied());
+            // (what the renderer applies less the repay's part: the law's own, from which it
+            // reads the output clock's drift)
+            ro.speed.set_applied(ro.rate_applied() - ro.owed_rate);
             if by_trim {
                 c.landing.sample_measured(&mut self.delta, now, &p, self.trim.as_mut(), d);
             } else {
                 c.landing.sample_measured(&mut self.delta, now, &p, &mut ro.speed, d);
-                ro.ask_rate(ro.speed.ask);
+                let law = ro.speed.ask;
+                let extra = ro.owed_ask(now, law);
+                ro.owed_rate = extra;
+                ro.ask_rate(law + extra);
             }
         }
         // a GEN or FLUSH latch's second half: once the renderer took the cut,

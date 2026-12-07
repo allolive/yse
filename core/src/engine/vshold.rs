@@ -265,18 +265,23 @@ impl Engine {
             log!("the clock stopped: the renderer does not pause (no YSE_RFLAG_PAUSES): no pause hold on the renderer route");
             return;
         }
+        // The renderer's output on its own device (not the engine's: S/PDIF, the box's
+        // headphones): the renderer holds it itself, pausing its device at the PAUSE and going
+        // on at the RESUME's instant (as long after it as it paused after the stop). Before, no
+        // hold was taken there: the renderer played out what it held and started over at the
+        // resume with its lead, the sound late on the clock by it (the box 12-07: the clock
+        // stepped +134.7 ms TrueHD, +52.6 ms E-AC-3 after the un-pause)
         let outs = self.vs_outs();
         if outs.is_empty() {
-            log!("the clock stopped: the renderer's output is not on the engine (its own device): no pause hold on the renderer route");
-            return;
+            log!("the clock stopped: the renderer's output is on its own device: the renderer holds it");
         }
         let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
         // the output frame at the driver point at the stop: its timeline, running,
         // before the hold (published up to a holder tick after the stop: its line
         // taken back to it, which `x_at` does not do)
-        let k_stop = self
-            .streams
-            .get(&outs[0].0)
+        let k_stop = outs
+            .first()
+            .and_then(|o| self.streams.get(&o.0))
             .and_then(|c| crate::timeline::Snapshot::read(unsafe { &*c.st }))
             .filter(|t| t.running && t.ns_per_frame > 0.0)
             .map(|t| KStop { k: t.c_e as f64 - (t.e as f64 - (t.x0 as f64 + (t_stop as f64 - t.t0_ns as f64) / t.ns_per_frame)), x0: t.x0, t0: t.t0_ns, generation: t.generation });
@@ -541,7 +546,11 @@ impl Engine {
         }
         let h = self.vs.as_ref().unwrap();
         let outs: Vec<usize> = h.outs.iter().filter(|&&(s, id)| self.streams.get(&s).is_some_and(|c| c.id == id && c.vs_soft)).map(|p| p.0).collect();
-        outs.first()?;
+        // (none held on the engine: the renderer's output on its own device, which goes on at
+        // the instant answered)
+        if outs.is_empty() && !h.outs.is_empty() {
+            return None;
+        }
         for &s in &outs {
             let be = self.streams[&s].out.as_ref()?.be;
             if unsafe { (*be).hold_done.load(Ordering::Acquire) != (*be).hold_seq.load(Ordering::Acquire) } {
@@ -727,7 +736,7 @@ impl Engine {
         if let Some(c) = corr
             && c.abs() > 100_000.0
         {
-            log!("renderer route: the release took effect {:+.2} ms from where it was asked: the ring's timing moves with it", c / 1e6);
+            log!("renderer route: the release took effect {:+.2} ms from where it was asked: the ring's timing moves with it{}", c / 1e6, if c > 0.0 { ", owed back at 500 ppm" } else { "" });
         }
         // measured again until the stop's frame plays (`VsPlace`)
         let place = (!late)
@@ -739,6 +748,10 @@ impl Engine {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()) {
                 if let Some(c) = corr {
                     ro.shift_timing(c);
+                    // placed late (a late tick): owed back at once, faster, never left
+                    if c > 0.0 {
+                        ro.owe(c, now);
+                    }
                 }
                 ro.open_mapping();
             }

@@ -209,7 +209,10 @@ fn a_timed_start_on_the_renderer_route_plays_the_first_frame_at_the_instant_answ
         let s = check(tag, &rig, &log, &text, err, 1);
         let core = rig.read("core.log");
         let off = (s.first - (s.at + s.offset)) / 1e6;
-        eprintln!("{tag}: first frame {off:+.3} ms from at_ns; lost {}, twice {}; told {} samples worst {:.2} frames", s.lost, s.twice, s.told_n, s.told_worst);
+        // how long the answer took (the request to the answer, the player's clock stopped)
+        let asked: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "asked").nth(1)?.parse().ok()).unwrap();
+        let answered: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "answered").nth(1)?.parse().ok()).unwrap();
+        eprintln!("{tag}: first frame {off:+.3} ms from at_ns; lost {}, twice {}; told {} samples worst {:.2} frames; answered {:.1} ms after the request", s.lost, s.twice, s.told_n, s.told_worst, (answered - asked) / 1e6);
         assert!(core.contains("timed start 1: a start"), "{tag}: {core}");
         assert!(!s.err.contains("DEFECT") && !core.contains("DEFECT"), "{tag}: {}\n{core}", s.err);
         assert!(off.abs() < 0.5, "{tag}: the first frame {off:+.3} ms from the instant answered\n{core}");
