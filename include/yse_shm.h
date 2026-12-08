@@ -713,7 +713,16 @@ struct yse_render {
 	 * YSE_RELANDS later only once the renderer's reads (r) are past its mark: the core
 	 * waits for that before a live re-land. See PROTO5.md for the reading rules */
 	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
-	uint32_t _r5;
+	/* Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
+	 * frames the cut moved the release on by (cut_to less the release before it), for a
+	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS) on a PCM ring; 0: the
+	 * core keeps no latency across it (the renderer starts over, its latency measured again).
+	 * Such a renderer plays silence in place of everything it held of before the cut, at the
+	 * same depth, then what it had not read of the release before it (cut_to - skip - r, its
+	 * read position before the cut: also silence), and reads on from cut_to: frame cut_to is
+	 * heard where the frame released first after the cut would have been, and its mapping's
+	 * offset (t_k - k npf) moves by -skip npf, which the core takes into its fit at once */
+	YSE_ATOMIC(uint32_t) cut_skip;
 	struct yse_reland reland[YSE_RELANDS];
 };
 
@@ -782,6 +791,8 @@ enum yse_rmsg_type {
 /* yse_rmsg.flags */
 #define YSE_RFLAG_PAUSES 1u /* HELLO, SET: the renderer takes PAUSE and RESUME */
 #define YSE_RFLAG_CUT 2u    /* RESUME: ended by a cut */
+#define YSE_RFLAG_KEEPS 4u  /* HELLO, SET: the renderer keeps its latency across a cut on a PCM ring (yse_render.cut_skip) */
+#define YSE_CUT_SKIP_SAID 0x80000000u
 
 struct yse_rmsg {
 	uint32_t type;

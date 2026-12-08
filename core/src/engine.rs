@@ -2702,6 +2702,7 @@ impl Engine {
         let mut takers = [0usize; crate::shm::MAX_STREAMS];
         let mut n = 0;
         let mut on_renderer = 0;
+        let mut kept = 0;
         for (&s, c) in self.streams.iter_mut() {
             if c.role != role::PLAYER || n == takers.len() {
                 continue;
@@ -2720,6 +2721,7 @@ impl Engine {
             // nothing more (`Pump::precut`)
             if Self::spot_precut(s, c) {
                 on_renderer += 1;
+                kept += c.rout.as_ref().is_some_and(|r| r.kept_cut) as usize;
                 continue;
             }
             // where a frame written now goes: the timeline (e less the driver point), the
@@ -2747,6 +2749,11 @@ impl Engine {
             return;
         }
         let w = SpotWait { seq, since: now, offset, direct_ready: ready, takers, n };
+        if on_renderer > 0 && kept == on_renderer {
+            log!("timed start {seq}: a start on the renderer route: cut there, the renderer keeping its latency: answered once the cut's hold is in place");
+            self.spot_wait = Some(w);
+            return;
+        }
         if on_renderer > 0 {
             log!("timed start {seq}: a start on the renderer route: cut there, answered once the renderer's latency is measured again");
             self.spot_wait = Some(w);
@@ -2779,7 +2786,16 @@ impl Engine {
             pump.stats.cuts += 1;
             pump.pending_fill = Some((pump.latch_done, Latch { kind: latch::FLUSH, generation: pump.generation, wpos: pump.rd, hide: h, insert: h, ..Default::default() }));
             pump.precut = true;
-            log!("stream {s}: the timed start's cut at client frame {}: the renderer starts over", pump.rd);
+            // a seek's hold still waiting for its content (a renderer keeping its latency: fed
+            // silence while Kodi caches) gives way to the timed start's own, made after this cut
+            if ro.hold.is_some_and(|h| !h.spot) {
+                ro.hold = None;
+            }
+            if ro.kept_cut {
+                log!("stream {s}: the timed start's cut at client frame {}: the renderer keeps its latency", pump.rd);
+            } else {
+                log!("stream {s}: the timed start's cut at client frame {}: the renderer starts over", pump.rd);
+            }
         }
         pump.spot_answered = false;
         true
@@ -2798,7 +2814,7 @@ impl Engine {
             if !pump.precut {
                 continue;
             }
-            match (ro.hold, ro.landing_off().filter(|_| !ro.cut_pending)) {
+            match (ro.hold, ro.landing_off().filter(|_| !ro.cut_blocks())) {
                 // the next frame written to the ring is heard at off + k npf
                 (Some(h), Some(off)) if h.spot => {
                     let heard = (off + ro.core_w as f64 * ro.npf).max(now as f64) as u64;

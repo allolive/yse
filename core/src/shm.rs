@@ -682,7 +682,12 @@ pub mod rflag {
     pub const PAUSES: u32 = 1;
     /// RESUME: the hold ended by a cut, what was held never plays
     pub const CUT: u32 = 2;
+    /// HELLO, SET: the renderer keeps its latency across a cut on a PCM ring (`Render::cut_skip`)
+    pub const KEEPS: u32 = 4;
 }
+
+/// `Render::cut_skip`: said (the core keeps the renderer's latency across this cut)
+pub const CUT_SKIP_SAID: u32 = 0x8000_0000;
 
 #[repr(C)]
 pub struct Render {
@@ -720,7 +725,9 @@ pub struct Render {
     pub rate_applied_ppb: AtomicI64,
     /// proto 5: the newest re-land record (yse_shm.h), written after the record (release)
     pub reland_seq: AtomicU32,
-    pub _r5: u32,
+    /// with each cut, before cut_seq: `CUT_SKIP_SAID` | the frames it moved the release on by,
+    /// for a renderer keeping its latency across it (yse_shm.h); 0: none kept
+    pub cut_skip: AtomicU32,
     pub reland: [Reland; RELANDS],
 }
 

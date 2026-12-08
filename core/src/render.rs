@@ -152,6 +152,8 @@ pub struct Renderer {
     /// it takes PAUSE and RESUME (HELLO's rflag::PAUSES): the renderer route's
     /// pause hold is made for it only
     pub pauses: bool,
+    /// it keeps its latency across a cut on a PCM ring (HELLO's rflag::KEEPS, `Render::cut_skip`)
+    pub keeps: bool,
     /// the proto its HELLO said (PROTO_RENDERER_MIN..=PROTO): its messages and rings carry it
     pub proto: u32,
     file: Option<crate::shm::Map>,
@@ -172,7 +174,7 @@ impl Renderer {
             },
             None => None,
         };
-        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, proto: PROTO, file };
+        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, keeps: false, proto: PROTO, file };
         r.publish_file(0);
         Ok(r)
     }
@@ -229,6 +231,7 @@ impl Renderer {
                         self.lead_ns = m.lead_ns.max(0);
                         self.declared_ns = m.declared_ns.max(0);
                         self.pauses = m.flags & rflag::PAUSES != 0;
+                        self.keeps = m.flags & rflag::KEEPS != 0;
                         self.attached = true;
                         self.publish_file(self.codecs);
                         log!(
@@ -240,6 +243,9 @@ impl Renderer {
                             self.declared_ns as f64 / 1e6,
                             if self.pauses { ", it pauses" } else { ", no pause hold" }
                         );
+                        if self.keeps {
+                            log!("renderer: it keeps its latency across a cut on a PCM ring: a seek's start answered at once, its fit kept");
+                        }
                         ev.push(if was { Event::Changed } else { Event::Attached });
                         // the user's lip-sync change: a SET, attached, its offset moved. Nothing
                         // else re-lands (a HELLO, a renderer back after it was lost: the offset
@@ -289,6 +295,7 @@ impl Renderer {
         self.lost = false;
         self.codecs = 0;
         self.pauses = false;
+        self.keeps = false;
         self.publish_file(0);
     }
 
@@ -530,6 +537,12 @@ pub struct RenderOut {
     cut_seq: u32,
     /// a cut not yet taken by the renderer
     pub cut_pending: bool,
+    /// its renderer keeps its latency across a cut (rflag::KEEPS, a PCM ring): set by the
+    /// engine each tick from the renderer's HELLO
+    pub keeps: bool,
+    /// the cut pending is one the renderer keeps its latency across (`commit`): its fit was
+    /// moved by the cut's skip and stands; only its mappings wait for the renderer to take it
+    pub kept_cut: bool,
     /// its renderer was lost: what is released counts as read (the player's
     /// frames go on at the output clock, nobody hears them)
     pub orphan: bool,
@@ -812,6 +825,8 @@ impl RenderOut {
             iec: fmt.iec,
             cut_seq: 0,
             cut_pending: false,
+            keeps: false,
+            kept_cut: false,
             orphan: false,
             hold: None,
             hold_diag: None,
@@ -957,11 +972,11 @@ impl RenderOut {
     /// and whether that runs (a renderer that read nothing yet stands)
     pub fn told_at(&self, t: u64) -> (f64, bool) {
         if let (Some(f), Some(x)) = (self.fit, self.heard_at(t))
-            && !self.cut_pending
+            && !self.cut_blocks()
         {
             return (x, f.running);
         }
-        if let Some(f) = self.declared_fit.filter(|_| !self.cut_pending) {
+        if let Some(f) = self.declared_fit.filter(|_| !self.cut_blocks()) {
             return ((t as f64 - f.off_at(t as f64) + self.repaid_at(t as f64)) / self.npf, true);
         }
         (self.read_pos() as f64 - self.declared as f64, false)
@@ -1037,6 +1052,7 @@ impl RenderOut {
         h.r.store(h.r.load(Ordering::Acquire).max(to), Ordering::Release);
         h.cut_ack.store(self.cut_seq, Ordering::Release);
         self.cut_pending = false;
+        self.kept_cut = false;
         self.samples.clear();
         self.merged = 0;
         self.fit = None;
@@ -1087,6 +1103,11 @@ impl RenderOut {
             }
             // the renderer took the cut: a mapping published after it counts
             self.cut_pending = false;
+            self.last_t_k = t_k;
+            // one it kept its latency across: the fit, moved by the cut's skip, stands
+            if std::mem::take(&mut self.kept_cut) {
+                return;
+            }
             self.samples.clear();
             self.merged = 0;
             self.fit_epoch += 1;
@@ -1603,6 +1624,45 @@ impl RenderOut {
         self.shift_timing(shift);
     }
 
+    /// The renderer's content `n` frames on from where its mapping placed it, heard where it
+    /// was (a cut it keeps its latency across: `commit`): every offset of the fit (t_k - k npf)
+    /// moved by -n npf, the times as they were
+    fn shift_frames(&mut self, n: u64) {
+        let d = -(n as f64) * self.npf;
+        for x in self.samples.iter_mut() {
+            x.1 += d;
+        }
+        // (its frame's estimates are of a frame before the cut)
+        self.same_k = None;
+        if let Some(f) = self.fit.as_mut() {
+            f.off += d;
+        }
+        for x in self.decl.iter_mut() {
+            x.1 += d;
+        }
+        if let Some(f) = self.declared_fit.as_mut() {
+            f.off += d;
+        }
+        self.decl_r = None;
+        self.last_running_off = self.last_running_off.map(|o| o + d);
+        self.settled_off = self.settled_off.map(|o| o + d);
+        // the shift is the cut's, not a displacement of the audio
+        if let Some((_, o)) = self.meter.as_mut() {
+            *o += d;
+        }
+    }
+
+    /// a bitstream ring (IEC 61937)
+    pub fn is_iec(&self) -> bool {
+        self.iec
+    }
+
+    /// A cut the renderer has not taken holds what reads its timing: unless it is one the
+    /// renderer keeps its latency across (`kept_cut`: the fit stands, moved by the cut's skip)
+    pub fn cut_blocks(&self) -> bool {
+        self.cut_pending && !self.kept_cut
+    }
+
     /// The renderer's timing moved by `shift` ns: the release clock, the
     /// mapping's samples and fit, what a held switch lands on, what it holds
     /// as measured (`unpause`; and the release's placement measured after
@@ -1827,11 +1887,32 @@ impl crate::pump::Output for RenderOut {
             self.cut_seq = self.cut_seq.wrapping_add(1);
             // the header through its pointer: it lives as long as the mapping, not a borrow of self
             let h = unsafe { &*self.hdr };
+            // a renderer that keeps its latency across the cut (a PCM ring): the release goes on
+            // from the cut as it went (its clock moved on by the frames the cut skips), and the
+            // renderer plays silence at the depth it held, so its fit moves by the skip and
+            // stands: nothing measured again, a start answered at once
+            let skip = f.saturating_sub(self.rel);
+            let keep = self.keeps && self.clock.is_some() && self.fit.is_some() && self.settled_off.is_some() && skip < crate::shm::CUT_SKIP_SAID as u64;
+            h.cut_skip.store(if keep { crate::shm::CUT_SKIP_SAID | skip as u32 } else { 0 }, Ordering::Relaxed);
             h.cut_to.store(f, Ordering::Relaxed);
             h.cut_seq.store(self.cut_seq, Ordering::Release);
             // kept for the DEFECT a cut the renderer left untaken says (`cutlog`)
             crate::cutlog::note(crate::cutlog::To::Ring, self.hdr as *const u8, self.cut_seq, f, self.core_w, 0);
             self.cut_pending = true;
+            if keep {
+                self.kept_cut = true;
+                self.shift_frames(skip);
+                if let Some((t, c)) = self.clock {
+                    self.clock = Some((t, c + skip as f64));
+                }
+                self.lead_to = self.lead_to.map(|l| l + skip);
+                self.rel = f;
+                h.rel.store(self.rel, Ordering::Release);
+                crate::yse_log!("renderer route: a cut at ring frame {f} kept by the renderer: the release on by {skip} frames, its fit moved by {:.3} ms and kept", skip as f64 * self.npf / 1e6);
+                self.h().w.store(self.core_w, Ordering::Release);
+                return;
+            }
+            self.kept_cut = false;
             self.fit = None;
             self.samples.clear();
             self.merged = 0;
@@ -1876,7 +1957,7 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
         return;
     }
     let (x, running) = match (ro.fit, ro.heard_at(now)) {
-        (Some(f), Some(x)) if !ro.cut_pending => (x, f.running),
+        (Some(f), Some(x)) if !ro.cut_blocks() => (x, f.running),
         // its renderer lost and no mapping kept: behind what is released, at
         // the release clock (nobody reads; the player goes on at the output's pace)
         _ if ro.orphan => (ro.rel as f64 - ro.declared as f64, true),

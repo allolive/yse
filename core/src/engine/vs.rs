@@ -736,6 +736,11 @@ impl Engine {
         let page = self.last_page;
         // no renderer to take a cut (detached, or lost): the core takes it
         let renderer_gone = self.renderer.as_ref().is_none_or(|r| !r.attached || r.lost);
+        // a renderer that keeps its latency across a cut, on a PCM ring (`RenderOut::commit`)
+        let keeps = self.renderer.as_ref().is_some_and(|r| r.keeps) && !renderer_gone;
+        if let Some(ro) = self.streams.get_mut(&s).and_then(|c| c.rout.as_mut()) {
+            ro.keeps = keeps && !ro.is_iec();
+        }
         if renderer_gone
             && let Some(ro) = self.streams.get_mut(&s).and_then(|c| c.rout.as_mut())
             && ro.cut_pending
@@ -813,9 +818,11 @@ impl Engine {
         }
         // (a timed start's hold lands once it was answered and the player's first frame is
         // there: until then its promise is the instant answered, silence fed meanwhile)
+        // (a renderer keeping its latency across the cut: its hold, fed silence at the release
+        // clock while Kodi caches, lands once the player's first frame is there)
         if let Some(h) = ro.hold
-            && (!h.spot || (pump.spot_answered && inp.wpos() > h.c_sw))
-            && let Some(off) = ro.landing_off().filter(|_| !ro.cut_pending)
+            && (if h.spot { pump.spot_answered && inp.wpos() > h.c_sw } else { !ro.keeps || inp.wpos() > h.c_sw })
+            && let Some(off) = ro.landing_off().filter(|_| !ro.cut_blocks())
         {
             // measured: ring frame k is heard at off + k npf, so the next one
             // written must be the client frame told for that instant: the
@@ -1000,7 +1007,7 @@ impl Engine {
         }
         // a GEN or FLUSH latch's second half: once the renderer took the cut,
         // real frames make up the floor (2 ms) if its latency does not
-        if pump.pending_fill.is_some() && !ro.cut_pending {
+        if pump.pending_fill.is_some() && !ro.cut_blocks() {
             let ahead = match ro.heard_at(now) {
                 Some(x) => (ro.core_w as f64 - x).max(0.0),
                 None => ro.core_w as f64 - ro.told_at(now).0,
@@ -1019,10 +1026,19 @@ impl Engine {
             // inserted), a promise; the renderer is fed silence and the
             // content lands on the promise once measured, as at On, so every
             // delay told after the seek is when that frame is heard
-            if seek && !renderer_gone && ro.hold.is_none() && ro.settled_off.is_none() && pump.pending_fill.is_none() {
+            // (a renderer that keeps its latency across the cut: its fit stands, and the hold
+            // feeds it silence at the release clock until the content is there, so it never runs
+            // dry and starts over while Kodi caches; it lands at once on the fit kept)
+            // (Kodi's flush is a prepare, a GEN: for such a renderer its cut is the seek's too)
+            let kept = ro.keeps && ro.settled_off.is_some();
+            if (seek || kept) && !renderer_gone && ro.hold.is_none() && (ro.settled_off.is_none() || pump.precut || kept) && pump.pending_fill.is_none() {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
                 ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut });
-                if pump.precut {
+                if kept && pump.precut {
+                    log!("stream {s}: on the renderer, a timed start: the renderer keeps its latency, fed silence until the first frame, on the instant answered");
+                } else if kept {
+                    log!("stream {s}: on the renderer, a seek: the renderer keeps its latency, fed silence until the content is there");
+                } else if pump.precut {
                     log!("stream {s}: on the renderer, a timed start: held until the renderer's latency is measured again, then on the instant answered");
                 } else {
                     log!("stream {s}: on the renderer, a seek: held on its promise until the renderer's latency is measured again");

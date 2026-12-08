@@ -14,7 +14,14 @@
  *                   [--linger-ms N] [--quit-after-ms N]
  *                   [--no-pause] [--follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
- *                   [--pointer-at-pause]
+ *                   [--pointer-at-pause] [--keeps]
+ *
+ * --keeps: it keeps its latency across a cut on a PCM ring (its HELLO says
+ * YSE_RFLAG_KEEPS): at a cut the core says (cut_skip) its output plays on, the
+ * frames the core had released and it had not read played as silence, and it
+ * reads on from cut_to, its mapping published again at its next read. (What
+ * its output held of before the cut still plays here, its timing unchanged:
+ * the renderer plays silence in its place, at the same depth.)
  *
  * --follow-rate: the rate the core asks (rate_ask_ppb) is played: what is
  * read goes out at 1 + rate, a content frame left out or said twice where
@@ -103,6 +110,8 @@ static long floor_seen;
  * taken back (snd_pcm_rewind) before the next and before a pause, as
  * the renderer's continuation; --buffer N: the output's buffer, frames */
 static int keep_out;
+/* --keeps */
+static int keeps;
 /* --log-maps: each mapping the capture path publishes said with its sequence and the instant
  * of the output delay it was made from */
 static int log_maps;
@@ -852,6 +861,31 @@ static void pass(struct ring *g)
 	if (cs != g->cut_ack) {
 		/* everything before cut_to goes, what the output holds too */
 		uint64_t to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
+		uint32_t skip = atomic_load_explicit(&h->cut_skip, memory_order_relaxed);
+		if (keeps && !h->iec && (skip & YSE_CUT_SKIP_SAID) && g->out && cap_b == 0 && !(paced_t > 0 && paced_b > 0)) {
+			/* its latency kept: what the core had released and it had not read is played
+			 * as silence, then what follows the cut; its output plays on */
+			uint64_t before = to - (skip & ~YSE_CUT_SKIP_SAID);
+			uint64_t u = before > g->r ? before - g->r : 0;
+			static uint8_t zs[1 << 16];
+			while (u > 0) {
+				uint64_t n = u * g->fb > sizeof(zs) ? sizeof(zs) / g->fb : u;
+				snd_pcm_sframes_t k = snd_pcm_writei(g->out, zs, n);
+				if (k <= 0)
+					break;
+				u -= k;
+			}
+			LOG("cut to %llu kept at %llu rel %llu: %llu frames unread as silence", (unsigned long long)to, (unsigned long long)now_raw(),
+			    (unsigned long long)atomic_load_explicit(&h->rel, memory_order_acquire), (unsigned long long)(before > g->r ? before - g->r : 0));
+			g->r = to;
+			atomic_store_explicit(&h->r, g->r, memory_order_release);
+			g->cut_ack = cs;
+			atomic_store_explicit(&h->cut_ack, cs, memory_order_release);
+			cs = g->cut_ack;
+		}
+	}
+	if (cs != g->cut_ack) {
+		uint64_t to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
 		/* --capture: as the renderer, the output plays on (its capture ends, its player
 		 * fades; it idles until the next capture); --keep-out: kept as it is */
 		if (g->out && !keep_out && (cap_b == 0 || cap_drop)) {
@@ -1150,6 +1184,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--block")) paced_b = atol(v);
 		else if (!strcmp(a, "--deepen")) deepen_frames = atol(v);
 		else if (!strcmp(a, "--keep-out")) keep_out = atoi(v);
+		else if (!strcmp(a, "--keeps")) keeps = atoi(v);
 		else if (!strcmp(a, "--tail")) tail_n = atol(v);
 		else if (!strcmp(a, "--tail-fresh")) tail_fresh = atoi(v);
 		else if (!strcmp(a, "--tail-due")) tail_due = atol(v);
@@ -1215,7 +1250,7 @@ int main(int argc, char **argv)
 		close(sock);
 		return 0;
 	}
-	struct yse_rmsg h = { .type = YSE_RMSG_HELLO, .proto = proto, .codecs = codecs, .flags = no_pause ? 0 : YSE_RFLAG_PAUSES,
+	struct yse_rmsg h = { .type = YSE_RMSG_HELLO, .proto = proto, .codecs = codecs, .flags = (no_pause ? 0 : YSE_RFLAG_PAUSES) | (keeps ? YSE_RFLAG_KEEPS : 0),
 			      .vs_offset_ns = (int64_t)(offset_ms * 1e6), .lead_ns = (int64_t)(lead_ms * 1e6),
 			      .declared_ns = (int64_t)(declared_ms * 1e6) };
 	send(sock, &h, sizeof(h), MSG_NOSIGNAL);

@@ -222,3 +222,50 @@ fn a_timed_start_on_the_renderer_route_plays_the_first_frame_at_the_instant_answ
         assert!(s.told_n > 20 && s.told_worst < 3.0, "{tag}: told {} samples, worst {:.2} frames", s.told_n, s.told_worst);
     }
 }
+
+/// The renderer route with a renderer that keeps its latency across a cut (`--keeps`, its HELLO's
+/// YSE_RFLAG_KEEPS; binaurald's, Olivier 2026-12-07): the core's cut at the request moves the
+/// release on by what it skips and its fit by as much, nothing measured again, and the start is
+/// answered at once (a tick or two: the cut's latch in the hold), not once the renderer's latency
+/// is measured again (22 to 24 ms here before). The first frame is heard at the instant answered
+/// to a frame, nothing told for the gap is dropped, every delay told from the answer on is when it
+/// is heard.
+#[test]
+fn a_timed_start_on_a_renderer_keeping_its_latency_is_answered_at_once() {
+    for (tag, kodi, script) in [("spot_keeps", "5", "1.0:spot:300"), ("spot_keeps_slow_kodi", "30", "1.0:spot:300"), ("spot_keeps_late_prepare", "5", "1.0:spotx:300")] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1"]);
+        wait_for(&rig, "core.log", "renderer attached", 5);
+        let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--spot-kodi-ms", kodi];
+        let (out, log) = rig.client("c", &args);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        let text = rig.read("c.client");
+        let _ = stub.kill();
+        rig.stop();
+        assert!(out.status.success(), "{tag}: {err}");
+        let s = check(tag, &rig, &log, &text, err, 1);
+        let core = rig.read("core.log");
+        let off = (s.first - (s.at + s.offset)) / 1e6;
+        let asked: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "asked").nth(1)?.parse().ok()).unwrap();
+        let answered: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "answered").nth(1)?.parse().ok()).unwrap();
+        let took = (answered - asked) / 1e6;
+        // the landing: frames told for the gap dropped (above 0) or silence first (below)
+        let landed: Option<i64> = core.lines().find(|l| l.contains("on the renderer, its latency measured: content from client frame")).and_then(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let i = w.iter().position(|x| *x == "frames")?;
+            let n: i64 = w[i - 1].parse().ok()?;
+            Some(if l.contains("told for the gap dropped") { n } else { -n })
+        });
+        eprintln!("{tag}: answered {took:.2} ms after the request; first frame {off:+.4} ms from at_ns; landed {landed:?}; lost {}, twice {}; told {} samples worst {:.2} frames", s.lost, s.twice, s.told_n, s.told_worst);
+        assert!(core.contains("kept by the renderer"), "{tag}: {core}");
+        assert!(!core.contains("answered once the renderer's latency is measured again") || !core.contains("timed start 1: a start on the renderer route"), "{tag}: {core}");
+        assert!(!s.err.contains("DEFECT") && !core.contains("DEFECT"), "{tag}: {}\n{core}", s.err);
+        assert!(took < 3.0, "{tag}: answered {took:.2} ms after the request");
+        assert!(off.abs() < 0.02, "{tag}: the first frame {off:+.4} ms from the instant answered\n{core}");
+        assert!(landed.is_some_and(|n| n <= 0), "{tag}: frames told for the gap dropped: {landed:?}\n{core}");
+        assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
+        assert!(s.told_n > 20 && s.told_worst < 3.0, "{tag}: told {} samples, worst {:.2} frames", s.told_n, s.told_worst);
+    }
+}
