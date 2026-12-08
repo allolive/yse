@@ -269,3 +269,68 @@ fn a_timed_start_on_a_renderer_keeping_its_latency_is_answered_at_once() {
         assert!(s.told_n > 20 && s.told_worst < 3.0, "{tag}: told {} samples, worst {:.2} frames", s.told_n, s.told_worst);
     }
 }
+
+/// Bitstreams on the renderer route with a renderer keeping its latency across a cut (E-AC-3 and
+/// MAT, the renderer decoding both: --codecs 0x1bc): the timed start answered at once (two core
+/// ticks, as for PCM), the new content's first burst out of the renderer at the instant answered
+/// (to a pause burst's repetition and the fake's pointer), every burst whole and in order.
+#[test]
+fn a_timed_start_of_a_bitstream_on_a_renderer_keeping_its_latency_is_answered_at_once() {
+    for (mode, fb, rep) in [("eac3", 4usize, 4u64), ("mat", 16, 4)] {
+        let tag = format!("spot_keeps_{mode}");
+        let Some(mut rig) = Rig::new(&tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--keeps", "1"]);
+        wait_for(&rig, "core.log", "renderer attached", 5);
+        let args = ["--device", "yse_hdmi", "--mode", mode, "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start];
+        let (out, _log) = rig.client("c", &args);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        let text = rig.read("c.client");
+        let _ = stub.kill();
+        rig.stop();
+        assert!(out.status.success(), "{tag}: {err}");
+        let core = rig.read("core.log");
+        let (_, at, _) = spot_log(&text).unwrap_or_else(|| panic!("{tag}: no answer: {text}\n{core}"));
+        let asked: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "asked").nth(1)?.parse().ok()).unwrap();
+        let answered: f64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "answered").nth(1)?.parse().ok()).unwrap();
+        let took = (answered - asked) / 1e6;
+        let (b, _) = bursts(&rig, fb, rep);
+        // bad bursts after the answer: the stand-in renderer's output plays on what it held of
+        // before the cut (a burst it had read part of, then its silence: not a renderer's, which
+        // decodes), the new content's are all after the answer
+        let bad = bad_bursts_after(&rig, fb, rep, answered);
+        let after: Vec<&(f64, u32)> = b.iter().filter(|x| x.0 > answered).collect();
+        let first = after.first().unwrap_or_else(|| panic!("{tag}: no burst after the answer"));
+        let off = (first.0 - at) / 1e6;
+        let jumps = after.windows(2).filter(|w| w[1].1 != w[0].1 + 1).count();
+        eprintln!("{tag}: answered {took:.2} ms after the request; the first burst after it (seq {}) {off:+.3} ms from at_ns; bad after it {bad}, jumps after {jumps}", first.1);
+        assert!(core.contains("kept by the renderer"), "{tag}: {core}");
+        assert!(!err.contains("DEFECT") && !core.contains("DEFECT"), "{tag}: {err}\n{core}");
+        assert!(took < 3.0, "{tag}: answered {took:.2} ms after the request");
+        assert_eq!(bad, 0, "{tag}");
+        assert_eq!(jumps, 0, "{tag}: the new content in order");
+        assert!(off.abs() < 0.5, "{tag}: the first burst {off:+.3} ms from the instant answered");
+    }
+}
+
+/// Bursts after `from` (raw ns) whose payload's CRC is wrong
+fn bad_bursts_after(rig: &Rig, fb: usize, rep: u64, from: f64) -> usize {
+    let mut bad = 0;
+    for i in &rig.output() {
+        let d = i.data();
+        let st = iec::check_structure(&d, fb, rep);
+        for (off, h) in &st.data {
+            let a = *off as usize * fb + 8;
+            let len = h.payload_bytes();
+            if a + len > d.len() || i.time_of(*off) <= from {
+                continue;
+            }
+            let p = &d[a..a + len];
+            if len < 8 || crc32(&p[..len - 4]) != u32::from_le_bytes([p[len - 4], p[len - 3], p[len - 2], p[len - 1]]) {
+                bad += 1;
+            }
+        }
+    }
+    bad
+}

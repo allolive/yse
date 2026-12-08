@@ -60,7 +60,7 @@ starts the holder and the core as systemd services.
   silence inserted or the player's next frames dropped after the ring's newest
   frame, 10 ms faded before, a record in the ring marking the frame; the
   player's delay does not move (the timeline's `hide_shift`). A renderer whose
-  HELLO says `YSE_RFLAG_KEEPS` keeps its latency across a cut on a PCM ring: the
+  HELLO says `YSE_RFLAG_KEEPS` keeps its latency across a cut, PCM or bitstream: the
   core moves its release on by what the cut skips (`cut_skip`) and its fit with
   it, feeds the renderer silence while the player caches, and answers a timed
   start at once instead of measuring the renderer again. The core writes which bitstreams the

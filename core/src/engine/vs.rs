@@ -736,10 +736,10 @@ impl Engine {
         let page = self.last_page;
         // no renderer to take a cut (detached, or lost): the core takes it
         let renderer_gone = self.renderer.as_ref().is_none_or(|r| !r.attached || r.lost);
-        // a renderer that keeps its latency across a cut, on a PCM ring (`RenderOut::commit`)
+        // a renderer that keeps its latency across a cut, PCM or bitstream (`RenderOut::commit`)
         let keeps = self.renderer.as_ref().is_some_and(|r| r.keeps) && !renderer_gone;
         if let Some(ro) = self.streams.get_mut(&s).and_then(|c| c.rout.as_mut()) {
-            ro.keeps = keeps && !ro.is_iec();
+            ro.keeps = keeps;
         }
         if renderer_gone
             && let Some(ro) = self.streams.get_mut(&s).and_then(|c| c.rout.as_mut())

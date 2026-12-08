@@ -682,7 +682,7 @@ pub mod rflag {
     pub const PAUSES: u32 = 1;
     /// RESUME: the hold ended by a cut, what was held never plays
     pub const CUT: u32 = 2;
-    /// HELLO, SET: the renderer keeps its latency across a cut on a PCM ring (`Render::cut_skip`)
+    /// HELLO, SET: the renderer keeps its latency across a cut, PCM or bitstream (`Render::cut_skip`)
     pub const KEEPS: u32 = 4;
 }
 

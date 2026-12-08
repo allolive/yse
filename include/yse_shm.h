@@ -715,7 +715,7 @@ struct yse_render {
 	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
 	/* Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
 	 * frames the cut moved the release on by (cut_to less the release before it), for a
-	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS) on a PCM ring; 0: the
+	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS), PCM or bitstream; 0: the
 	 * core keeps no latency across it (the renderer starts over, its latency measured again).
 	 * Such a renderer plays silence in place of everything it held of before the cut, at the
 	 * same depth, then what it had not read of the release before it (cut_to - skip - r, its
@@ -791,7 +791,7 @@ enum yse_rmsg_type {
 /* yse_rmsg.flags */
 #define YSE_RFLAG_PAUSES 1u /* HELLO, SET: the renderer takes PAUSE and RESUME */
 #define YSE_RFLAG_CUT 2u    /* RESUME: ended by a cut */
-#define YSE_RFLAG_KEEPS 4u  /* HELLO, SET: the renderer keeps its latency across a cut on a PCM ring (yse_render.cut_skip) */
+#define YSE_RFLAG_KEEPS 4u  /* HELLO, SET: the renderer keeps its latency across a cut, PCM or bitstream (yse_render.cut_skip) */
 #define YSE_CUT_SKIP_SAID 0x80000000u
 
 struct yse_rmsg {

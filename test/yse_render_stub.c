@@ -16,7 +16,7 @@
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
  *                   [--pointer-at-pause] [--keeps]
  *
- * --keeps: it keeps its latency across a cut on a PCM ring (its HELLO says
+ * --keeps: it keeps its latency across a cut, PCM or bitstream (its HELLO says
  * YSE_RFLAG_KEEPS): at a cut the core says (cut_skip) its output plays on, the
  * frames the core had released and it had not read played as silence, and it
  * reads on from cut_to, its mapping published again at its next read. (What
@@ -862,7 +862,7 @@ static void pass(struct ring *g)
 		/* everything before cut_to goes, what the output holds too */
 		uint64_t to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
 		uint32_t skip = atomic_load_explicit(&h->cut_skip, memory_order_relaxed);
-		if (keeps && !h->iec && (skip & YSE_CUT_SKIP_SAID) && g->out && cap_b == 0 && !(paced_t > 0 && paced_b > 0)) {
+		if (keeps && (skip & YSE_CUT_SKIP_SAID) && g->out && cap_b == 0 && !(paced_t > 0 && paced_b > 0)) {
 			/* its latency kept: what the core had released and it had not read is played
 			 * as silence, then what follows the cut; its output plays on */
 			uint64_t before = to - (skip & ~YSE_CUT_SKIP_SAID);

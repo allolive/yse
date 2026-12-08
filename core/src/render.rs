@@ -152,7 +152,7 @@ pub struct Renderer {
     /// it takes PAUSE and RESUME (HELLO's rflag::PAUSES): the renderer route's
     /// pause hold is made for it only
     pub pauses: bool,
-    /// it keeps its latency across a cut on a PCM ring (HELLO's rflag::KEEPS, `Render::cut_skip`)
+    /// it keeps its latency across a cut, PCM or bitstream (HELLO's rflag::KEEPS, `Render::cut_skip`)
     pub keeps: bool,
     /// the proto its HELLO said (PROTO_RENDERER_MIN..=PROTO): its messages and rings carry it
     pub proto: u32,
@@ -244,7 +244,7 @@ impl Renderer {
                             if self.pauses { ", it pauses" } else { ", no pause hold" }
                         );
                         if self.keeps {
-                            log!("renderer: it keeps its latency across a cut on a PCM ring: a seek's start answered at once, its fit kept");
+                            log!("renderer: it keeps its latency across a cut: a seek's start answered at once, its fit kept");
                         }
                         ev.push(if was { Event::Changed } else { Event::Attached });
                         // the user's lip-sync change: a SET, attached, its offset moved. Nothing
@@ -537,7 +537,7 @@ pub struct RenderOut {
     cut_seq: u32,
     /// a cut not yet taken by the renderer
     pub cut_pending: bool,
-    /// its renderer keeps its latency across a cut (rflag::KEEPS, a PCM ring): set by the
+    /// its renderer keeps its latency across a cut (rflag::KEEPS): set by the
     /// engine each tick from the renderer's HELLO
     pub keeps: bool,
     /// the cut pending is one the renderer keeps its latency across (`commit`): its fit was
@@ -1652,11 +1652,6 @@ impl RenderOut {
         }
     }
 
-    /// a bitstream ring (IEC 61937)
-    pub fn is_iec(&self) -> bool {
-        self.iec
-    }
-
     /// A cut the renderer has not taken holds what reads its timing: unless it is one the
     /// renderer keeps its latency across (`kept_cut`: the fit stands, moved by the cut's skip)
     pub fn cut_blocks(&self) -> bool {
@@ -1887,7 +1882,7 @@ impl crate::pump::Output for RenderOut {
             self.cut_seq = self.cut_seq.wrapping_add(1);
             // the header through its pointer: it lives as long as the mapping, not a borrow of self
             let h = unsafe { &*self.hdr };
-            // a renderer that keeps its latency across the cut (a PCM ring): the release goes on
+            // a renderer that keeps its latency across the cut (PCM or bitstream): the release goes on
             // from the cut as it went (its clock moved on by the frames the cut skips), and the
             // renderer plays silence at the depth it held, so its fit moves by the skip and
             // stands: nothing measured again, a start answered at once
