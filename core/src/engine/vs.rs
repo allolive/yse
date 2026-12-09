@@ -1062,10 +1062,16 @@ impl Engine {
                 }
             }
         }
-        if tl_owned {
+        // (the HDMI copy leading, engine/beside.rs `hdmi_leads`: it publishes the timeline from its
+        // own clock in this tick, outside the pause hold and the latency hold; never one of the
+        // renderer's first, which a player's delay read between the two would take)
+        let leads = c.beside.as_ref().is_some_and(|b| b.leads()) && ro.vs.is_none() && ro.hold.is_none();
+        if tl_owned && !leads {
             // SAFETY: `st` is the stream's page, mapped by its Ctx (`_map`) for as
             // long as the stream is in `streams`; the core is its timeline's only writer
             unsafe { render::publish_timeline(st, ro, now) };
+        }
+        if tl_owned {
             let g = unsafe { (*st).generation.load(Ordering::Acquire) };
             if unsafe { (*st).ack_gen.load(Ordering::Acquire) } != g && pump.generation == g && pump.pending_fill.is_none() && ro.generation == g {
                 unsafe { (*st).ack_gen.store(g, Ordering::Release) };

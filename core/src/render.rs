@@ -2074,6 +2074,17 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
     // (what the renderer has not read yet: what it read is resampled already)
     let unread = ro.core_w.saturating_sub(ro.read_pos()) + unsafe { (*st).wpos.load(Ordering::Acquire).saturating_sub(ro.c_e) };
     let x = x + ro.repay_ahead(unread as f64);
+    // SAFETY: the caller's contract on `st`, passed on unchanged
+    unsafe { publish_at(st, ro, now, x, running) };
+}
+
+/// The stream's timeline with ring frame `x` at the driver point at `now` (`publish_timeline`'s
+/// publish; the HDMI copy's clock where the HDMI leads, engine/beside.rs)
+///
+/// # Safety
+///
+/// As [`publish_timeline`].
+pub unsafe fn publish_at(st: *mut Stream, ro: &RenderOut, now: u64, x: f64, running: bool) {
     let fl = x.floor();
     let x0 = fl as i64;
     let t0 = now.saturating_sub(((x - fl) * ro.npf) as u64);

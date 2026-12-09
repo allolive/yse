@@ -77,6 +77,10 @@ pub(super) struct Beside {
     frac: f64,
     /// the copy's speed (`resample`): PCM on a clock no trim reaches
     follow: crate::resample::Follow,
+    /// the renderer's speed asked while the HDMI leads (a bitstream on a clock no trim reaches)
+    vs_follow: crate::resample::Follow,
+    /// the player is told from the copy's clock (`hdmi_leads`)
+    leads: bool,
     /// the copy stopped (a pause, the player's frames run out): placed again when it goes on
     held: bool,
     /// a handover waits for the read to come to a whole frame (`beside_handover`)
@@ -135,6 +139,11 @@ pub fn fade_in_gain(k: u64, n: u64) -> f64 {
 }
 
 impl Beside {
+    /// it tells the player from the HDMI's clock (`hdmi_leads`)
+    pub(super) fn leads(&self) -> bool {
+        self.leads && !self.held && self.next.is_some()
+    }
+
     /// the tee's copy of client frame `w` (it is there: first <= w < end)
     fn frame(&self, w: u64) -> &[u8] {
         let at = (w % self.cap) as usize * self.fb_in;
@@ -223,6 +232,8 @@ impl Engine {
             next: None,
             frac: 0.0,
             follow: Default::default(),
+            vs_follow: Default::default(),
+            leads: false,
             held: false,
             align: false,
             unwritten: 0,
@@ -453,11 +464,20 @@ impl Engine {
             // the copy's displacement against its instant: to the clock trim where it reaches the
             // HDMI, else to the copy's own speed (PCM); a bitstream with neither plays on as it
             // does with Virtual Sound off on such a box (nothing corrects it there either)
+            // (a bitstream on a clock no trim reaches cannot be read between its frames: the HDMI
+            // leads, as it does with Virtual Sound off on such a box. The player is told from the
+            // copy's clock, its picture following the HDMI, Kodi dropping or repeating video frames
+            // as it does by default, and the renderer is asked to follow that clock, its own
+            // delay kept: `hdmi_leads`)
             let d = displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta));
             if b.trims {
                 self.trim.residual_measured(0.0, d, now);
             } else if !b.iec {
                 b.follow.step(d, now);
+            } else if self.render_by_trim != Some(true)
+                && let Some(ro) = c.rout.as_ref()
+            {
+                hdmi_leads(b, c.st, ro, &tl, n, t_next, h_total, delta, now);
             }
             if now.saturating_sub(b.said.1) >= 10_000_000_000 && (d - b.said.0).abs() > crate::trim::DEADBAND_S * 1e9 {
                 b.said = (d, now);
@@ -800,6 +820,34 @@ fn dma_next(be: *mut Backend, written: u64) -> Option<u64> {
         }
     }
     None
+}
+
+/// The HDMI leads (a bitstream on a clock no trim reaches): the player's timeline published from
+/// the copy's clock, client frame `n` told for `t_next` (where the copy plays it) less δ, as a
+/// backend tells it with Virtual Sound off, the H in force hidden as before (`h_total`): ring
+/// frame x at the driver point now is the one that keeps that. The renderer hears ring frame x at
+/// the told instant plus its H (δ less its offset): its displacement against it, from its
+/// mapping, goes to its speed (`vs_follow`, at most 0.2 %, as the copy's), asked of it
+/// (`rate_ask_ppb`); binaurald resamples by it
+#[allow(clippy::too_many_arguments)]
+fn hdmi_leads(b: &mut Beside, st: *mut Stream, ro: &crate::render::RenderOut, tl: &crate::timeline::Snapshot, n: u64, t_next: f64, h_total: i64, delta: f64, now: u64) {
+    let npf = if tl.ns_per_frame > 0.0 { tl.ns_per_frame } else { ro.npf };
+    let x = ro.core_w as f64 + n as f64 - ro.c_e as f64 - (t_next - delta - now as f64) / npf - h_total as f64;
+    if !b.leads {
+        b.leads = true;
+        b.vs_follow.reanchor();
+        // (the renderer resamples whatever it is asked: no deadband to keep it bit for bit, it
+        // follows from the first measure)
+        b.vs_follow.engaged = true;
+        log!("HDMI alongside: a bitstream on a clock no trim reaches: the player told from the HDMI's clock, the renderer asked to follow it");
+    }
+    // SAFETY: `st` is the stream's page, mapped by its Ctx for as long as the stream is in
+    // `streams`; the core is its timeline's only writer while it owns it (it does on this route)
+    unsafe { crate::render::publish_at(st, ro, now, x, true) };
+    if let Some(heard) = ro.heard_at(now) {
+        let d = (x - heard) * npf;
+        ro.ask_rate(b.vs_follow.step(d, now));
+    }
 }
 
 /// `n` frames of silence on the HDMI copy: zeros (PCM), or the stream's pause bursts (a

@@ -451,17 +451,57 @@ fn with_no_trim_the_copy_follows_a_drifting_clock_by_its_speed() {
     assert_eq!(lost, 0, "a frame left out while read slower");
 }
 
-/// A bitstream on a clock no trim reaches, 200 ppm off: nothing can read it between its frames,
-/// and the engine does with it what it does with Virtual Sound off on such a box: plays it on,
-/// burst after burst, nothing placed again, put in or left out (the displacement said in the log)
+/// Every burst start in what a fake played: (its frame in the instance, its seq). The client's
+/// bursts carry their seq as the payload's first u32 (Pa Pb Pc Pd, then the payload); an
+/// order-zero resampler's frame given twice or left out moves a burst by a frame or breaks one
+/// (left out here)
+fn burst_starts(data: &[u8], fb: usize) -> Vec<(u64, u32)> {
+    let w = |at: usize| u16::from_le_bytes([data[at], data[at + 1]]);
+    let mut v = Vec::new();
+    let n = data.len() / fb;
+    for k in 0..n.saturating_sub(3) {
+        let at = k * fb;
+        if w(at) == yse_core::iec::PA && w(at + 2) == yse_core::iec::PB && w(at + 4) & 0x1f == 1 {
+            let seq = u32::from_le_bytes([data[at + 8], data[at + 9], data[at + 10], data[at + 11]]);
+            v.push((k as u64, seq));
+        }
+    }
+    v
+}
+
+/// The told delay against when the frame told was heard, on a fake that played the client's
+/// AC-3 (1536 frames a burst): (sample instant, error in frames of 48 kHz: told less heard). The
+/// told delay counts frames of the clock that tells it (`told_rate`, frames a second: the HDMI's
+/// when it leads, 200 ppm off nominal), so it is read as time at that rate
+fn iec_told_errors(inst: &Instance, log: &ClientLog, from: u64, told_rate: f64) -> Vec<(u64, f64)> {
+    let starts = burst_starts(&inst.data(), inst.fb);
+    let at: std::collections::HashMap<u32, u64> = starts.iter().map(|&(k, q)| (q, k)).collect();
+    let mut v = Vec::new();
+    for s in log.samples.iter().filter(|s| s.t1 > from && (s.t2 - s.t1) * 48 < 1_000_000) {
+        let f = s.written & 0xff_ffff;
+        let Some(&k) = at.get(&((f / 1536) as u32)) else { continue };
+        let heard = inst.time_of(k + f % 1536);
+        let mid = (s.t1 + s.t2) as f64 / 2.0;
+        v.push((s.t1, (s.delay as f64 / told_rate - (heard - mid) / 1e9) * 48000.0));
+    }
+    v
+}
+
+/// AC-3 passed through on a clock no trim reaches, the HDMI's fake 200 ppm off the renderer's
+/// (--no-trim; the rig has none either): the HDMI leads, as it does with Virtual Sound off on such
+/// a box. Its bursts play whole and in order, placed once; the player is told from its clock (the
+/// told delay tracks the HDMI, the picture following it, Kodi dropping or repeating video frames);
+/// the renderer is asked to follow that clock (the stand-in plays the rate asked, --follow-rate)
+/// and is heard within the deadband of told plus its own delay (its offset 5 ms early). Nothing is
+/// put in or left out of the HDMI
 #[test]
-fn with_no_trim_a_bitstream_plays_on_as_with_virtual_sound_off() {
+fn with_no_trim_a_bitstream_leads_and_the_renderer_follows_it() {
     let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
     let core: Vec<&str> = [CORE, &["--no-trim"]].concat();
     let Some(mut rig) = Rig::new("beside_drift_iec", &fakes, &core).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--follow-rate", "--beside"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    let (out, _) = rig.client("c", &["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "12"]);
+    let (out, log) = rig.client("c", &["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "30"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
@@ -469,12 +509,30 @@ fn with_no_trim_a_bitstream_plays_on_as_with_virtual_sound_off() {
     rig.stop();
     eprintln!("{}", core_log.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
     assert_eq!(core_log.matches("HDMI alongside placed").count(), 1, "one placement, at the join: {core_log}");
-    let h = played_on(&rig.output(), "yfake_a");
+    assert!(core_log.contains("the player told from the HDMI's clock"), "{core_log}");
+    let inst = rig.output();
+    let h = played_on(&inst, "yfake_a");
+    assert_eq!(h.len(), 1);
     let data = h[0].data();
     let st = yse_core::iec::check_structure(&data, h[0].fb, 3);
     let b = check_bursts(&data, h[0].fb, &st);
     let steps: Vec<i64> = b.seqs.windows(2).map(|w| w[1] as i64 - w[0] as i64).filter(|&d| d != 1).collect();
-    eprintln!("iec drift: {} bursts ok, {} bad, steps other than 1 {steps:?}", b.ok, b.bad_crc);
-    assert!(b.ok > 350 && b.bad_crc == 0 && steps.is_empty());
+    // the told delay against the HDMI, and against the renderer's output less its 5 ms (240 frames)
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let joined = t0 + 300_000_000;
+    let rate_h = h[0].real_rate();
+    let hd = iec_told_errors(&h[0], &log, joined, rate_h);
+    let vs_inst = played_on(&inst, "yfake_c");
+    let vs: Vec<(u64, f64)> = vs_inst.iter().flat_map(|i| iec_told_errors(i, &log, joined, rate_h)).map(|(t, e)| (t, e - 240.0)).collect();
+    let worst = |v: &[(u64, f64)], from: u64| v.iter().filter(|x| x.0 > from).map(|x| x.1.abs()).fold(0.0f64, f64::max);
+    let by5 = |v: &[(u64, f64)]| (0..6).map(|k| v.iter().filter(|x| x.0 > t0 + k * 5_000_000_000 && x.0 <= t0 + (k + 1) * 5_000_000_000).map(|x| x.1.abs()).fold(0.0f64, f64::max)).map(|f| (f / 48.0 * 1000.0).round() / 1000.0).collect::<Vec<_>>();
+    eprintln!(
+        "iec lead: HDMI {} bursts ok, {} bad, steps {steps:?}; told against the HDMI: {} samples, worst {:.2} frames, per 5 s (ms) {:?}; against the renderer's output less its offset: {} samples, worst {:.2} frames, per 5 s (ms) {:?}",
+        b.ok, b.bad_crc, hd.len(), worst(&hd, 0), by5(&hd), vs.len(), worst(&vs, 0), by5(&vs)
+    );
+    assert!(b.ok > 900 && b.bad_crc == 0 && steps.is_empty(), "the HDMI's bursts: {steps:?}");
     assert_eq!((st.overlaps, st.garbage_bytes), (0, 0));
+    assert!(hd.len() > 400 && worst(&hd, 0) < HDMI_EXACT_FRAMES, "the told delay off the HDMI: {}", worst(&hd, 0));
+    let deadband = yse_core::trim::DEADBAND_S * 48000.0;
+    assert!(vs.len() > 400 && worst(&vs, 0) < deadband + RENDER_EXACT_FRAMES, "the renderer off told + its delay: {} frames", worst(&vs, 0));
 }
