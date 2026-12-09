@@ -157,3 +157,36 @@ fn a_player_whose_stream_nothing_reads_is_never_left_waiting() {
     let last = text.lines().rfind(|l| l.starts_with("d ")).and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok()).unwrap_or(0);
     assert!(last > 0, "{text}");
 }
+
+/// A core that says it waits on purpose (`core_waits`) and never takes the word back
+/// (`YSE_CORE_FAULT=hold-unbounded`: its renderer-latency hold's own bounds off, a renderer that
+/// never says when it plays): the plugin counts its stall bound from the longest the core waits
+/// on purpose (YSE_CORE_WAIT_MOST_NS, 6 s), so the player's write returns an xrun it recovers
+/// from, said as the defect. On the box (12-09) such a word held Kodi's write 22 to 113 s
+#[test]
+fn a_core_wait_on_purpose_past_its_longest_is_bounded() {
+    let Some(mut rig) = Rig::new("stall_wait_unbounded", &fakes(), CORE).rt() else { return };
+    rig.reap_core();
+    rig.start_core_env(&[("YSE_CORE_FAULT", "hold-unbounded")]);
+    let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "20", "--declared-ms", "100", "--codecs", "0x1bc", "--map-after-ms", "60000"]);
+    let mut c = rig.client_spawn("c", &["--device", "yse_hdmi", "--mode", "eac3", "--seconds", "12", "--no-stop-threshold"]);
+    std::thread::sleep(Duration::from_millis(1000));
+    rig.go("r");
+    wait_for(&rig, "core.log", "to the renderer", 5);
+    let t_on = Instant::now();
+    let t0 = Instant::now();
+    while !rig.read("c.stderr").contains(FIRED) && t0.elapsed() < Duration::from_secs(12) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let fired_after = t_on.elapsed().as_secs_f64();
+    let _ = c.wait();
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let err = rig.read("c.stderr");
+    rig.stop();
+    eprintln!("wait unbounded: the bound fired {fired_after:.2} s after the On: {}", err.lines().filter(|l| l.contains("DEFECT") || l.contains("recover")).collect::<Vec<_>>().join(" | "));
+    assert!(err.contains("the core saying it waits past the longest it waits"), "{err}");
+    // the core's longest wait (6 s), the plugin's net past it (2 s and half the ring less a period), the rig's slack
+    assert!(fired_after < 9.0, "the player waited {fired_after:.2} s");
+    assert!(fired_after > 6.0, "the bound fired inside the core's wait on purpose: {fired_after:.2} s");
+}

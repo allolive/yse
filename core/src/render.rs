@@ -389,6 +389,8 @@ struct HoldDiag {
     epoch: u64,
     samples: u64,
     running: u64,
+    /// the latest sample's arrival
+    last: u64,
     /// the smallest gap between two consecutive running offsets (a pair
     /// within SETTLED_NS settles)
     min_gap_ns: Option<f64>,
@@ -415,7 +417,36 @@ pub struct Hold {
     /// the instant answered once the renderer's latency is measured, landed only once
     /// the player's first frame is there
     pub spot: bool,
+    /// when it began (CLOCK_MONOTONIC_RAW): how long its renderer has had to say when it plays
+    /// (`unmeasured`)
+    pub since: u64,
 }
+
+/// A hold for the renderer's latency (`Hold`) whose renderer's mapping stopped: no sample for
+/// this long after one came in the hold ends it, the content going on unmeasured, said as a
+/// DEFECT. The core's own net for a renderer that does not answer (a cut it leaves untaken,
+/// FILL_WAIT_DEFECT_NS; the plugin's CORE_CUT_NET_NS). Held, the player's stream is taken
+/// nothing and its write waits for room, the plugin's stall bound off for that wait on purpose
+/// (core_waits): on the box (12-09) a hold whose renderer published 3 to 5 samples and then none
+/// (binaurald's told latency running away after a kept cut on a bitstream) held Kodi's write
+/// 22 to 113 s, every Kodi action swallowed meanwhile, the last time until Kodi crashed. A
+/// renderer measuring publishes a sample every 10 ms (99 a second on the box)
+pub const HOLD_MAP_GAP_NS: u64 = 2_000_000_000;
+
+/// YSE_CORE_FAULT=hold-unbounded (tests): the hold's bounds off, the core's word that it waits
+/// (core_waits) kept for as long as the hold: the plugin's own bound on that word
+/// (YSE_CORE_WAIT_MOST_NS) is what ends the player's wait
+fn fault_hold_unbounded() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "hold-unbounded"))
+}
+
+/// A hold whose renderer has published no mapping at all since it began ends after this, as
+/// `HOLD_MAP_GAP_NS`. A renderer's first mapping comes once its output plays, after its
+/// decoder's start: on the box 12-09, of 573 holds measured, p99 1.29 s, the longest two with no
+/// sample before the measurement 2.96 s (a timed start's restart) and 4.87 s (a Virtual Sound
+/// On); 3.0 s at an On earlier (stall_bound.rs). Past the longest seen with a second's margin
+pub const HOLD_FIRST_MAP_NS: u64 = 6_000_000_000;
 
 /// The pause hold on the renderer route (yse_shm.h, YSE_RMSG_PAUSE): the
 /// player's clock stopped at `t_stop` while this ring played. The renderer
@@ -513,6 +544,8 @@ pub struct RenderOut {
     /// the last fit sample's content frame, and the estimates of its instant it is the mean
     /// of (a renderer not reading tells the same frame's departure again at each publish)
     same_k: Option<(i64, f64, f64, f64)>,
+    /// the frame last said told again far from its first word (`read_mapping`), said once
+    stale_k: Option<i64>,
     /// the estimates merged into the fit's samples since it started: with them, what a landing
     /// counts (`landing_off`: so many mapping readings, as before, one sample or not)
     merged: usize,
@@ -815,6 +848,7 @@ impl RenderOut {
             samples: VecDeque::new(),
             last_t_k: 0,
             same_k: None,
+            stale_k: None,
             merged: 0,
             fit: None,
             declared,
@@ -1126,8 +1160,13 @@ impl RenderOut {
         let off = t_k as f64 - k as f64 * self.npf + self.repaid_at(t_k as f64);
         if self.hold.is_some() {
             let epoch = self.fit_epoch;
+            // (one hold's record: a hold made since the last sample starts its own)
+            if self.hold_diag.is_some_and(|d| self.hold.is_some_and(|h| d.since < h.since)) {
+                self.hold_diag = None;
+            }
             let d = self.hold_diag.get_or_insert(HoldDiag { since: now, next: now + HOLD_REPORT_NS, epoch, ..Default::default() });
             d.samples += 1;
+            d.last = now;
             if running != 0 {
                 d.running += 1;
                 if let Some(p) = self.last_running_off {
@@ -1137,6 +1176,28 @@ impl RenderOut {
             }
         } else {
             self.hold_diag = None;
+        }
+        // The same content frame told heard again far from where it was told before is no
+        // estimate of its departure: the renderer's reads stopped (its output plays its own
+        // silence) and its mapping runs on with the time. Taken, its offset grows with the time
+        // it does not read: the fit restarted on it and said the next frame heard that much
+        // later (the box 12-09: binaurald not reading after a kept cut, 7 samples, a timed start
+        // answered 5328 ms ahead after a 4.9 s paused seek, then Kodi's 2.8 s correction)
+        // (a frame found so stays so: across a cut too, which forgets its first word, the
+        // renderer still telling it then)
+        if running != 0
+            && (self.stale_k == Some(k)
+                || self.same_k.is_some_and(|(sk, _, so, n)| sk == k && (off - so / n).abs() > FIT_JUMP_NS))
+        {
+            let so = self.same_k.filter(|s| s.0 == k).map_or(off, |s| s.2 / s.3);
+            if self.stale_k != Some(k) {
+                self.stale_k = Some(k);
+                crate::yse_log!(
+                    "renderer route: frame {k} told heard again {:.3} ms from where it was told: its reads stopped, no sample of when it plays",
+                    (off - so) / 1e6
+                );
+            }
+            return;
         }
         if self.take_out_gap(off, t_k, running != 0) {
             return;
@@ -1350,6 +1411,34 @@ impl RenderOut {
     pub fn landing_off(&self) -> Option<f64> {
         self.settled_off?;
         (self.samples.len() + self.merged >= LAND_SAMPLES).then(|| self.fit.map(|f| f.off_at(self.last_running_t))).flatten()
+    }
+
+    /// A hold whose renderer stopped saying when it plays (`HOLD_MAP_GAP_NS`,
+    /// `HOLD_FIRST_MAP_NS`): why, as text to log; None while it is measured (a hold waiting on
+    /// the player's content or a timed start's answer waits on nothing of the renderer's), or
+    /// its mapping still comes
+    pub fn unmeasured(&self, now: u64) -> Option<String> {
+        let h = self.hold?;
+        if fault_hold_unbounded() {
+            return None;
+        }
+        if self.landing_off().is_some() && !self.cut_blocks() {
+            return None;
+        }
+        // (a record from a hold before this one is not this one's)
+        match self.hold_diag.filter(|d| d.since >= h.since) {
+            Some(d) if now.saturating_sub(d.last) > HOLD_MAP_GAP_NS => Some(format!(
+                "its mapping stopped: no sample for {:.0} ms after {} in the hold ({} of {LAND_SAMPLES} since a settled pair){}",
+                now.saturating_sub(d.last) as f64 / 1e6,
+                d.samples,
+                self.samples.len() + self.merged,
+                if self.cut_pending { "; a cut not taken" } else { "" }
+            )),
+            None if now.saturating_sub(h.since) > HOLD_FIRST_MAP_NS => {
+                Some(format!("no mapping from the renderer in {:.0} ms{}", now.saturating_sub(h.since) as f64 / 1e6, if self.cut_pending { "; a cut not taken" } else { "" }))
+            }
+            _ => None,
+        }
     }
 
     /// While a switch is held: once a second, why its landing is not there

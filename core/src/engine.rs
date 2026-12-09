@@ -107,6 +107,9 @@ const FLOOR_MARGIN_NS: u64 = 2_000_000;
 /// a landing's second half waiting longer than this for its cut is a defect
 /// (a cut is taken within a holder or renderer tick)
 const FILL_WAIT_DEFECT_NS: u64 = 2_000_000_000;
+/// a stream on a backend nothing is taken of this long, its frames waiting, is said with its
+/// state (`Ctx::idle_since`): a second before the plugin's stall bound (2 s and more) fires
+const IDLE_SAY_NS: u64 = 1_000_000_000;
 /// the holder's tick (yse-holder --tick-us default)
 const HOLDER_TICK_NS: u64 = 1_000_000;
 
@@ -666,6 +669,10 @@ struct Ctx {
     reland_want: bool,
     /// `fault_drop_after_close`: when its DROP was first held (0: none)
     drop_held_ns: u64,
+    /// on a backend: since when nothing was taken of it with its frames waiting (0: taken),
+    /// and whether that was said (`idle_say`)
+    idle_since: u64,
+    idle_said: bool,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -1686,7 +1693,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0 },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false },
         );
     }
 
@@ -2065,7 +2072,40 @@ impl Engine {
         wr!(stp, ((HOLDER_TICK_NS + 1_000_000) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
         let before_applied = pump.latch_applied;
         let traced = (trace_n > 0).then(|| (pump.rd, inp.wpos(), out.fill(), out.core_w - unsafe { (*out.be).core_r.load(Ordering::Acquire) }));
+        let rd_before = pump.rd;
         let step = pump.step(&inp, out, target);
+        // A running stream on a backend whose frames wait and of which nothing is taken for a
+        // second, its core ring under the target: its state said once, as the plugin's stall
+        // bound fires a second later (on the box 12-09, with Virtual Sound off, 121 of 129 timed
+        // starts on a backend were followed by nothing taken for 2.2 s, the plugin's EPIPE, and
+        // nothing in this log). (A ring over the target is the stream playing what the core
+        // holds: a soft hold's release plays out what it held first)
+        if pump.rd != rd_before || inp.wpos() <= pump.rd || inp.state() != state::RUNNING || out.fill() >= target {
+            (c.idle_since, c.idle_said) = (0, false);
+        } else if c.idle_since == 0 {
+            c.idle_since = now;
+        } else if !c.idle_said && now - c.idle_since > IDLE_SAY_NS {
+            c.idle_said = true;
+            let be = unsafe { &*out.be };
+            log!(
+                "DEFECT stream {s}: nothing taken for {:.0} ms on backend {be_idx}, {} frames waiting: latches {}/{} (applied {}), a fill pending {:?}, soft-held {}{}, a start answer {}, its carrier running {} (backend state {}, ack_gen {} of {}), the core ring {} of the target {target} (room {})",
+                (now - c.idle_since) as f64 / 1e6,
+                inp.wpos() - pump.rd,
+                pump.latch_done,
+                inp.latch_seq(),
+                pump.latch_applied,
+                pump.pending_fill.map(|(d, l)| (d, l.kind, l.wpos)),
+                c.soft.is_some(),
+                if c.vs_soft { " (Virtual Sound's)" } else { "" },
+                c.start_answer.is_some(),
+                inp.carrier_running,
+                be.hstate.load(Ordering::Acquire),
+                unsafe { (*stp).ack_gen.load(Ordering::Acquire) },
+                pump.generation,
+                out.fill(),
+                out.room()
+            );
+        }
         if let Some((rd0, w0, fill0, ring0)) = traced {
             let t = now_raw_ns();
             let took = pump.rd - rd0;
@@ -2831,13 +2871,17 @@ impl Engine {
                     w.seq,
                     now.saturating_sub(w.since) as f64 / 1e6
                 );
+                // (its cut's hold made or not yet: one made after this from the cut it asked is no
+                // timed start's either, never waiting for an answer that does not come: on the box
+                // 12-09 01:07 a hold made 1.5 s later as one held Kodi's write 22 s)
                 for &s in &w.takers[..w.n] {
                     if let Some(c) = self.streams.get_mut(&s)
                         && let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut())
-                        && let Some(h) = ro.hold.as_mut()
                     {
-                        h.spot = false;
                         pump.precut = false;
+                        if let Some(h) = ro.hold.as_mut() {
+                            h.spot = false;
+                        }
                     }
                 }
                 self.spot_wait = None;

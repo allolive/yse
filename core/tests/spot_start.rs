@@ -334,3 +334,94 @@ fn bad_bursts_after(rig: &Rig, fb: usize, rep: u64, from: f64) -> usize {
     }
     bad
 }
+
+/// A hold for the renderer's latency never holds the player on a measurement that does not
+/// come. On the box (12-09) Kodi's write waited 22 to 113 s in such holds, the plugin's stall
+/// bound off for the core's wait on purpose, every Kodi action swallowed meanwhile, the last
+/// time until Kodi crashed. Each case is a bitstream at Virtual Sound On mid-stream (no make
+/// before break: held on the renderer from the On) or a timed start:
+/// - `hold_map_stops`: the renderer publishes 4 samples and then none (`--maps`;
+///   the box: 3 to 5 samples, binaurald's told latency running away after a kept cut). Ended
+///   2 s after the last sample (`HOLD_MAP_GAP_NS`), a DEFECT, the content goes on.
+/// - `hold_map_never`: no mapping at all (`--map-after-ms` past the run). Ended at 6 s
+///   (`HOLD_FIRST_MAP_NS`, past the box's longest first mapping, 4.87 s).
+/// - `hold_cut_late`: a timed start whose cut the renderer takes 1 s late (`--cut-late-ms`; the
+///   box 01:07, 2 s): the timed start goes unanswered at 461 ms, the player starting as it
+///   would; the hold made at the cut then is no timed start's and lands once measured. Before,
+///   it waited for an answer given up already: held 22 s with its latency measured.
+/// The player's writes never wait longer than the bound (and a period), no write fails, the
+/// plugin never calls the stream stalled
+#[test]
+fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
+    for (tag, stubx, script, said, most_ms) in [
+        ("hold_map_stops", vec!["--maps", "4"], "", "its mapping stopped", 2300.0),
+        ("hold_map_never", vec!["--map-after-ms", "60000"], "", "no mapping from the renderer in", 6300.0),
+        ("hold_cut_late", vec!["--cut-late-ms", "1000:1000"], "3.0:spotx:300", "", 2000.0),
+    ] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut sa = vec!["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc"];
+        sa.extend(stubx.iter().copied());
+        let mut args = vec!["--device", "yse_hdmi", "--mode", "eac3", "--seconds", "9", "--page", &page, "--settle-after", "0.3", "--start-file", &start];
+        if !script.is_empty() {
+            args.extend(["--script", script]);
+        }
+        let mut stub = rig.stub_spawn_gated("r", &sa);
+        let mut c = rig.client_spawn("c", &args);
+        std::thread::sleep(Duration::from_millis(1500));
+        rig.go("r");
+        let ok = c.wait().unwrap().success();
+        let _ = stub.kill();
+        let err = rig.read("c.stderr");
+        let log = rig.client_log("c");
+        rig.stop();
+        let core = rig.read("core.log");
+        // the longest the player went between two looks at the delay (one after each write)
+        let gap = log.samples.windows(2).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
+        eprintln!(
+            "{tag}: the longest wait between the player's writes {gap:.1} ms; write errors {}, xruns {:?}; {}",
+            log.write_errors,
+            log.xruns,
+            core.lines().filter(|l| l.contains("DEFECT") || l.contains("its latency measured")).collect::<Vec<_>>().join(" | ")
+        );
+        assert!(ok, "{tag}: {err}");
+        if said.is_empty() {
+            assert!(core.contains("DEFECT timed start") && core.contains("its latency measured"), "{tag}: {core}");
+            assert!(!core.contains("the content goes on unmeasured"), "{tag}: {core}");
+        } else {
+            assert!(core.contains(&format!("the content goes on unmeasured ({said}")), "{tag}: {core}");
+        }
+        assert!(!err.contains("took nothing from this stream"), "{tag}: {err}");
+        assert_eq!((log.write_errors, log.xruns.len()), (0, 0), "{tag}: {err}");
+        assert!(gap < most_ms, "{tag}: the player waited {gap:.1} ms for a write");
+    }
+}
+
+/// A renderer whose reads stopped while its mapping runs on, the same frame told heard later by
+/// the time since (`--stale-map-ms`; the box 12-09: binaurald after a kept cut, its told latency
+/// running 1 s a second). Those are no samples of when it plays: a timed start a second into it
+/// is answered where a frame written now plays, at once on the kept fit, not by the time the
+/// mapping ran on. Before, the fit restarted on them: timed start 853 on the box was answered
+/// 5328 ms ahead after a 4.9 s paused seek, and Kodi corrected 2.8 s
+#[test]
+fn a_renderer_mapping_the_same_frame_later_and_later_is_no_measurement() {
+    let tag = "spot_stale_map";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1", "--stale-map-ms", "1500"]);
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    let args = [PCM, &["--seconds", "4", "--page", &page, "--settle-after", "0.3", "--script", "2.6:spot:300", "--start-file", &start]].concat();
+    let (out, _log) = rig.client("c", &args);
+    let _ = stub.kill();
+    rig.stop();
+    let core = rig.read("core.log");
+    let ahead: Option<f64> = core.lines().find_map(|l| l.split("the clock's start in ").nth(1)?.split(" ms").next()?.parse().ok());
+    eprintln!("{tag}: answered {ahead:?} ms ahead; {}", core.lines().filter(|l| l.contains("reads stopped") || l.contains("timed start") || l.contains("DEFECT")).collect::<Vec<_>>().join(" | "));
+    assert!(out.status.success());
+    assert!(core.contains("its reads stopped, no sample of when it plays"), "{core}");
+    let ahead = ahead.unwrap_or_else(|| panic!("{tag}: no answer: {core}"));
+    // the player's first write 40 ms out, a tick, the renderer's lead and declared latency
+    assert!(ahead < 150.0, "{tag}: answered {ahead:.1} ms ahead");
+}

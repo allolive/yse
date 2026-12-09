@@ -193,7 +193,7 @@ impl Engine {
         // in the relock). Content on the declared latency instead would be
         // heard by that latency's error until the landing
         let t0 = t_read + (ahead_old * ro.npf) as u64;
-        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: false });
+        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: false, since: crate::shm::now_raw_ns() });
         ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         // a landing made on the backend is no ring frame's (its START record says what it landed)
         pump.landed = None;
@@ -888,6 +888,15 @@ impl Engine {
             }
             // a deepening (`vs_deepen`): released as the player's content is in the ring
             ro.release_extra();
+        } else if let Some(why) = ro.unmeasured(now) {
+            // the renderer stopped saying when it plays: the content goes on unmeasured, at the
+            // release clock, told from the latency it has (`told_at`); the player's write is
+            // never held on a measurement that does not come (`HOLD_MAP_GAP_NS`)
+            let held = now.saturating_sub(ro.hold.map_or(now, |h| h.since));
+            ro.hold = None;
+            (pump.precut, pump.spot_answered) = (false, false);
+            log!("DEFECT stream {s}: the renderer's latency not measured, held {:.0} ms: the content goes on unmeasured ({why})", held as f64 / 1e6);
+            pump.step(&inp, ro, target);
         } else if ro.hold.is_some() {
             // held: latches still apply, no content goes; silence keeps the
             // renderer's output running so its latency can be measured
@@ -1033,7 +1042,7 @@ impl Engine {
             let kept = ro.keeps && ro.settled_off.is_some();
             if (seek || kept) && !renderer_gone && ro.hold.is_none() && (ro.settled_off.is_none() || pump.precut || kept) && pump.pending_fill.is_none() {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
-                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut });
+                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since: now });
                 if kept && pump.precut {
                     log!("stream {s}: on the renderer, a timed start: the renderer keeps its latency, fed silence until the first frame, on the instant answered");
                 } else if kept {

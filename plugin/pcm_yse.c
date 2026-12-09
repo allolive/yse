@@ -83,6 +83,8 @@ struct yse {
 	 * signals nothing, and the read position's last move is watched */
 	int tfd;
 	uint64_t r_seen, r_seen_ns;
+	/* since when the core has said it waits on purpose, the read position unmoved (0: not) */
+	uint64_t waits_ns;
 	struct yse_stream *st;
 	size_t map_len;
 	uint8_t *ring;
@@ -684,8 +686,17 @@ static int engine_stalled(struct yse *y, uint64_t now)
 			x += (double)(now - tl.t0_ns) * 4294967296.0 / (double)tl.ns_per_frame_q32;
 		playing = (double)tl.e_client > x;
 	}
-	/* (a wait on purpose restarts the count: the bound counts from its end) */
-	if (w == r || playing || waits || !y->r_seen_ns || r != y->r_seen) {
+	/* (a wait on purpose restarts the count: the bound counts from its end, or from the longest
+	 * the core waits on purpose, YSE_CORE_WAIT_MOST_NS: a word it never takes back, its read
+	 * position unmoved, held Kodi's write 22 to 113 s on the box, 12-09. Past it the timeline
+	 * the wait tells, running on past what the player wrote, is no playing either: a
+	 * renderer-latency hold tells the player's frames played from its start on, unread) */
+	if (!waits || w == r || r != y->r_seen)
+		y->waits_ns = 0;
+	else if (!y->waits_ns)
+		y->waits_ns = now;
+	int waits_bounded = waits && y->waits_ns && now - y->waits_ns > YSE_CORE_WAIT_MOST_NS;
+	if (w == r || ((playing || waits) && !waits_bounded) || !y->r_seen_ns || r != y->r_seen) {
 		y->r_seen = r;
 		y->r_seen_ns = now;
 		return 0;
@@ -693,8 +704,9 @@ static int engine_stalled(struct yse *y, uint64_t now)
 	if (now - y->r_seen_ns < stall_ns(y->st))
 		return 0;
 	if (!y->xrun)
-		SNDERR("yse: DEFECT: the engine took nothing from this stream for %.1f s (%llu frames waiting): an xrun, so the player recovers",
-		       (now - y->r_seen_ns) / 1e9, (unsigned long long)(w - r));
+		SNDERR("yse: DEFECT: the engine took nothing from this stream for %.1f s (%llu frames waiting%s): an xrun, so the player recovers",
+		       (now - (waits_bounded ? y->waits_ns : y->r_seen_ns)) / 1e9, (unsigned long long)(w - r),
+		       waits_bounded ? ", the core saying it waits past the longest it waits" : "");
 	return 1;
 }
 

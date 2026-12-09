@@ -627,6 +627,12 @@ enum yse_core_wait {
 	YSE_WAIT_RENDER_LATENCY = 1u << 0,
 };
 
+/* The longest the core waits on purpose (core_waits): its renderer-latency hold ends once
+ * the renderer has said nothing for 6 s (core render.rs HOLD_FIRST_MAP_NS, HOLD_MAP_GAP_NS
+ * shorter). A wait said for longer is a core's defect: the player's plugin counts its stall
+ * bound from there, so no player waits without bound on a word the core never takes back */
+#define YSE_CORE_WAIT_MOST_NS 6000000000ull
+
 enum yse_stream_role {
 	YSE_ROLE_PLAYER = 0,
 	YSE_ROLE_RENDER = 1,

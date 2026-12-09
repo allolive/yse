@@ -155,6 +155,25 @@ static unsigned long tail_kept;
 static snd_pcm_t *shared_out;
 /* --map-after-ms: no mapping for this long after a ring came */
 static long map_after_ms;
+/* --maps N: after N mappings of a running output (each its own t_k) it publishes none again (it
+ * reads and plays as before): a renderer whose latency cannot be measured any more (the box
+ * 12-09: 3 to 5 samples, then none, binaurald's told latency running away after a kept cut on a
+ * bitstream) */
+/* --stale-map-ms A: from A ms after the first ring came its mapping tells the frame it told
+ * last again, heard later by the time since (it reads and plays on): binaurald's mapping after
+ * its reads stopped (the box 12-09, its told latency running 1 s a second) */
+static long stale_after_ms;
+static int stale_on;
+static int64_t stale_k;
+static uint64_t stale_t, stale_at;
+static long maps_most;
+static long maps_n;
+static uint64_t maps_last_t;
+/* --cut-late-ms A:N: its first cut seen A ms or more after the first ring came is taken N ms
+ * after it is seen, nothing read meanwhile (the box 12-09 01:07: a timed start's cut left
+ * untaken 2 s, past the timed start's wait) */
+static long cut_late_after, cut_late_ms;
+static uint64_t cut_seen_at;
 /* --proto N: the proto its messages say */
 static uint32_t proto = YSE_PROTO;
 /* when the first ring came (--declare-after-ms) */
@@ -357,6 +376,26 @@ static void publish(struct ring *g, int valid, int running, int64_t k, uint64_t 
 	struct yse_render *h = g->h;
 	if (map_after_ms > 0 && now_raw() - g->t_came < (uint64_t)map_after_ms * 1000000ull)
 		return;
+	if (stale_after_ms > 0 && valid && running && first_ring_at && now_raw() - first_ring_at >= (uint64_t)stale_after_ms * 1000000ull) {
+		if (!stale_on) {
+			stale_on = 1;
+			stale_at = now_raw();
+			LOG("stale mapping from %llu: frame %lld at %llu", (unsigned long long)stale_at, (long long)stale_k, (unsigned long long)stale_t);
+		}
+		k = stale_k;
+		t_k = stale_t + (now_raw() - stale_at);
+	} else if (valid && running) {
+		stale_k = k;
+		stale_t = t_k;
+	}
+	if (maps_most > 0) {
+		if (maps_n >= maps_most)
+			return;
+		if (valid && running && t_k != maps_last_t) {
+			maps_last_t = t_k;
+			maps_n++;
+		}
+	}
 	if (map_after_ms > 0 && valid && !g->mapped) {
 		g->mapped = 1;
 		LOG("first mapping at %llu", (unsigned long long)now_raw());
@@ -858,6 +897,13 @@ static void pass(struct ring *g)
 		return;
 	}
 	uint32_t cs = atomic_load_explicit(&h->cut_seq, memory_order_acquire);
+	if (cut_late_ms > 0 && cs != g->cut_ack && first_ring_at && (cut_seen_at || now_raw() - first_ring_at >= (uint64_t)cut_late_after * 1000000ull)) {
+		if (!cut_seen_at)
+			cut_seen_at = now_raw();
+		if (now_raw() - cut_seen_at < (uint64_t)cut_late_ms * 1000000ull)
+			return;
+		cut_late_ms = 0;
+	}
 	if (cs != g->cut_ack) {
 		/* everything before cut_to goes, what the output holds too */
 		uint64_t to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
@@ -1191,6 +1237,9 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--tail-capture-due")) tail_cap_due = atol(v);
 		else if (!strcmp(a, "--buffer")) out_buffer = atol(v);
 		else if (!strcmp(a, "--map-after-ms")) map_after_ms = atol(v);
+		else if (!strcmp(a, "--maps")) maps_most = atol(v);
+		else if (!strcmp(a, "--stale-map-ms")) stale_after_ms = atol(v);
+		else if (!strcmp(a, "--cut-late-ms")) sscanf(v, "%ld:%ld", &cut_late_after, &cut_late_ms);
 		else if (!strcmp(a, "--declare-after-ms")) {
 			declare_after = atol(v);
 			const char *c = strchr(v, ':');
