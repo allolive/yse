@@ -425,3 +425,34 @@ fn a_renderer_mapping_the_same_frame_later_and_later_is_no_measurement() {
     // the player's first write 40 ms out, a tick, the renderer's lead and declared latency
     assert!(ahead < 150.0, "{tag}: answered {ahead:.1} ms ahead");
 }
+
+/// The plugin's word on a timed start's first frame is the frame's own: the instant answered
+/// against where a frame written now plays, both at the one instant the told delay is for and
+/// unrounded. Read a little later, or each rounded, a first frame on the instant to a fraction
+/// of a frame was said 1 frame (0.02 ms) too late, a DEFECT, 1 run in about 23 under a full
+/// suite's load, the frame measured on time. Here the placement is preempted 200 us right after
+/// it reads the told delay (`YSE_PLUGIN_FAULT=spot-preempt:200`): no DEFECT, the first frame on
+/// the instant answered (before: "the first frame came 0.19 ms too late" every run)
+#[test]
+fn a_timed_start_preempted_while_placed_is_said_as_it_plays() {
+    let tag = "spot_preempt";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1"]);
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", "5"];
+    let (out, log) = rig.client_env("c", &args, &[("YSE_PLUGIN_FAULT", "spot-preempt:200")]);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let text = rig.read("c.client");
+    let _ = stub.kill();
+    rig.stop();
+    assert!(out.status.success(), "{tag}: {err}");
+    let s = check(tag, &rig, &log, &text, err, 1);
+    let off = (s.first - (s.at + s.offset)) / 1e6;
+    eprintln!("{tag}: first frame {off:+.4} ms from at_ns; lost {}, twice {}; {}", s.lost, s.twice, s.err.lines().filter(|l| l.contains("timed start")).collect::<Vec<_>>().join(" | "));
+    assert!(!s.err.contains("DEFECT"), "{tag}: {}", s.err);
+    assert!(s.err.contains("timed start 1: the first frame"), "{tag}: {}", s.err);
+    assert!(off.abs() < 0.02, "{tag}: the first frame {off:+.4} ms from the instant answered");
+    assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
+}

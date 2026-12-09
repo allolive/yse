@@ -419,6 +419,7 @@ static int spot_armed(struct yse *y, uint64_t *at, uint32_t *seq)
 }
 
 static int64_t told_frames_now(struct yse *y);
+static double told_exact(struct yse *y, uint64_t *at);
 
 /* frames, exact (before the clamp), at the instant after the timeline copy.
  * A timed start armed (spot_armed): the first frame is told the instant the
@@ -443,16 +444,40 @@ static int64_t told_frames(struct yse *y)
  * its end, not at its start) */
 static int64_t told_frames_now(struct yse *y)
 {
+	uint64_t at;
+	double told = told_exact(y, &at);
+	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
+}
+
+/* YSE_PLUGIN_FAULT=spot-preempt:US (tests): the timed start's placement preempted US
+ * microseconds right after it read the told delay, as a loaded box preempts the player */
+static uint64_t fault_spot_preempt_us(void)
+{
+	static int done;
+	static uint64_t us;
+	if (!done) {
+		const char *v = getenv("YSE_PLUGIN_FAULT");
+		if (v && !strncmp(v, "spot-preempt:", 13))
+			us = strtoull(v + 13, NULL, 10);
+		done = 1;
+	}
+	return us;
+}
+
+/* the told delay unrounded, and in *at the instant it is told for */
+static double told_exact(struct yse *y, uint64_t *at)
+{
 	struct yse_timeline tl;
 	int ok = tl_read(y, &tl) == 0;
 	uint64_t now = now_raw_ns();
+	*at = now;
 	if (ok) {
 		y->tl_last = tl;
 		y->tl_ok = 1;
 	} else {
 		y->tl_fallbacks++; /* extrapolate from the last good sample: same formula, later now */
 		if (!y->tl_ok)
-			return (int64_t)atomic_load(&y->st->wpos) - y->hide_cur;
+			return (double)atomic_load(&y->st->wpos) - (double)y->hide_cur;
 		tl = y->tl_last;
 	}
 	struct yse_stream *st = y->st;
@@ -507,8 +532,7 @@ static int64_t told_frames_now(struct yse *y)
 		ahead = 0;
 	/* the live re-lands' shift (proto 5): what they moved the content by, hidden as H is, so
 	 * the told delay never moves at one; published with the end it moved */
-	double told = ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur - (double)tl.hide_shift + (double)pending;
-	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
+	return ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur - (double)tl.hide_shift + (double)pending;
 }
 
 static int client_xrun(struct yse *y, snd_pcm_ioplug_t *io);
@@ -880,10 +904,16 @@ static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channe
 		y->content_ns = now_raw_ns();
 	if (spot) {
 		y->spot_done = spot_q;
-		int64_t d = told_frames_now(y);
-		uint64_t now = now_raw_ns();
+		/* the instant answered against where a frame written now plays, both at the one
+		 * instant the told delay is for and unrounded: read a little later, or each rounded,
+		 * a first frame on the instant to a fraction of a frame was said 1 frame late
+		 * (0.02 ms; the rig under a full suite's load, the frame measured on time) */
+		uint64_t now;
+		double told = told_exact(y, &now);
+		if (fault_spot_preempt_us())
+			usleep((useconds_t)fault_spot_preempt_us());
 		double want = ((double)spot_at - (double)now) * (double)st->rate / 1e9;
-		int64_t n = rnd(want) - d;
+		int64_t n = rnd(want - told);
 		if (n > 0)
 			latch_push_spot(y, YSE_LATCH_SPOT, 0, n);
 		if (n >= 0)
