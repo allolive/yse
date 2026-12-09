@@ -62,6 +62,11 @@
  * the first frame after its cut once released ("reland tags SEQ before X after Y at T").
  * --proto N: its messages say proto N (4: a renderer from before the live re-land).
  *
+ * --beside: its HELLO says YSE_RFLAG_BESIDE (HDMI plays alongside it: its --out is then a PCM
+ * of its own, not the engine's). --beside-at-ms M1,M2,...: at each M ms after the first ring
+ * came a SET turns the flag over (Silent to Enabled and back, mid-stream), logged ("beside N
+ * at T").
+ *
  * --from-ring: --bye-after-ms, --die-after-ms, --quit-after-ms, --freeze-after-ms and
  * --gap-at-ms count from the first ring that came, none before one came. From its own start
  * they also counted whatever the rig spent before the player's stream existed: a player's
@@ -1168,6 +1173,8 @@ int main(int argc, char **argv)
 	const char *sock_path = NULL, *log_path = NULL;
 	double lead_ms = 10, declared_ms = 20, offset_ms = 0;
 	long linger_ms = 0, quit_after = -1;
+	int beside = 0, beside_n = 0, beside_k = 0;
+	long beside_at[8];
 	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0, offset_after = -1;
 	double declare_ms = 0, offset_to_ms = 0;
 	unsigned codecs = 0;
@@ -1190,6 +1197,10 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(a, "--no-pause")) {
 			no_pause = 1;
+			continue;
+		}
+		if (!strcmp(a, "--beside")) {
+			beside = 1;
 			continue;
 		}
 		if (!strcmp(a, "--follow-rate")) {
@@ -1252,6 +1263,10 @@ int main(int argc, char **argv)
 			offset_to_ms = c ? atof(c + 1) : 0;
 		}
 		else if (!strcmp(a, "--proto")) proto = (uint32_t)atoi(v);
+		else if (!strcmp(a, "--beside-at-ms")) {
+			for (const char *c = v; c && *c && beside_n < 8; c = strchr(c, ',') ? strchr(c, ',') + 1 : NULL)
+				beside_at[beside_n++] = atol(c);
+		}
 		else if (!strcmp(a, "--capture")) cap_b = atol(v);
 		else if (!strcmp(a, "--capture-low")) cap_low = atol(v);
 		else if (!strcmp(a, "--capture-set")) cap_set = atol(v);
@@ -1299,7 +1314,7 @@ int main(int argc, char **argv)
 		close(sock);
 		return 0;
 	}
-	struct yse_rmsg h = { .type = YSE_RMSG_HELLO, .proto = proto, .codecs = codecs, .flags = (no_pause ? 0 : YSE_RFLAG_PAUSES) | (keeps ? YSE_RFLAG_KEEPS : 0),
+	struct yse_rmsg h = { .type = YSE_RMSG_HELLO, .proto = proto, .codecs = codecs, .flags = (no_pause ? 0 : YSE_RFLAG_PAUSES) | (keeps ? YSE_RFLAG_KEEPS : 0) | (beside ? YSE_RFLAG_BESIDE : 0),
 			      .vs_offset_ns = (int64_t)(offset_ms * 1e6), .lead_ns = (int64_t)(lead_ms * 1e6),
 			      .declared_ns = (int64_t)(declared_ms * 1e6) };
 	send(sock, &h, sizeof(h), MSG_NOSIGNAL);
@@ -1336,6 +1351,13 @@ int main(int argc, char **argv)
 			send(sock, &h, sizeof(h), MSG_NOSIGNAL);
 			LOG("declared %.1f ms at %llu", declare_ms, (unsigned long long)now_raw());
 			declare_after = -1;
+		}
+		if (beside_k < beside_n && first_ring_at && now_raw() - first_ring_at >= (uint64_t)beside_at[beside_k] * 1000000ull) {
+			h.type = YSE_RMSG_SET;
+			h.flags ^= YSE_RFLAG_BESIDE;
+			send(sock, &h, sizeof(h), MSG_NOSIGNAL);
+			LOG("beside %d at %llu", (h.flags & YSE_RFLAG_BESIDE) ? 1 : 0, (unsigned long long)now_raw());
+			beside_k++;
 		}
 		if (offset_after >= 0 && first_ring_at && now_raw() - first_ring_at >= (uint64_t)offset_after * 1000000ull) {
 			h.type = YSE_RMSG_SET;

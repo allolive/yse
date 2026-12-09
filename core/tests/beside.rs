@@ -1,0 +1,394 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! HDMI alongside Virtual Sound (engine/beside.rs) against what the fakes played. The stand-in
+//! renderer plays through a PCM of its own (`yfake_c`: an analog, S/PDIF or USB output, not the
+//! engine's), the engine's HDMI is `yfake_a`. Each output is checked on its own against the
+//! player's told delay: the renderer's frames are heard where its timeline says (its Virtual
+//! Sound offset in it), the HDMI's where the told delay says with no offset, as with Virtual
+//! Sound off. Both fakes run on one clock (30 ppm off the player's: no clock trim on the rig,
+//! and the HDMI's drift is the trim's on the box), so what is measured is the placement.
+mod common;
+use common::hold::{time_errors, time_errors_h};
+use common::*;
+use std::time::{Duration, Instant};
+
+fn fakes() -> Vec<Fake> {
+    vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }]
+}
+const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000"];
+/// what a told delay on the renderer route is exact to (render.rs RENDER_EXACT_FRAMES), and the
+/// HDMI's placement to the nearest frame (half a frame more)
+const RENDER_EXACT_FRAMES: f64 = 1.5;
+const HDMI_EXACT_FRAMES: f64 = RENDER_EXACT_FRAMES + 0.5;
+
+fn wait_for(rig: &Rig, file: &str, what: &str, n: usize, secs: u64) {
+    let t0 = Instant::now();
+    while rig.read(file).matches(what).count() < n {
+        assert!(t0.elapsed() < Duration::from_secs(secs), "no '{what}' in {file}:\n{}", rig.read(file));
+        std::thread::sleep(Duration::from_millis(10));
+    }
+}
+
+fn renderer_codecs(rig: &Rig) -> u32 {
+    let b = std::fs::read(&rig.renderer_file).unwrap();
+    u32::from_le_bytes([b[12], b[13], b[14], b[15]])
+}
+
+fn played_on(inst: &[Instance], fake: &str) -> Vec<Instance> {
+    inst.iter().filter(|i| i.fake == fake).map(|i| Instance { fake: i.fake.clone(), inst: i.inst, rate: i.rate, ch: i.ch, fb: i.fb, ppm: i.ppm, fifo: i.fifo, t_open: i.t_open, t_start: i.t_start, frames: i.frames, underrun: i.underrun, under: i.under.clone(), pauses: i.pauses.clone(), path: i.path.clone() }).collect()
+}
+
+/// (lost, played twice) content frames, and the holes (index, frames), of the player's segment
+/// (the longest run's): a faded frame's two scaled samples read as a tag now and then, with
+/// another segment (the content's tags are sample values)
+fn holes(p: &Played) -> (u64, u64, Vec<(u32, u64)>) {
+    let (mut lost, mut dup, mut at) = (0u64, 0u64, Vec::new());
+    let mut seen = std::collections::HashSet::new();
+    let seg = p.runs.iter().max_by_key(|r| r.3).map_or(0, |r| r.0);
+    let runs: Vec<_> = p.runs.iter().copied().filter(|r| r.0 == seg && r.3 > 1).collect();
+    for r in &runs {
+        for i in 0..r.3 as u32 {
+            if !seen.insert((r.0, r.1 + i)) {
+                dup += 1;
+            }
+        }
+    }
+    for w in runs.windows(2) {
+        let (a, b) = (w[0], w[1]);
+        let end = a.1 as u64 + a.3;
+        if b.1 as u64 > end {
+            lost += b.1 as u64 - end;
+            at.push((a.1 + a.3 as u32, b.1 as u64 - end));
+        }
+    }
+    (lost, dup, at)
+}
+
+/// the raw instant the stub stamped `what` at in its log
+fn stub_at(rig: &Rig, tag: &str, what: &str, n: usize) -> u64 {
+    let log = std::fs::read_to_string(rig.writer_file(&format!("{tag}.stub"))).unwrap_or_default();
+    log.lines().filter_map(|l| l.find(what).map(|k| &l[k + what.len()..])).nth(n).and_then(|v| v.split_whitespace().next()?.parse().ok()).unwrap_or_else(|| panic!("no '{what}' #{n} in the stub's log:\n{log}"))
+}
+
+/// Silent (the default): the HDMI is left alone. Nothing is opened or written on it, never a
+/// mute; the renderer plays the stream on its own output, and the player is told the
+/// renderer's codecs as before
+#[test]
+fn silent_leaves_the_hdmi_untouched() {
+    let Some(mut rig) = Rig::new("beside_silent", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    assert_eq!(renderer_codecs(&rig), 0x1bc, "Silent: the player is told what the renderer decodes");
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "3"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    let inst = rig.output();
+    let hdmi = played_on(&inst, "yfake_a");
+    let vs = Played::new(&played_on(&inst, "yfake_c"));
+    eprintln!("silent: HDMI instances {}, renderer's output content runs {}", hdmi.len(), vs.runs.len());
+    assert!(!core.contains("HDMI alongside"), "{core}");
+    assert!(hdmi.is_empty(), "Silent opened the HDMI: {} instances", hdmi.len());
+    let (lost, dup, _) = holes(&vs);
+    assert_eq!((lost, dup), (0, 0));
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let (n, p99, max) = time_errors(&vs, &log, |t| t > t0 + 30_000_000);
+    eprintln!("silent: the renderer's output {n} samples, |error| p99 {p99:.2} max {max:.2} frames");
+    assert!(n >= 40 && max < RENDER_EXACT_FRAMES, "{n} {max}");
+}
+
+/// Enabled, from the start: both outputs play the stream, each on its own instant. The
+/// renderer's carries its Virtual Sound offset (5 ms earlier), the HDMI none: it is heard when
+/// the told delay says, as with Virtual Sound off. The player is told no codec (it sends what
+/// its own settings say), and is offered the card's capabilities
+#[test]
+fn enabled_plays_the_hdmi_on_its_own_instant_beside_the_renderer() {
+    let Some(mut rig) = Rig::new("beside_enabled", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    assert_eq!(renderer_codecs(&rig), 0, "Enabled: the player is told no codec (its passthrough settings rule)");
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "4"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("advertis")).collect::<Vec<_>>().join("\n"));
+    assert!(core.contains("HDMI alongside placed"), "{core}");
+    assert!(core.contains("(the card's, in the renderer's order: HDMI plays alongside Virtual Sound)"), "{core}");
+    let inst = rig.output();
+    let hdmi = Played::new(&played_on(&inst, "yfake_a"));
+    let vs = Played::new(&played_on(&inst, "yfake_c"));
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let after = |t: u64| t > t0 + 100_000_000;
+    // the HDMI: the told delay, no offset
+    let (hn, hp99, hmax) = time_errors(&hdmi, &log, after);
+    // the renderer's output: 5 ms (240 frames) sooner than told
+    let (vn, vp99, vmax) = time_errors_h(&vs, &log, after, |_| -240.0);
+    let (vn0, _, v0max) = time_errors(&vs, &log, after);
+    let (hl, hd, hat) = holes(&hdmi);
+    let (vl, vd, _) = holes(&vs);
+    eprintln!(
+        "enabled: HDMI {hn} samples |error| p99 {hp99:.2} max {hmax:.2} frames, content lost {hl} {hat:?}, twice {hd}; renderer {vn} samples p99 {vp99:.2} max {vmax:.2} against its offset ({vn0} samples max {v0max:.2} against none); lost {vl}, twice {vd}"
+    );
+    assert!(hn >= 60, "{hn}");
+    assert!(hmax < HDMI_EXACT_FRAMES, "the HDMI off its instant: {hmax} frames");
+    assert!(vn >= 60 && vmax < RENDER_EXACT_FRAMES, "the renderer off its instant: {vmax} frames");
+    assert!(v0max > 200.0, "the renderer carries its offset: {v0max}");
+    assert_eq!((hl, hd, vl, vd), (0, 0, 0, 0), "{hat:?}");
+}
+
+/// Silent to Enabled and back mid-stream. The renderer's output plays on untouched (nothing
+/// lost, nothing twice, on its instant throughout); the HDMI joins faded in on its instant and
+/// leaves faded out, its backend closed after it: nothing written to it before the join or after
+/// the leave
+#[test]
+fn silent_to_enabled_and_back_mid_stream() {
+    let Some(mut rig) = Rig::new("beside_switch", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside-at-ms", "1500,3500"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "5"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let on_at = stub_at(&rig, "r", "beside 1 at", 0);
+    let off_at = stub_at(&rig, "r", "beside 0 at", 0);
+    let core = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
+    assert!(core.contains("HDMI alongside placed") && core.contains("HDMI alongside let go of backend"), "{core}");
+    let inst = rig.output();
+    let hdmi_inst = played_on(&inst, "yfake_a");
+    assert_eq!(hdmi_inst.len(), 1, "one HDMI instance, from the join to the leave");
+    let opened = hdmi_inst[0].t_open;
+    assert!(opened > on_at, "the HDMI opened before the Enabled ({opened} <= {on_at})");
+    let hdmi = Played::new(&hdmi_inst);
+    let vs = Played::new(&played_on(&inst, "yfake_c"));
+    // the renderer: untouched by either switch
+    let (vl, vd, vat) = holes(&vs);
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let (vn, _, vmax) = time_errors(&vs, &log, |t| t > t0 + 30_000_000);
+    // the HDMI: on its instant from its fade-in on, until its fade-out
+    let (hn, hp99, hmax) = time_errors(&hdmi, &log, |t| t > on_at + 200_000_000 && t + 200_000_000 < off_at);
+    let (hl, hd, hat) = holes(&hdmi);
+    // the join's fade-in: the HDMI's first frames with sound rise (faded frames are not tagged)
+    let d = hdmi_inst[0].data();
+    let fb = hdmi_inst[0].fb;
+    let level = |k: usize| i32::from_le_bytes([d[k * fb], d[k * fb + 1], d[k * fb + 2], d[k * fb + 3]]).unsigned_abs() as f64;
+    let first = (0..d.len() / fb).find(|&k| level(k) != 0.0).unwrap();
+    // the first frame of the content at full level: a tag followed by the next one (a faded
+    // frame's scaled samples read as a tag now and then, never two in sequence)
+    let tag = |k: usize| content(&d[k * fb..(k + 1) * fb]);
+    let tagged = (first..d.len() / fb - 1).find(|&k| tag(k).zip(tag(k + 1)).is_some_and(|(a, b)| a.0 == b.0 && a.1 + 1 == b.1)).unwrap();
+    // the content's tags are 2^31 and up: its first faded frame far under full, its last near it
+    eprintln!(
+        "switch: renderer {vn} samples max {vmax:.2} frames, lost {vl} {vat:?}, twice {vd}; HDMI {hn} samples p99 {hp99:.2} max {hmax:.2}, lost {hl} {hat:?}, twice {hd}; fade-in over {} frames, its first at {:.3} of full",
+        tagged - first,
+        level(first) / 2f64.powi(31)
+    );
+    assert_eq!((vl, vd), (0, 0), "the renderer's output was touched by a switch: {vat:?}");
+    assert!(vmax < RENDER_EXACT_FRAMES, "{vmax}");
+    assert!(hn >= 20 && hmax < HDMI_EXACT_FRAMES, "the HDMI off its instant: {hn} samples, {hmax} frames");
+    assert_eq!((hl, hd), (0, 0), "{hat:?}");
+    assert!((470..=482).contains(&(tagged - first)), "a 10 ms fade-in: {} frames", tagged - first);
+    assert!(level(first) < 0.01 * 2f64.powi(31), "{}", level(first));
+}
+
+/// Against the picture: the player's page says its picture is 25 ms behind its clock (δ). A
+/// first stream learns it, the next lands with it (as tests/delta_render.rs). The HDMI is
+/// heard 25 ms after the told instant, as a backend lands it with Virtual Sound off; the
+/// renderer's output 25 ms less its 5 ms offset. Each output on the picture by its own delay
+#[test]
+fn with_a_picture_delta_each_output_lands_its_own() {
+    let file = std::env::temp_dir().join(format!("yse-delta-prev-beside-{}", std::process::id()));
+    let _ = std::fs::remove_file(&file);
+    let f = file.display().to_string();
+    let core: Vec<&str> = [CORE, &["--delta-file", &f]].concat();
+    let Some(mut rig) = Rig::new("beside_delta", &fakes(), &core).rt() else { return };
+    let page = rig.page.display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let play = |tag: &str, secs: &str, seg: &str| {
+        let a = [PCM, &["--seconds", secs, "--page", &page, "--delta-ms", "25", "--settle-after", "0.3", "--seg", seg]].concat();
+        let (out, log) = rig.client(tag, &a);
+        assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+        log
+    };
+    let _ = play("a", "3.0", "0");
+    let log = play("b", "3.0", "1");
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let text = rig.read("core.log");
+    rig.stop();
+    let _ = std::fs::remove_file(&file);
+    assert!(text.contains("landed with delta_prev 25.000 ms"), "the second stream did not land with the learned delta: {text}");
+    let inst = rig.output();
+    let hdmi = Played::new(&played_on(&inst, "yfake_a"));
+    let vs = Played::new(&played_on(&inst, "yfake_c"));
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let after = |t: u64| t > t0 + 100_000_000;
+    let delta = 25e-3 * 48000.0;
+    let (hn, _, hmax) = time_errors_h(&hdmi, &log, after, |_| delta);
+    let (vn, _, vmax) = time_errors_h(&vs, &log, after, |_| delta - 240.0);
+    let (hn0, _, h0max) = time_errors(&hdmi, &log, after);
+    eprintln!("delta: HDMI {hn} samples, max {hmax:.2} frames off told + δ ({hn0} samples max {h0max:.2} off told); renderer {vn} samples max {vmax:.2} off told + δ - offset");
+    assert!(hn >= 40 && hmax < HDMI_EXACT_FRAMES, "the HDMI off told + δ: {hn} {hmax}");
+    assert!(vn >= 40 && vmax < RENDER_EXACT_FRAMES, "the renderer off told + δ - offset: {vn} {vmax}");
+    assert!(h0max > delta - 2.0, "the HDMI carries δ: {h0max}");
+}
+
+/// One seek (the player's flush) and one pause with the clock stopped (Kodi's pause: the
+/// renderer route's pause hold) while the HDMI plays alongside: the HDMI's tail is cut at the
+/// flush and it lands again on the new content's instant; at the pause it stops, and at the
+/// restart it goes on from its first frame not played, on its instant. Nothing plays twice on
+/// either output
+#[test]
+fn a_seek_and_a_pause_keep_the_hdmi_on_its_instant() {
+    let Some(mut rig) = Rig::new("beside_seek_pause", &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "6", "--page", &page, "--script", "1.5:flush,3.5:stop:500"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
+    let inst = rig.output();
+    let hdmi = Played::new(&played_on(&inst, "yfake_a"));
+    let vs = Played::new(&played_on(&inst, "yfake_c"));
+    let (_, hd, _) = holes(&hdmi);
+    let (_, vd, _) = holes(&vs);
+    let ev = |what: &str| log.events.iter().find(|e| e.0 == what).map(|e| e.2).unwrap_or_else(|| panic!("no {what} event: {:?}", log.events));
+    let (flush, stop) = (ev("flush"), ev("stop"));
+    // away from the two events (200 ms after each, the pause's 500 ms with it)
+    let calm = |t: u64| t > log.samples[0].t1 + 100_000_000 && !(t + 300_000_000 > flush && t < flush + 200_000_000) && !(t + 300_000_000 > stop && t < stop + 700_000_000);
+    let (hn, _, hmax) = time_errors(&hdmi, &log, calm);
+    let (vn, _, vmax) = time_errors(&vs, &log, calm);
+    let after_flush = |t: u64| t > flush + 200_000_000 && t + 300_000_000 < stop;
+    let after_stop = |t: u64| t > stop + 700_000_000;
+    let (fn_, _, fmax) = time_errors(&hdmi, &log, after_flush);
+    let (sn, _, smax) = time_errors(&hdmi, &log, after_stop);
+    eprintln!("seek+pause: HDMI {hn} samples max {hmax:.2} (after the seek {fn_} max {fmax:.2}, after the pause {sn} max {smax:.2}), twice {hd}; renderer {vn} samples max {vmax:.2}, twice {vd}");
+    assert!(core.contains("HDMI alongside placed"), "{core}");
+    assert_eq!((hd, vd), (0, 0), "content played twice");
+    assert!(fn_ >= 10 && fmax < HDMI_EXACT_FRAMES, "after the seek: {fn_} {fmax}");
+    assert!(sn >= 10 && smax < HDMI_EXACT_FRAMES, "after the pause: {sn} {smax}");
+    assert!(vn >= 40 && vmax < RENDER_EXACT_FRAMES, "{vn} {vmax}");
+}
+
+/// a channel tag of the client's --chtags in channel `c`: the SND_CHMAP position it was written
+/// for (its low byte is the channel it was written in, which a move to another channel keeps)
+fn tag_pos(frame: &[u8], c: usize) -> Option<u32> {
+    let v = u32::from_le_bytes([frame[c * 4], frame[c * 4 + 1], frame[c * 4 + 2], frame[c * 4 + 3]]);
+    (v >> 24 == 0x7a).then_some((v >> 8) & 0xffff)
+}
+
+/// 7.1 PCM: the player writes it in the renderer's order (the card's 7.1 offered in it), the
+/// renderer's output gets it so, and the HDMI gets every channel where the card's own map plays
+/// it (the fake card's 7.1: FL FR FC LFE SL SR RL RR), its map set on the card's PCM for it
+#[test]
+fn the_hdmi_gets_each_channel_where_the_card_plays_it() {
+    let Some(mut rig) = Rig::new("beside_chmap", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, _) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "8", "--chtags", "--seconds", "2"]);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    assert!(out.status.success(), "{err}");
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    // multichannel PCM goes to the card's surround PCM (its HDMI too: Kodi's rule, route.rs)
+    let meta = std::fs::read_to_string(rig.dir.join("yfake_b.meta")).unwrap_or_default();
+    eprintln!("{err}\n{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("advertis")).collect::<Vec<_>>().join("\n"));
+    // the renderer's 7.1: FL FR RL RR FC LFE SL SR
+    assert!(err.contains("map set 3,4,5,6,7,8,9,10"), "{err}");
+    assert!(core.contains("8 channels (the card's channel order)"), "{core}");
+    assert!(meta.contains("chmap 1 channels 8"), "the card's map set on the HDMI: {meta}");
+    let inst = rig.output();
+    let positions = |fake: &str| {
+        let i = played_on(&inst, fake);
+        let d = i[0].data();
+        let fb = i[0].fb;
+        // (the join's and the leave's faded frames carry no whole tags: left out)
+        (0..d.len() / fb).map(|k| &d[k * fb..(k + 1) * fb]).filter(|f| content(f).is_some()).map(|f| (2..8).map(|c| tag_pos(f, c)).collect::<Vec<_>>()).filter(|p| p.iter().all(Option::is_some)).collect::<Vec<_>>()
+    };
+    let hdmi = positions("yfake_b");
+    let vs = positions("yfake_c");
+    let want_hdmi: Vec<Option<u32>> = [7, 8, 9, 10, 5, 6].into_iter().map(Some).collect();
+    let want_vs: Vec<Option<u32>> = [5, 6, 7, 8, 9, 10].into_iter().map(Some).collect();
+    eprintln!("chmap: HDMI {} frames, first {:?}; renderer {} frames, first {:?}", hdmi.len(), hdmi.first(), vs.len(), vs.first());
+    assert!(hdmi.len() > 48000 && hdmi.iter().all(|p| *p == want_hdmi), "the HDMI's channels: {:?}", hdmi.iter().find(|p| **p != want_hdmi));
+    assert!(vs.len() > 48000 && vs.iter().all(|p| *p == want_vs), "the renderer's channels: {:?}", vs.iter().find(|p| **p != want_vs));
+}
+
+/// A bitstream the player passes through (its passthrough setting: AC-3 here) plays on the
+/// HDMI as it does with Virtual Sound off: whole bursts, every one bit-exact and in order from
+/// the join, pause bursts (never zeros) before the first, while the renderer takes it too
+#[test]
+fn a_passed_through_bitstream_plays_whole_on_the_hdmi() {
+    let Some(mut rig) = Rig::new("beside_iec", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, _) = rig.client("c", &["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "3"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
+    assert!(core.contains("HDMI alongside Virtual Sound: the bitstream on the card"), "{core}");
+    assert!(core.contains("on the renderer route"), "{core}");
+    let inst = rig.output();
+    let h = played_on(&inst, "yfake_a");
+    assert_eq!(h.len(), 1, "one HDMI instance");
+    let data = h[0].data();
+    // AC-3: 1536-frame bursts, Kodi's pause bursts 3 frames
+    let s = yse_core::iec::check_structure(&data, h[0].fb, 3);
+    let b = check_bursts(&data, h[0].fb, &s);
+    let steps: Vec<i64> = b.seqs.windows(2).map(|w| w[1] as i64 - w[0] as i64).filter(|&d| d != 1).collect();
+    eprintln!("iec: HDMI {} bursts ok, {} bad, seqs {:?}..{:?}, steps other than 1: {steps:?}, structure {:?}", b.ok, b.bad_crc, b.seqs.first(), b.seqs.last(), s);
+    assert!(b.ok > 60, "{}", b.ok);
+    assert_eq!(b.bad_crc, 0);
+    assert!(steps.is_empty(), "a burst skipped or played twice after the join: {steps:?}");
+    assert_eq!((s.overlaps, s.garbage_bytes), (0, 0), "{s:?}");
+}
+
+/// Virtual Sound Off (the renderer's BYE) while the HDMI plays alongside: the copy fades out and
+/// lets go of the PCM, and the stream goes to the HDMI direct, as with Virtual Sound off, on the
+/// told instant. Nothing plays twice; the HDMI's gap at the Off (the copy's close, the direct
+/// backend's open) is measured and said
+#[test]
+fn virtual_sound_off_hands_the_hdmi_to_the_direct_route() {
+    let Some(mut rig) = Rig::new("beside_off", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside", "--bye-after-ms", "2000", "--from-ring"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "4"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("to backend") || l.contains("detached")).collect::<Vec<_>>().join("\n"));
+    assert!(core.contains("its HDMI copy goes first") || core.contains("HDMI alongside let go"), "{core}");
+    assert!(core.contains("to backend"), "{core}");
+    let inst = rig.output();
+    let hdmi_inst = played_on(&inst, "yfake_a");
+    let hdmi = Played::new(&hdmi_inst);
+    let (_, dup, at) = holes(&hdmi);
+    // the gap: from the copy's last content frame heard to the direct route's first
+    let mut gap = 0.0f64;
+    for w in hdmi.runs.windows(2) {
+        if let (Some(a), Some(b)) = (hdmi.time_of(w[0].2 + w[0].3 - 1), hdmi.time_of(w[1].2)) {
+            gap = gap.max((b - a) / 1e6);
+        }
+    }
+    let off = log.samples.first().map_or(0, |s| s.t1) + 2_500_000_000;
+    let (n, _, max) = time_errors(&hdmi, &log, |t| t > off + 300_000_000);
+    eprintln!("off: HDMI instances {}, after the Off {n} samples max {max:.2} frames; twice {dup}; the HDMI's longest gap in the content {gap:.1} ms; holes {at:?}", hdmi_inst.len());
+    assert_eq!(dup, 0, "content played twice on the HDMI");
+    assert!(n >= 15 && max < RENDER_EXACT_FRAMES, "the direct route off the told instant: {n} {max}");
+}

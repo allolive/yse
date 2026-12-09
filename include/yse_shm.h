@@ -734,7 +734,9 @@ struct yse_render {
 
 /* The renderer's file, read by the player (/run/yse/renderer): created by the
  * core at its start, never removed. codecs = 1 << enum yse_codec for each
- * bitstream the attached renderer decodes, 0 with none attached. The core
+ * bitstream the attached renderer decodes, 0 with none attached, and 0 while
+ * the HDMI plays alongside it (YSE_RFLAG_BESIDE: the player sends what its own
+ * settings say, as with no renderer). The core
  * writes codecs, then the generation (release). caps_generation moves after
  * the session's advertised capabilities changed for the renderer (it came or
  * went, or they changed while it renders): a player that opened its device
@@ -798,6 +800,14 @@ enum yse_rmsg_type {
 #define YSE_RFLAG_PAUSES 1u /* HELLO, SET: the renderer takes PAUSE and RESUME */
 #define YSE_RFLAG_CUT 2u    /* RESUME: ended by a cut */
 #define YSE_RFLAG_KEEPS 4u  /* HELLO, SET: the renderer keeps its latency across a cut, PCM or bitstream (yse_render.cut_skip) */
+/* HELLO, SET: HDMI plays alongside the renderer. The renderer's output is not the HDMI (an
+ * analog, S/PDIF or USB output of its own), and the player's streams on the renderer route play
+ * on the HDMI too, exactly as with no renderer: the player is offered what the card offers
+ * (its passthrough and speaker settings obeyed, the renderer's file says no codec), each stream
+ * goes on the card's PCM in that format and lands on the picture as on a backend (the told
+ * timeline plus the picture's delta: Virtual Sound's own offset not in it), while the renderer
+ * keeps its own delay. Without it the HDMI is left alone. An older core ignores the bit */
+#define YSE_RFLAG_BESIDE 8u
 #define YSE_CUT_SKIP_SAID 0x80000000u
 
 struct yse_rmsg {

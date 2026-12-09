@@ -684,6 +684,9 @@ pub mod rflag {
     pub const CUT: u32 = 2;
     /// HELLO, SET: the renderer keeps its latency across a cut, PCM or bitstream (`Render::cut_skip`)
     pub const KEEPS: u32 = 4;
+    /// HELLO, SET: HDMI plays alongside the renderer, whose output is not the HDMI (yse_shm.h
+    /// YSE_RFLAG_BESIDE, engine/beside.rs)
+    pub const BESIDE: u32 = 8;
 }
 
 /// `Render::cut_skip`: said (the core keeps the renderer's latency across this cut)

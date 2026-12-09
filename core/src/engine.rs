@@ -673,6 +673,8 @@ struct Ctx {
     /// and whether that was said (`idle_say`)
     idle_since: u64,
     idle_said: bool,
+    /// on the renderer route with HDMI alongside it: the stream's copy on the card (engine/beside.rs)
+    beside: Option<beside::Beside>,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -849,6 +851,8 @@ pub struct Engine {
     pub(crate) vs_place: Option<vshold::VsPlace>,
     /// what is advertised is the renderer's (engine/vscaps.rs)
     advertised_vs: bool,
+    /// what was advertised was for HDMI alongside the renderer (engine/beside.rs)
+    advertised_beside: bool,
 }
 
 /// The first line of `delta_file`: its version (a file without it is not read).
@@ -1010,6 +1014,7 @@ impl Engine {
             ticks: 0,
             renderer,
             advertised_vs: false,
+            advertised_beside: false,
             vs: None,
             vs_stop: 0,
             vs_gate: None,
@@ -1436,8 +1441,10 @@ impl Engine {
         (name_str(&rd!(be, pcm)), rd!(be, format), rd!(be, rate), rd!(be, channels), rd!(be, codec), rd!(be, iec))
     }
 
+    /// the stream backend i carries: its route's, or its HDMI copy's (engine/beside.rs: never a
+    /// held carrier another placement may close or take)
     fn carriers(&self, i: usize) -> Option<usize> {
-        (0..MAX_STREAMS).find(|&s| self.slot(s).used.load(Ordering::Acquire) != 0 && self.slot(s).backend.load(Ordering::Acquire) == i as u32)
+        (0..MAX_STREAMS).find(|&s| self.slot(s).used.load(Ordering::Acquire) != 0 && self.slot(s).backend.load(Ordering::Acquire) == i as u32).or_else(|| self.beside_on(i))
     }
 
     /// write the pad pattern for a backend into the half not in use
@@ -1693,7 +1700,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, beside: None },
         );
     }
 
@@ -1736,6 +1743,11 @@ impl Engine {
                                 r.send_resume(c.slot as u32, c.id, now_raw_ns(), 0, true);
                             }
                             r.send_gone(c.slot as u32, c.id);
+                        }
+                        // its HDMI copy (engine/beside.rs): the stream ended, it plays out what it
+                        // holds and closes
+                        if let Some(b) = c.beside.take() {
+                            self.beside_gone(c.slot, b);
                         }
                         // a backend opened for it that never started holds no carrier: it goes,
                         // and so does one still opening or being assigned for it
@@ -3246,7 +3258,7 @@ impl Engine {
                 self.vs_deepen(s, id, frames);
             }
             // Virtual Sound On or Off: what the device advertises follows
-            if self.advertised_vs != self.renders() {
+            if self.advertised_vs != self.renders() || self.advertised_beside != self.beside() {
                 self.advertise();
             }
             self.read_page(now);
@@ -3349,6 +3361,7 @@ mod tests {
 }
 
 // the renderer route (Virtual Sound): after the macros above, which it uses
+mod beside;
 mod mbb;
 mod reland;
 mod vs;

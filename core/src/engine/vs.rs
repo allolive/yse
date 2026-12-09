@@ -222,6 +222,10 @@ impl Engine {
     /// a stream on the renderer goes to a backend: false until one is there
     #[allow(clippy::wrong_self_convention)] // a move of the stream, not a conversion
     pub(super) fn to_backend(&mut self, s: usize, now: u64) -> bool {
+        // its HDMI copy (engine/beside.rs) lets go of the PCM first
+        if self.beside_blocks(s) {
+            return false;
+        }
         self.route_switched = true;
         // the PCM the stream goes to still carries another stream (the
         // renderer's output, closing): one PCM opens once on the box, so wait
@@ -801,6 +805,8 @@ impl Engine {
         if c.rout.as_ref().is_some_and(|r| r.off_hold) {
             return self.off_land(s, now);
         }
+        // HDMI alongside (engine/beside.rs): the player's frames copied before the pump takes them
+        self.beside_tee(s);
         let tl_owned = self.slot(s).core_tl.load(Ordering::Acquire) == CORE_TL_OWNED;
         // the run dry under the renderer's output told up to now, before its mapping is read
         self.render_out_gaps();
@@ -1095,6 +1101,8 @@ impl Engine {
             unsafe { libc::write(c.evfd.as_raw_fd(), &one as *const u64 as *const libc::c_void, 8) };
         }
         pump.pad_dirty = false;
+        // HDMI alongside: fed to its instant from the timeline just published
+        self.beside_feed(s, now);
     }
 
     /// a stream claimed for the renderer whose renderer left before it started:

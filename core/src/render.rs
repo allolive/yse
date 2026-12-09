@@ -154,6 +154,10 @@ pub struct Renderer {
     pub pauses: bool,
     /// it keeps its latency across a cut, PCM or bitstream (HELLO's rflag::KEEPS, `Render::cut_skip`)
     pub keeps: bool,
+    /// HDMI plays alongside it (HELLO's rflag::BESIDE: its output is not the HDMI): the player is
+    /// offered the card's capabilities and told no codec, and its streams play on the card too
+    /// (engine/beside.rs)
+    pub beside: bool,
     /// the proto its HELLO said (PROTO_RENDERER_MIN..=PROTO): its messages and rings carry it
     pub proto: u32,
     file: Option<crate::shm::Map>,
@@ -174,7 +178,7 @@ impl Renderer {
             },
             None => None,
         };
-        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, keeps: false, proto: PROTO, file };
+        let r = Renderer { listen, conn: None, attached: false, lost: false, codecs: 0, vs_offset_ns: 0, lead_ns: 0, declared_ns: 0, pauses: false, keeps: false, beside: false, proto: PROTO, file };
         r.publish_file(0);
         Ok(r)
     }
@@ -232,8 +236,13 @@ impl Renderer {
                         self.declared_ns = m.declared_ns.max(0);
                         self.pauses = m.flags & rflag::PAUSES != 0;
                         self.keeps = m.flags & rflag::KEEPS != 0;
+                        let beside = m.flags & rflag::BESIDE != 0;
+                        if beside != self.beside || !was {
+                            log!("renderer: HDMI {}", if beside { "plays alongside it, as with Virtual Sound off" } else { "left alone (its output may be the HDMI)" });
+                        }
+                        self.beside = beside;
                         self.attached = true;
-                        self.publish_file(self.codecs);
+                        self.publish_file(self.said_codecs());
                         log!(
                             "renderer {}: codecs {:#x}, Virtual Sound offset {:.1} ms, lead {:.1} ms, latency {:.1} ms{}",
                             if was { "changed" } else { "attached" },
@@ -296,7 +305,15 @@ impl Renderer {
         self.codecs = 0;
         self.pauses = false;
         self.keeps = false;
+        self.beside = false;
         self.publish_file(0);
+    }
+
+    /// What the renderer's file tells the player it takes whatever its passthrough settings say:
+    /// the codecs it decodes, none while HDMI plays alongside it (the player then sends what it
+    /// sends the card with no renderer, so the HDMI gets the format it gets with Virtual Sound off)
+    pub fn said_codecs(&self) -> u32 {
+        if self.beside { 0 } else { self.codecs }
     }
 
     /// a stream's bitstream codec, or PCM, renders
@@ -681,7 +698,7 @@ pub fn fade_gain(k: u64, n: u64) -> f64 {
 }
 
 /// one frame's samples scaled by `g`, in place, in the stream's sample format (PCM only)
-fn scale_frame(f: &mut [u8], format: i32, g: f64) {
+pub(crate) fn scale_frame(f: &mut [u8], format: i32, g: f64) {
     match format {
         fmt::S16_LE => {
             for c in f.chunks_exact_mut(2) {

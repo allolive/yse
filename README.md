@@ -65,6 +65,17 @@ starts the holder and the core as systemd services.
   it, feeds the renderer silence while the player caches, and answers a timed
   start at once instead of measuring the renderer again. The core writes which bitstreams the
   renderer decodes to `/run/yse/renderer` for the player to read.
+- **HDMI alongside the renderer.** A renderer whose output is not the HDMI
+  (an analog, S/PDIF or USB output of its own) says in its HELLO or SET that
+  the HDMI plays alongside it (`YSE_RFLAG_BESIDE`). The player is then offered
+  the card's capabilities and told no codec in the renderer's file, so it
+  sends what it sends with no renderer; each of its streams on the renderer
+  route also plays on the card's PCM for its format, its channels where the
+  card plays them, each frame at the instant the player was told plus the
+  picture's δ (Virtual Sound's offset not in it), the clock trim following
+  it where the renderer route does not use the trim. It joins and leaves
+  faded (10 ms); without the flag nothing is written to the HDMI
+  (`core/src/engine/beside.rs`).
 - **No holder.** The plugin falls back to the card's own PCMs, routed by the
   same rule (`yse_route.h`).
 - The core says `READY=1` to systemd once it advertises what the backends
