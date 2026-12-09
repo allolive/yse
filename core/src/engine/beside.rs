@@ -35,12 +35,14 @@ use super::*;
 /// the join's and the leave's fade (render::fade_gain's shape), as long as a lip-sync cut's
 pub const FADE_NS: u64 = super::reland::FADE_NS;
 
-/// A frame is placed again (silence ahead of it, or the frames whose instant has passed
-/// skipped) when the HDMI is this far off its instant: twice the clock trim's deadband, which
-/// it holds the HDMI inside where it reaches it. Further off is a step (the holder padding
-/// under a late tick, a landing's new δ), never the clock's drift under the trim
-pub const RELAND_NS: f64 = 2.0 * crate::trim::DEADBAND_S * 1e9;
-const _: () = assert!(RELAND_NS > crate::trim::DEADBAND_S * 1e9);
+/// YSE_CORE_FAULT=beside-order0 (the rig): the copy's speed read by whole frames, the nearest
+/// (frames given twice or left out where the phase crosses one), as the stand-in renderer's
+/// --follow-rate does, so the content's tags stay whole and when each frame was heard is read
+/// from what the fake played. Never on the box: there the sinc reads between the frames
+fn fault_beside_order0() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "beside-order0"))
+}
 
 /// the HDMI copy of a player stream on the renderer route
 pub(super) struct Beside {
@@ -71,6 +73,14 @@ pub(super) struct Beside {
     stop_at: Option<(u64, u32)>,
     /// the client frame written next; None: placed again before the next write
     next: Option<u64>,
+    /// where between `next` and the frame after it the next frame is read (the copy's speed)
+    frac: f64,
+    /// the copy's speed (`resample`): PCM on a clock no trim reaches
+    follow: crate::resample::Follow,
+    /// the copy stopped (a pause, the player's frames run out): placed again when it goes on
+    held: bool,
+    /// a handover waits for the read to come to a whole frame (`beside_handover`)
+    align: bool,
     /// the first client frame not written yet: a placement never goes before it (nothing is
     /// played twice); 0 after a cut or a new generation
     unwritten: u64,
@@ -99,8 +109,8 @@ pub fn displacement_ns(t_next: f64, due: f64) -> f64 {
 /// The instant client frame `w` of the timeline `tl` is heard on the HDMI: what the player was
 /// told for it (H and the live re-lands' shift hidden: `h_total`, frames) plus the picture's δ
 /// (`delta_ns`) the landing took, as a backend lands it
-pub fn due_ns(tl: &crate::timeline::Snapshot, w: u64, h_total: i64, delta_ns: f64) -> f64 {
-    tl.t0_ns as f64 + ((tl.e - tl.x0) as f64 + w as f64 - tl.c_e as f64 - h_total as f64) * tl.ns_per_frame + delta_ns
+pub fn due_ns(tl: &crate::timeline::Snapshot, w: f64, h_total: i64, delta_ns: f64) -> f64 {
+    tl.t0_ns as f64 + ((tl.e - tl.x0) as f64 + w - tl.c_e as f64 - h_total as f64) * tl.ns_per_frame + delta_ns
 }
 
 /// The client frame due at instant `t` on the HDMI (`due_ns` the other way), fractional
@@ -211,6 +221,10 @@ impl Engine {
             seen: 0,
             stop_at: None,
             next: None,
+            frac: 0.0,
+            follow: Default::default(),
+            held: false,
+            align: false,
             unwritten: 0,
             cut_owed: false,
             joined: false,
@@ -242,7 +256,8 @@ impl Engine {
             self.streams.get_mut(&s).unwrap().beside = Some(b);
         } else if !want && has {
             let b = self.streams.get_mut(&s).unwrap().beside.as_mut().unwrap();
-            if !b.leaving {
+            // (a handover under way, `beside_handover`: the copy plays on until the stream takes it)
+            if !b.leaving && !b.align {
                 b.leaving = true;
                 log!("stream {s}: HDMI alongside Virtual Sound ends: faded out, its backend closes");
             }
@@ -410,31 +425,53 @@ impl Engine {
                 b.next = None;
             }
         }
-        // paused, or another generation not applied yet: nothing written, what was plays out
-        let Some(tl) = tl else { return };
+        // paused, or another generation not applied yet: nothing written, what was plays out; a
+        // resume places the next frame again
+        let Some(tl) = tl else {
+            b.held = true;
+            return;
+        };
         let inp = c.input();
         let h_total = if tl.latch_applied == 0 { 0 } else { inp.latch(tl.latch_applied).hide } + tl.hide_shift;
         let delta = super::reland::delta_used(&c.landing).unwrap_or(0.0);
         let fade_len = (b.rate as u64 * FADE_NS).div_ceil(1_000_000_000);
         let before_stop = |n: u64, b: &Beside| b.stop_at.is_none_or(|(at, _)| n < at);
-        // where the next frame goes: placed again when it is off its instant by a step (once it
-        // is written: the player's frames run out at its end, and the carrier plays on)
+        // a resume (the clock ran again after a pause) or the player's frames back after they ran
+        // out: placed again, its next frame on its instant (nothing skipped: the time between
+        // was the pause's, or the run dry's, on the HDMI as on the picture)
+        if b.held {
+            b.held = false;
+            if b.next.is_some() {
+                log!("stream {s}: HDMI alongside: the clock runs again: placed on its instant");
+                b.next = None;
+            }
+        }
         if let Some(n) = b.next
             && before_stop(n, b)
             && n < b.end
         {
-            let d = displacement_ns(t_next, due_ns(&tl, n, h_total, delta));
-            if d.abs() > RELAND_NS {
-                log!("stream {s}: HDMI alongside {:.3} ms off its instant at client frame {n}: placed again", d / 1e6);
-                b.next = None;
-            } else {
-                if b.trims {
-                    self.trim.residual_measured(0.0, d, now);
-                }
-                if now.saturating_sub(b.said.1) >= 10_000_000_000 && (d - b.said.0).abs() > crate::trim::DEADBAND_S * 1e9 {
-                    b.said = (d, now);
-                    log!("stream {s}: HDMI alongside {:+.3} ms from its instant{}", d / 1e6, if b.trims { "" } else { " (no clock trim reaches it)" });
-                }
+            // the copy's displacement against its instant: to the clock trim where it reaches the
+            // HDMI, else to the copy's own speed (PCM); a bitstream with neither plays on as it
+            // does with Virtual Sound off on such a box (nothing corrects it there either)
+            let d = displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta));
+            if b.trims {
+                self.trim.residual_measured(0.0, d, now);
+            } else if !b.iec {
+                b.follow.step(d, now);
+            }
+            if now.saturating_sub(b.said.1) >= 10_000_000_000 && (d - b.said.0).abs() > crate::trim::DEADBAND_S * 1e9 {
+                b.said = (d, now);
+                log!(
+                    "stream {s}: HDMI alongside {:+.3} ms from its instant ({})",
+                    d / 1e6,
+                    if b.trims {
+                        "the clock trim follows it".to_string()
+                    } else if b.iec {
+                        "a bitstream on a clock no trim reaches: as with Virtual Sound off".to_string()
+                    } else {
+                        format!("read {:+.1} ppm, its clock {:+.1} ppm", b.follow.rate * 1e6, b.follow.drift * 1e6)
+                    }
+                );
             }
         }
         if b.next.is_none() {
@@ -456,7 +493,7 @@ impl Engine {
             if lead > 0 {
                 beside_silence(b, out, pump, lead);
             }
-            b.next = Some(w);
+            (b.next, b.frac) = (Some(w), 0.0);
             if !b.joined {
                 b.joined = true;
                 b.fade_in_left = if b.iec { 0 } else { fade_len };
@@ -464,11 +501,23 @@ impl Engine {
             if b.trims {
                 self.trim.reanchor();
             }
+            b.follow.reanchor();
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_next - now as f64) / 1e6);
         }
-        let Some(mut n) = b.next else { return };
+        let Some(n) = b.next else { return };
         let limit = b.stop_at.map_or(b.end, |(at, _)| at.min(b.end));
         let want = target.saturating_sub(crate::pump::Output::fill(out));
+        if n >= b.end && want > 0 && crate::pump::Output::fill(out) <= rd!(be, start_frames) as u64 {
+            // the player's frames ran out under the copy (its end, or a stall): the holder pads
+            // now; when they come again they go on their instant
+            b.held = true;
+            return;
+        }
+        if !b.iec && !b.trims && (b.follow.rate != 0.0 || b.frac != 0.0 || b.align) {
+            self.beside_resampled(b, out, n, want, limit, fade_len);
+            return;
+        }
+        let mut n = n;
         let mut to = (n + want).min(limit);
         if b.iec && to < limit {
             // whole bursts only: up to the burst start at or after the target
@@ -484,6 +533,66 @@ impl Engine {
         b.next = Some(n);
         b.unwritten = b.unwritten.max(n);
         crate::pump::Output::commit(out, n, b.generation, 0, None, 0);
+    }
+
+    /// The copy read at its speed (`resample`): `want` frames from client frame `n` and its
+    /// fraction, each read between the tee's frames; while it aligns for a handover, the speed
+    /// takes the fraction to a whole frame (at most `MOST`), then reads frame for frame
+    fn beside_resampled(&mut self, b: &mut Beside, out: &mut BeOut, n: u64, want: u64, limit: u64, fade_len: u64) {
+        let rate = b.follow.rate;
+        let mut pos = (n, b.frac);
+        let mut buf = std::mem::take(&mut b.scratch);
+        buf.clear();
+        let mut made = 0u64;
+        let t = crate::resample::table();
+        let order0 = fault_beside_order0();
+        while made < want {
+            let (i, f) = pos;
+            if i + (crate::resample::HALF as u64) >= limit.min(b.end) {
+                break; // the frames past it to read between are not written yet
+            }
+            let at = buf.len();
+            buf.resize(at + b.fb_out, 0);
+            for (j, from) in b.from.iter().enumerate() {
+                let dst = &mut buf[at + j * b.sb..at + (j + 1) * b.sb];
+                let Some(c) = *from else { continue };
+                if f == 0.0 {
+                    dst.copy_from_slice(&b.frame(i)[c * b.sb..(c + 1) * b.sb]);
+                } else if order0 {
+                    // (the rig: whole frames, the nearest, so the content's tags stay readable)
+                    let k = if f < 0.5 { i } else { i + 1 };
+                    dst.copy_from_slice(&b.frame(k)[c * b.sb..(c + 1) * b.sb]);
+                } else {
+                    let first = b.first;
+                    let v = t.read(i as i64, f, |k| if k < first as i64 { 0.0 } else { crate::resample::sample(&b.frame(k as u64)[c * b.sb..], b.format) });
+                    crate::resample::put(dst, b.format, v);
+                }
+            }
+            if b.fade_in_left > 0 {
+                let k = fade_len - b.fade_in_left;
+                crate::render::scale_frame(&mut buf[at..], b.format, fade_in_gain(k, fade_len));
+                b.fade_in_left -= 1;
+            }
+            made += 1;
+            // aligning: the fraction's rest to the next whole frame at the most speed (the
+            // drift's speed set aside for those few frames), landing on it exactly
+            let step = if b.align { if f == 0.0 { 0.0 } else { (1.0 - f).min(crate::resample::MOST) } } else { rate };
+            let mut p = f + 1.0 + step;
+            if b.align && (p - p.round()).abs() < 1e-9 {
+                p = p.round();
+            }
+            pos = (i + p.floor() as u64, p - p.floor());
+        }
+        if made > 0 {
+            crate::pump::Output::write(out, &buf);
+        }
+        b.scratch = buf;
+        (b.next, b.frac) = (Some(pos.0), pos.1);
+        if b.align && b.frac == 0.0 {
+            b.follow.rate = 0.0;
+        }
+        b.unwritten = b.unwritten.max(pos.0);
+        crate::pump::Output::commit(out, pos.0, b.generation, 0, None, 0);
     }
 
     /// Leaving: the next frames faded out, the backend write-closed (it plays out what it holds
@@ -538,6 +647,134 @@ impl Engine {
         }
     }
 
+    /// Virtual Sound Off with the HDMI copy playing: the stream goes on the copy's backend, its
+    /// next frame right after the copy's last, no close, no reopen. The copy plays each client
+    /// frame at the instant told plus δ, which is where a backend plays it with Virtual Sound
+    /// off, so nothing moves on the HDMI: the told delay is kept where it was by the H the
+    /// direct route then tells with (the copy's place against what was told, carried in the
+    /// timeline's hide_shift, as a live re-land carries its step). An Off that replayed the
+    /// render ring instead (`off_land`) placed the renderer's frames, which carry its Virtual
+    /// Sound offset (its H is δ less the offset): the HDMI's content stepped by the offset.
+    ///
+    /// None: no copy to hand over (the Off goes as before; a copy that cannot be handed over
+    /// lets go first, `beside_blocks`). Some(false): not this tick (a latch, a cut or a landing
+    /// still to apply; the copy read between two frames, brought to a whole one first at the
+    /// resampler's most speed). Some(true): handed over
+    pub(super) fn beside_handover(&mut self, s: usize, now: u64) -> Option<bool> {
+        let mut b = self.streams.get_mut(&s)?.beside.take()?;
+        let back = |e: &mut Engine, b: Beside| {
+            if let Some(c) = e.streams.get_mut(&s) {
+                c.beside = Some(b);
+            }
+            Some(false)
+        };
+        let (Some(i), true, Some(n)) = (b.be, b.opened, b.next) else {
+            self.beside_leave(s, b);
+            return None;
+        };
+        let be = self.be(i);
+        let c = &self.streams[&s];
+        let (Some(pump), Some(class)) = (c.pump.as_ref(), self.route_for(c, None)) else {
+            self.beside_leave(s, b);
+            return None;
+        };
+        // the direct route's PCM and format must be the copy's (its channels the copy puts back)
+        let mut f = c.format();
+        f.channels = b.channels_out;
+        let same = route::route(self.cfg.family, &self.cfg.pcms, &f).is_ok_and(|k| (k.pcm.as_str(), k.format, k.rate, k.codec, k.iec) == (class.pcm.as_str(), class.format, class.rate, class.codec, class.iec))
+            && name_str(&rd!(be, pcm)) == class.pcm;
+        if !same || hw_pair(be).1 == 0 {
+            self.beside_leave(s, b);
+            return None;
+        }
+        let inp = c.input();
+        if b.cut_owed || b.stop_at.is_some() || pump.skip_to.is_some() || pump.pending_fill.is_some() || inp.latch_seq() != pump.latch_done
+            || rd!(be, cut_seq) != unsafe { (*be).cut_done.load(Ordering::Acquire) }
+        {
+            return back(self, b);
+        }
+        // (a join's fade-in finishes on the copy: the direct route writes the stream as it is)
+        if b.fade_in_left > 0 {
+            return back(self, b);
+        }
+        if b.frac != 0.0 {
+            if !b.align {
+                log!("stream {s}: Virtual Sound Off: the HDMI copy brought to a whole frame before the handover");
+            }
+            b.align = true;
+            return back(self, b);
+        }
+        let rd = pump.rd;
+        if n > rd || b.end < rd {
+            return back(self, b);
+        }
+        let Some(mut out) = b.out.take() else { return back(self, b) };
+        // the client frames the pump took and the copy has not played yet: after its last
+        let fade_len = (b.rate as u64 * FADE_NS).div_ceil(1_000_000_000);
+        let mut at = n;
+        while at < rd {
+            let end = if b.iec { b.burst_at_or_after(at + 1).unwrap_or(rd).min(rd) } else { rd };
+            b.render(at, end - at, fade_len);
+            crate::pump::Output::write(&mut out, &b.scratch);
+            at = end;
+        }
+        // where frame rd is heard on the HDMI now, against what the player was told for it
+        let tl = crate::timeline::Snapshot::read(unsafe { &*c.st });
+        let (x_hw, ns) = hw_line(be);
+        let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
+        let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
+        let npf = 1e9 / b.rate as f64;
+        let plugin_h = super::reland::plugin_hide(pump, &inp);
+        let h_now = plugin_h + pump.hide_shift;
+        let shift = match (tl, dma_next(be, out.written())) {
+            (Some(tl), Some(next_at)) if tl.running && tl.ns_per_frame > 0.0 => {
+                let t_rd = ns as f64 + (next_at as f64 - x_hw + fifo) * npf;
+                let told = due_ns(&tl, rd as f64, h_now, 0.0);
+                ((t_rd - told) / npf).round() as i64 - plugin_h
+            }
+            // (no running timeline: the copy's own, δ: the HDMI is where told plus δ says)
+            _ => (super::reland::delta_used(&c.landing).unwrap_or(0.0) / npf).round() as i64 - plugin_h,
+        };
+        let identity = b.iec || b.fb_in == b.fb_out && b.from.iter().enumerate().all(|(j, f)| *f == Some(j));
+        if !identity {
+            out.perm = Some(Box::new(Perm { from: b.from.clone(), fb_in: b.fb_in, sb: b.sb, buf: Vec::new() }));
+        }
+        let fade_left = b.fade_in_left;
+        let trims = b.trims;
+        let c = self.streams.get_mut(&s).unwrap();
+        let pump = c.pump.as_mut().unwrap();
+        let was = pump.hide_shift;
+        pump.hide_shift = shift;
+        crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
+        c.out = Some(out);
+        c.no_mbb = false;
+        c.reland_want = false;
+        let ro = c.rout.take();
+        let id = c.id;
+        wr!(be, s as u32, stream_slot);
+        wr!(be, u32::MAX, prev_backend);
+        self.slot(s).backend.store(i as u32, Ordering::Release);
+        self.route_switched = true;
+        if !trims {
+            self.trim_route(i);
+        }
+        if let Some(ro) = ro {
+            ro.close();
+            let _ = self.reaper.send(Reaped::Render(ro));
+        }
+        if let Some(r) = self.renderer.as_ref() {
+            r.send_gone(s as u32, id);
+        }
+        self.slot(s).core_tl.store(0, Ordering::Release);
+        let _ = now;
+        log!(
+            "stream {s}: to backend {i} from the renderer: its HDMI copy's backend and place taken over at client frame {rd} ({} frames of the copy's written first{}), hide_shift {was} -> {shift}: the told delay kept",
+            rd - n,
+            if fade_left > 0 { ", its fade-in finishing" } else { "" }
+        );
+        Some(true)
+    }
+
     /// A stream that leaves the renderer route lets its HDMI copy go first (it plays on the same
     /// PCM, which opens once): true while that copy still holds the PCM
     pub(super) fn beside_blocks(&mut self, s: usize) -> bool {
@@ -590,14 +827,14 @@ mod tests {
         let t = tl();
         let npf = 1e9 / 48000.0;
         // told: frame 2000 (c_e) is 480 frames past the driver point x0 at t0
-        assert!((due_ns(&t, 2000, 0, 0.0) - (5e9 + 480.0 * npf)).abs() < 1e-3);
+        assert!((due_ns(&t, 2000.0, 0, 0.0) - (5e9 + 480.0 * npf)).abs() < 1e-3);
         // H of 96 frames hidden from the told delay (δ 3 ms, an offset of 1 ms: H = 2 ms):
         // the HDMI hears it at the told instant plus δ, the renderer at plus H
         let h = 96;
         let told = 5e9 + (480.0 - h as f64) * npf;
-        assert!((due_ns(&t, 2000, h, 3e6) - (told + 3e6)).abs() < 1e-3);
+        assert!((due_ns(&t, 2000.0, h, 3e6) - (told + 3e6)).abs() < 1e-3);
         // and back
-        let w = frame_due_at(&t, due_ns(&t, 2123, h, 3e6), h, 3e6);
+        let w = frame_due_at(&t, due_ns(&t, 2123.0, h, 3e6), h, 3e6);
         assert!((w - 2123.0).abs() < 1e-9, "{w}");
     }
 
@@ -606,16 +843,16 @@ mod tests {
     #[test]
     fn a_live_re_land_moves_no_hdmi_instant() {
         let t = tl();
-        let before = due_ns(&t, 1900, 10, 0.0);
+        let before = due_ns(&t, 1900.0, 10, 0.0);
         // 48 frames of silence inserted after the ring's newest frame: e and H move by 48
         let mut u = t;
         u.e += 48;
         u.hide_shift += 48;
-        assert!((due_ns(&u, 1900, 10 + 48, 0.0) - before).abs() < 1e-3);
+        assert!((due_ns(&u, 1900.0, 10 + 48, 0.0) - before).abs() < 1e-3);
         // the player's next 48 frames dropped: c_e moves past them, H back by 48
         let mut v = t;
         v.c_e += 48;
-        assert!((due_ns(&v, 1900, 10 - 48, 0.0) - before).abs() < 1e-3);
+        assert!((due_ns(&v, 1900.0, 10 - 48, 0.0) - before).abs() < 1e-3);
     }
 
     #[test]

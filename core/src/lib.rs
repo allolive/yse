@@ -19,6 +19,7 @@ pub mod page;
 pub mod picprobe;
 pub mod pump;
 pub mod render;
+pub mod resample;
 pub mod route;
 pub mod shm;
 pub mod timeline;

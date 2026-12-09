@@ -260,13 +260,26 @@ struct BeOut {
     rate: u32,
     /// the last consistent (pointer, instant) the holder published
     hw_last: std::cell::Cell<(u64, u64)>,
+    /// the writer's frames in another channel layout than the backend's (a stream handed over
+    /// from its HDMI copy at Virtual Sound Off, engine/beside.rs): each frame put in the
+    /// backend's as it is written
+    perm: Option<Box<Perm>>,
+}
+
+/// A frame of the writer's in the backend's channels: for each backend channel the writer's
+/// that goes there (None: silence)
+pub(crate) struct Perm {
+    pub from: Vec<Option<usize>>,
+    pub fb_in: usize,
+    pub sb: usize,
+    pub buf: Vec<u8>,
 }
 
 impl BeOut {
     fn new(sess: *mut u8, be: *mut Backend, fb: usize) -> BeOut {
         let ring_off = rd!(be, ring_off) as usize;
         let ring_frames = rd!(be, ring_frames) as u64;
-        BeOut { be, ring: unsafe { sess.add(ring_off) }, ring_frames, fb, core_w: rd!(be, core_w), rate: rd!(be, rate), hw_last: std::cell::Cell::new((0, 0)) }
+        BeOut { be, ring: unsafe { sess.add(ring_off) }, ring_frames, fb, core_w: rd!(be, core_w), rate: rd!(be, rate), hw_last: std::cell::Cell::new((0, 0)), perm: None }
     }
 }
 
@@ -365,6 +378,29 @@ impl Output for BeOut {
         self.core_w
     }
     fn write(&mut self, b: &[u8]) {
+        if let Some(mut p) = self.perm.take() {
+            let n = b.len() / p.fb_in;
+            let mut buf = std::mem::take(&mut p.buf);
+            buf.clear();
+            buf.resize(n * self.fb, 0);
+            for k in 0..n {
+                beside::remap(&b[k * p.fb_in..(k + 1) * p.fb_in], &mut buf[k * self.fb..(k + 1) * self.fb], &p.from, p.sb);
+            }
+            self.write_frames(&buf);
+            p.buf = buf;
+            self.perm = Some(p);
+            return;
+        }
+        self.write_frames(b);
+    }
+    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
+        self.commit_frames(c_e, generation, applied, cut_from, hide_shift);
+    }
+}
+
+impl BeOut {
+    /// frames already in the backend's layout
+    fn write_frames(&mut self, b: &[u8]) {
         let frames = (b.len() / self.fb) as u64;
         let be = unsafe { &*self.be };
         let w = be.ub_w.load(Ordering::Relaxed);
@@ -385,7 +421,7 @@ impl Output for BeOut {
         }
         self.core_w += frames;
     }
-    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
+    fn commit_frames(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
         let be = self.be;
         let w = self.core_w;
         seq_write(unsafe { &(*be).cseq }, || {
@@ -3350,7 +3386,7 @@ mod tests {
         let mut be: Box<Backend> = Box::new(unsafe { std::mem::zeroed() });
         be.hw_total.store(1000, Ordering::Relaxed);
         be.hw_core_end.store(1500, Ordering::Relaxed);
-        let out = BeOut { be: &mut *be, ring: std::ptr::null_mut(), ring_frames: 4096, fb: 4, core_w: 0, rate: 48000, hw_last: std::cell::Cell::new((0, 0)) };
+        let out = BeOut { be: &mut *be, ring: std::ptr::null_mut(), ring_frames: 4096, fb: 4, core_w: 0, rate: 48000, hw_last: std::cell::Cell::new((0, 0)), perm: None };
         assert_eq!(out.fill(), 500); // ns 0: stopped, the pointer as read
         be.hw_seq.store(7, Ordering::Relaxed);
         be.hw_total.store(1400, Ordering::Relaxed);

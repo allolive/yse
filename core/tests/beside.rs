@@ -358,14 +358,15 @@ fn a_passed_through_bitstream_plays_whole_on_the_hdmi() {
     assert_eq!((s.overlaps, s.garbage_bytes), (0, 0), "{s:?}");
 }
 
-/// Virtual Sound Off (the renderer's BYE) while the HDMI plays alongside: the copy fades out and
-/// lets go of the PCM, and the stream goes to the HDMI direct, as with Virtual Sound off, on the
-/// told instant. Nothing plays twice; the HDMI's gap at the Off (the copy's close, the direct
-/// backend's open) is measured and said
+/// Virtual Sound Off (the renderer's BYE) while the HDMI plays alongside, the renderer 5 ms
+/// early (its offset): the stream goes on the copy's backend, no close and no reopen, its next
+/// frame right after the copy's last. One HDMI instance throughout, nothing lost or played twice
+/// on it, no gap, and every frame where the told delay says, before the Off and after (the
+/// offset never reaches the HDMI: the copy carried none, and the told delay is kept)
 #[test]
-fn virtual_sound_off_hands_the_hdmi_to_the_direct_route() {
+fn virtual_sound_off_takes_the_hdmi_copy_over_with_no_gap_and_no_step() {
     let Some(mut rig) = Rig::new("beside_off", &fakes(), CORE).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside", "--bye-after-ms", "2000", "--from-ring"]);
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--bye-after-ms", "2000", "--from-ring"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let (out, log) = rig.client("c", &[PCM, &["--seconds", "4"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -373,22 +374,107 @@ fn virtual_sound_off_hands_the_hdmi_to_the_direct_route() {
     let core = rig.read("core.log");
     rig.stop();
     eprintln!("{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("to backend") || l.contains("detached")).collect::<Vec<_>>().join("\n"));
-    assert!(core.contains("its HDMI copy goes first") || core.contains("HDMI alongside let go"), "{core}");
-    assert!(core.contains("to backend"), "{core}");
+    assert!(core.contains("its HDMI copy's backend and place taken over"), "{core}");
     let inst = rig.output();
     let hdmi_inst = played_on(&inst, "yfake_a");
     let hdmi = Played::new(&hdmi_inst);
-    let (_, dup, at) = holes(&hdmi);
-    // the gap: from the copy's last content frame heard to the direct route's first
-    let mut gap = 0.0f64;
-    for w in hdmi.runs.windows(2) {
-        if let (Some(a), Some(b)) = (hdmi.time_of(w[0].2 + w[0].3 - 1), hdmi.time_of(w[1].2)) {
-            gap = gap.max((b - a) / 1e6);
+    let (lost, dup, at) = holes(&hdmi);
+    // the longest time between two content frames heard in a row on the HDMI
+    let mut gap = (0.0f64, (0u32, 0u32), 0u64);
+    // (the player's content runs, in order: a faded frame's samples read as a tag now and then)
+    let seg = hdmi.runs.iter().max_by_key(|r| r.3).map_or(0, |r| r.0);
+    let runs: Vec<_> = hdmi.runs.iter().copied().filter(|r| r.0 == seg && r.3 > 1).collect();
+    for w in runs.windows(2) {
+        if let (Some(a), Some(b)) = (hdmi.time_of(w[0].2 + w[0].3 - 1), hdmi.time_of(w[1].2))
+            && (b - a) / 1e6 > gap.0
+        {
+            gap = ((b - a) / 1e6, (w[0].1 + w[0].3 as u32 - 1, w[1].1), w[1].2 - (w[0].2 + w[0].3));
         }
     }
-    let off = log.samples.first().map_or(0, |s| s.t1) + 2_500_000_000;
-    let (n, _, max) = time_errors(&hdmi, &log, |t| t > off + 300_000_000);
-    eprintln!("off: HDMI instances {}, after the Off {n} samples max {max:.2} frames; twice {dup}; the HDMI's longest gap in the content {gap:.1} ms; holes {at:?}", hdmi_inst.len());
-    assert_eq!(dup, 0, "content played twice on the HDMI");
-    assert!(n >= 15 && max < RENDER_EXACT_FRAMES, "the direct route off the told instant: {n} {max}");
+    eprintln!("off: the longest gap {:.3} ms, between content {:?}, {} frames not the player's between", gap.0, gap.1, gap.2);
+    let gap = gap.0;
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let (n, p99, max) = time_errors(&hdmi, &log, |t| t > t0 + 100_000_000);
+    eprintln!("off: HDMI instances {}, {n} samples p99 {p99:.2} max {max:.2} frames off the told instant across the Off; lost {lost} {at:?}, twice {dup}, longest gap {gap:.3} ms, silence fill inside {}", hdmi_inst.len(), hdmi.inner_underrun);
+    assert_eq!(hdmi_inst.len(), 1, "the HDMI was closed and opened again");
+    assert_eq!((lost, dup), (0, 0), "{at:?}");
+    assert!(gap < 0.03, "a gap in the HDMI's content: {gap} ms");
+    assert_eq!(hdmi.inner_underrun, 0);
+    assert!(n >= 60 && max < HDMI_EXACT_FRAMES, "the HDMI off its instant across the Off: {n} {max}");
+}
+
+/// No clock trim (--no-trim; the rig has none either) and the HDMI's clock 200 ppm off the
+/// renderer's output's (its fake at 230 ppm, the renderer's at 30: the HDMI runs fast): the copy
+/// is read slower to follow it, never a frame put in or left out by a placement. It reads frame for frame until it
+/// is the trim's deadband off, then follows the clock, its drift learned. The rig reads the
+/// copy's speed by whole frames (YSE_CORE_FAULT=beside-order0) so the content's tags stay whole;
+/// on the box the sinc reads between them (resample.rs tests its accuracy)
+#[test]
+fn with_no_trim_the_copy_follows_a_drifting_clock_by_its_speed() {
+    let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
+    let core: Vec<&str> = [CORE, &["--no-trim"]].concat();
+    let Some(mut rig) = Rig::new("beside_drift", &fakes, &core).rt() else { return };
+    rig.reap_core();
+    rig.start_core_env(&[("YSE_CORE_FAULT", "beside-order0")]);
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "45"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core_log = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core_log.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
+    assert!(!core_log.contains("placed again") && !core_log.contains("placed on its instant"), "a placement mid-stream: {core_log}");
+    assert_eq!(core_log.matches("HDMI alongside placed").count(), 1, "one placement, at the join");
+    let inst = rig.output();
+    let hdmi = Played::new(&played_on(&inst, "yfake_a"));
+    let t0 = log.samples.first().map_or(0, |s| s.t1);
+    let at = |from: u64, to: u64| time_errors(&hdmi, &log, move |t| t > t0 + from * 1_000_000_000 && t <= t0 + to * 1_000_000_000);
+    let ms = |f: f64| f / 48.0;
+    let mut by5 = Vec::new();
+    // (from the first write past the prefill: before it the renderer route tells its declared latency)
+    by5.push(time_errors(&hdmi, &log, |t| t > t0 + 100_000_000 && t <= t0 + 5_000_000_000).2);
+    for k in 1..9 {
+        by5.push(at(k * 5, k * 5 + 5).2);
+    }
+    let (n_late, p99_late, max_late) = at(35, 46);
+    // what order zero does to the content read slower: a frame given twice where the phase
+    // crosses one, never one left out
+    let (lost, dup, _) = holes(&hdmi);
+    eprintln!(
+        "drift: the worst off its instant each 5 s (ms): {:?}; from 35 s on {n_late} samples p99 {p99_late:.2} max {max_late:.2} frames; frames given twice by order zero {dup} (200 ppm of the run after the deadband: about {:.0}), left out {lost}",
+        by5.iter().map(|f| (ms(*f) * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
+        42.5 * 48000.0 * 200e-6
+    );
+    assert!(n_late >= 80 && max_late < HDMI_EXACT_FRAMES + 0.5, "the copy off its instant once its drift is learned: {max_late}");
+    assert_eq!(lost, 0, "a frame left out while read slower");
+}
+
+/// A bitstream on a clock no trim reaches, 200 ppm off: nothing can read it between its frames,
+/// and the engine does with it what it does with Virtual Sound off on such a box: plays it on,
+/// burst after burst, nothing placed again, put in or left out (the displacement said in the log)
+#[test]
+fn with_no_trim_a_bitstream_plays_on_as_with_virtual_sound_off() {
+    let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
+    let core: Vec<&str> = [CORE, &["--no-trim"]].concat();
+    let Some(mut rig) = Rig::new("beside_drift_iec", &fakes, &core).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let (out, _) = rig.client("c", &["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "12"]);
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core_log = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core_log.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
+    assert_eq!(core_log.matches("HDMI alongside placed").count(), 1, "one placement, at the join: {core_log}");
+    let h = played_on(&rig.output(), "yfake_a");
+    let data = h[0].data();
+    let st = yse_core::iec::check_structure(&data, h[0].fb, 3);
+    let b = check_bursts(&data, h[0].fb, &st);
+    let steps: Vec<i64> = b.seqs.windows(2).map(|w| w[1] as i64 - w[0] as i64).filter(|&d| d != 1).collect();
+    eprintln!("iec drift: {} bursts ok, {} bad, steps other than 1 {steps:?}", b.ok, b.bad_crc);
+    assert!(b.ok > 350 && b.bad_crc == 0 && steps.is_empty());
+    assert_eq!((st.overlaps, st.garbage_bytes), (0, 0));
 }

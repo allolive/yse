@@ -1,0 +1,271 @@
+// SPDX-License-Identifier: GPL-2.0-or-later
+//! Reading a PCM stream between its frames, a little faster or slower: the HDMI copy's clock
+//! correction where no clock trim reaches the HDMI (engine/beside.rs).
+//!
+//! - A full-band Kaiser-windowed sinc, `HALF` frames each side of the point read (beta 9: side
+//!   lobes 90 dB down), its table `PHASES` points between two frames, read between two points
+//!   linearly. On a whole frame it is that frame bit for bit (the sinc is 1 there and 0 on every
+//!   other frame), so a stream read at speed 1 from a whole frame is the stream unchanged.
+//! - The speed moves at most `MOST` off 1 (0.2 %, 3.5 cents): the pitch JND of a steady tone at
+//!   its most acute, about 0.2 % from 500 Hz to 2 kHz at 40 dB SL and more (Wier, Jesteadt and
+//!   Green 1977, "Frequency discrimination as a function of frequency and sensation level",
+//!   JASA 61(1)), binaurald's warp limit (player/warp.rs MOST) for the same reason.
+//! - The loop (`Follow`): the copy's displacement against its instant, averaged over `WINDOW_NS`;
+//!   the clock's own drift measured from how that moves less the speed applied, filtered over
+//!   `TAU_DRIFT_S`, cancelled, and what is left walked out over `TAU_S`. The drift's estimate
+//!   does not depend on the displacement's own loop (what the displacement moved by plus the
+//!   speed applied is the drift whatever the speed), so the two time constants are free of each
+//!   other and the loop stable for any pair: `TAU_S` is the trim's own time constant's tenth
+//!   (trim::TAU_S, which a hardware clock's slew limit sets; a resampler moves at once),
+//!   `TAU_DRIFT_S` the trim's.
+//! - It reads frame for frame, the stream bit for bit, until the displacement leaves the trim's
+//!   deadband (trim::DEADBAND_S, 0.5 ms: what the trim holds the HDMI inside with Virtual Sound
+//!   off, the picture's genlock phase noise); from then on (`engaged`) it follows the clock.
+//!   Two clocks that do not drift apart are never resampled.
+//!
+//! Nothing here allocates once made.
+
+/// Frames read each side of a point.
+pub const HALF: usize = 48;
+const TAPS: usize = 2 * HALF;
+/// Points between two frames in the table.
+const PHASES: usize = 512;
+const BETA: f64 = 9.0;
+/// The most the speed moves off 1 (0.2 %: the module doc).
+pub const MOST: f64 = 2e-3;
+/// The displacement's time constant, s.
+pub const TAU_S: f64 = crate::trim::TAU_S / 10.0;
+/// The drift's filter, s.
+pub const TAU_DRIFT_S: f64 = crate::trim::TAU_S;
+/// The displacement is averaged over this long before the loop moves (its reads a tick apart
+/// carry the pointer's jitter, a frame's fraction: over 100 ms that is under a ppm).
+pub const WINDOW_NS: u64 = 100_000_000;
+
+fn bessel_i0(x: f64) -> f64 {
+    let (mut sum, mut term, mut k) = (1.0, 1.0, 1.0);
+    loop {
+        term *= (x / (2.0 * k)) * (x / (2.0 * k));
+        sum += term;
+        if term < 1e-17 * sum {
+            return sum;
+        }
+        k += 1.0;
+    }
+}
+
+/// The table: row p (p / PHASES of a frame past a frame), tap m (frame m + 1 - HALF from it)
+pub struct Table {
+    h: Vec<f32>,
+}
+
+impl Table {
+    pub fn new() -> Table {
+        let mut h = vec![0f32; (PHASES + 1) * TAPS];
+        let i0b = bessel_i0(BETA);
+        for p in 0..=PHASES {
+            let f = p as f64 / PHASES as f64;
+            for m in 0..TAPS {
+                let j = m as f64 + 1.0 - HALF as f64;
+                let t = j - f;
+                let v = if t == 0.0 {
+                    1.0
+                } else if f == 0.0 {
+                    0.0 // a whole frame: exactly none of the others
+                } else {
+                    let x = t / HALF as f64;
+                    let w = if x.abs() >= 1.0 { 0.0 } else { bessel_i0(BETA * (1.0 - x * x).sqrt()) / i0b };
+                    (std::f64::consts::PI * t).sin() / (std::f64::consts::PI * t) * w
+                };
+                h[p * TAPS + m] = v as f32;
+            }
+        }
+        Table { h }
+    }
+
+    /// The value at `frac` (0..1) past frame `at` of one channel, `x(k)` its frames
+    pub fn read(&self, at: i64, frac: f64, x: impl Fn(i64) -> f64) -> f64 {
+        if frac == 0.0 {
+            return x(at);
+        }
+        let q = frac * PHASES as f64;
+        let p = (q as usize).min(PHASES - 1);
+        let a = q - p as f64;
+        let (r0, r1) = (&self.h[p * TAPS..(p + 1) * TAPS], &self.h[(p + 1) * TAPS..(p + 2) * TAPS]);
+        let mut s = 0.0;
+        for m in 0..TAPS {
+            let c = r0[m] as f64 + a * (r1[m] as f64 - r0[m] as f64);
+            s += c * x(at + m as i64 + 1 - HALF as i64);
+        }
+        s
+    }
+}
+
+impl Default for Table {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// The one table, made once (`prime`: before the first tick)
+pub fn table() -> &'static Table {
+    static T: std::sync::OnceLock<Table> = std::sync::OnceLock::new();
+    T.get_or_init(Table::new)
+}
+
+/// made before the engine ticks: nothing of it is made on a tick
+pub fn prime() {
+    let _ = table();
+}
+
+/// A sample of a frame as a number, in the stream's format (full scale 1)
+pub fn sample(b: &[u8], format: i32) -> f64 {
+    use crate::shm::fmt;
+    match format {
+        fmt::S16_LE => i16::from_le_bytes([b[0], b[1]]) as f64 / 32768.0,
+        fmt::S24_LE => ((i32::from_le_bytes([b[0], b[1], b[2], b[3]]) << 8) >> 8) as f64 / 8388608.0,
+        fmt::S24_3LE => ((i32::from_le_bytes([0, b[0], b[1], b[2]])) >> 8) as f64 / 8388608.0,
+        fmt::S32_LE => i32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64 / 2147483648.0,
+        fmt::FLOAT_LE => f32::from_le_bytes([b[0], b[1], b[2], b[3]]) as f64,
+        _ => 0.0,
+    }
+}
+
+/// A number as a sample in the stream's format, rounded and held to full scale
+pub fn put(b: &mut [u8], format: i32, v: f64) {
+    use crate::shm::fmt;
+    let q = |full: f64, lo: f64, hi: f64| (v * full).round().clamp(lo, hi);
+    match format {
+        fmt::S16_LE => b[..2].copy_from_slice(&(q(32768.0, -32768.0, 32767.0) as i16).to_le_bytes()),
+        fmt::S24_LE => b[..4].copy_from_slice(&(q(8388608.0, -8388608.0, 8388607.0) as i32).to_le_bytes()),
+        fmt::S24_3LE => b[..3].copy_from_slice(&(q(8388608.0, -8388608.0, 8388607.0) as i32).to_le_bytes()[..3]),
+        fmt::S32_LE => b[..4].copy_from_slice(&(q(2147483648.0, -2147483648.0, 2147483647.0) as i32).to_le_bytes()),
+        fmt::FLOAT_LE => b[..4].copy_from_slice(&(v as f32).to_le_bytes()),
+        _ => {}
+    }
+}
+
+/// The speed's loop: the copy's displacement in, the speed off 1 out (positive: the stream read
+/// faster, heard sooner)
+#[derive(Clone, Copy, Debug, Default)]
+pub struct Follow {
+    /// the speed applied (fraction)
+    pub rate: f64,
+    /// the clock's own drift measured (fraction: positive, the copy later and later)
+    pub drift: f64,
+    /// the displacement left the deadband once: the loop follows the clock from then
+    pub engaged: bool,
+    sum: f64,
+    n: u32,
+    since: u64,
+    last: Option<(f64, u64)>,
+}
+
+impl Follow {
+    /// One displacement `d_ns` (positive: heard late) at `now`; the speed once a window is full
+    pub fn step(&mut self, d_ns: f64, now: u64) -> f64 {
+        if self.n == 0 {
+            self.since = now;
+        }
+        self.sum += d_ns;
+        self.n += 1;
+        if now.saturating_sub(self.since) < WINDOW_NS {
+            return self.rate;
+        }
+        let d = self.sum / self.n as f64 / 1e9;
+        let t = (self.since + now) / 2;
+        (self.sum, self.n) = (0.0, 0);
+        if let Some((d0, t0)) = self.last {
+            let dt = (t - t0) as f64 / 1e9;
+            if dt > 0.0 {
+                // what the copy moved by, the speed applied over it added back: the clock's own
+                let own = (d - d0) / dt + self.rate;
+                self.drift += (own - self.drift) * (dt / TAU_DRIFT_S).min(1.0);
+            }
+        }
+        self.last = Some((d, t));
+        self.engaged |= d.abs() > crate::trim::DEADBAND_S;
+        self.rate = if self.engaged { (self.drift + d / TAU_S).clamp(-MOST, MOST) } else { 0.0 };
+        self.rate
+    }
+
+    /// a placement (a seek, a resume): the displacement counts from here, the drift is the clock's
+    pub fn reanchor(&mut self) {
+        (self.sum, self.n, self.last) = (0.0, 0, None);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// On a whole frame the stream itself, bit for bit
+    #[test]
+    fn a_whole_frame_is_the_frame() {
+        let t = table();
+        let x = |k: i64| ((k * 7919) % 1000) as f64 / 1000.0 - 0.5;
+        for at in 0..100 {
+            assert_eq!(t.read(at, 0.0, x), x(at));
+        }
+        let mut b = [0u8; 4];
+        for v in [i32::MIN, -1, 0, 1, 123_456_789, i32::MAX] {
+            put(&mut b, crate::shm::fmt::S32_LE, v as f64 / 2147483648.0);
+            assert_eq!(i32::from_le_bytes(b), v);
+        }
+    }
+
+    /// A 10 kHz tone at 48 kHz read between its frames: the error under -90 dB of full scale
+    /// (the table read linearly between points)
+    #[test]
+    fn between_frames_a_tone_stays_clean() {
+        let t = table();
+        let w = 2.0 * std::f64::consts::PI * 10_000.0 / 48_000.0;
+        let x = |k: i64| 0.5 * (w * k as f64).sin();
+        let mut worst = 0.0f64;
+        for i in 0..1000 {
+            let f = (i as f64 * 0.618_033_988_7) % 1.0;
+            let at = 1000 + i;
+            let v = t.read(at, f, x);
+            worst = worst.max((v - 0.5 * (w * (at as f64 + f)).sin()).abs());
+        }
+        let db = 20.0 * worst.log10();
+        assert!(db < -90.0, "{db:.1} dB");
+    }
+
+    /// 200 ppm of drift: the loop's speed reaches it, the displacement walked to zero; the
+    /// speed never past MOST
+    /// Two clocks that do not drift apart: read frame for frame (speed exactly 0), however the
+    /// displacement's reads jitter inside the deadband
+    #[test]
+    fn clocks_that_keep_together_are_never_resampled() {
+        let mut f = Follow::default();
+        for k in 0..20_000u64 {
+            let jitter = ((k * 7919) % 41) as f64 - 20.0; // +-20 us of read noise
+            assert_eq!(f.step(jitter * 1e3, k * 1_000_000), 0.0);
+        }
+        assert!(!f.engaged);
+    }
+
+    #[test]
+    fn the_loop_follows_a_drifting_clock() {
+        let mut f = Follow::default();
+        let (mut d, dt) = (0.0f64, 1_000_000u64);
+        let mut worst_late = 0.0f64;
+        let mut worst = 0.0f64;
+        for k in 0..120_000u64 {
+            let now = k * dt;
+            let r = f.step(d * 1e9, now);
+            assert!(r.abs() <= MOST);
+            d += (200e-6 - r) * dt as f64 / 1e9;
+            worst = worst.max(d.abs());
+            if now > 60_000_000_000 {
+                worst_late = worst_late.max(d.abs());
+            }
+        }
+        assert!(f.engaged);
+        assert!((f.drift - 200e-6).abs() < 1e-6, "{}", f.drift);
+        // (the drift learned over TAU_DRIFT_S from the deadband's edge: the copy never further off
+        // than the deadband and the drift's first seconds, under a microsecond once learned)
+        assert!(worst < 1.5e-3, "{worst}");
+        assert!(worst_late < 1e-6, "{worst_late}");
+    }
+}

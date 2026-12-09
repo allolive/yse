@@ -222,9 +222,11 @@ impl Engine {
     /// a stream on the renderer goes to a backend: false until one is there
     #[allow(clippy::wrong_self_convention)] // a move of the stream, not a conversion
     pub(super) fn to_backend(&mut self, s: usize, now: u64) -> bool {
-        // its HDMI copy (engine/beside.rs) lets go of the PCM first
-        if self.beside_blocks(s) {
-            return false;
+        // its HDMI copy (engine/beside.rs): its backend and place taken over, or let go first
+        match self.beside_handover(s, now) {
+            Some(done) => return done,
+            None if self.beside_blocks(s) => return false,
+            None => {}
         }
         self.route_switched = true;
         // the PCM the stream goes to still carries another stream (the

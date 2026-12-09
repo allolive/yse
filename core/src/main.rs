@@ -55,6 +55,8 @@ fn main() {
     rig_go();
     // the log's writer first: created before SCHED_FIFO, at normal priority
     yse_core::log::start();
+    // the HDMI copy's resampling table, made before any tick (engine/beside.rs)
+    yse_core::resample::prime();
     unsafe { libc::signal(libc::SIGTERM, on_term as *const () as libc::sighandler_t) };
     // the renderer route (Virtual Sound) by default, as on the box; "none" turns it off
     let mut cfg = Config { render_sock: Some(yse_core::shm::RENDER_SOCK_DEFAULT.into()), renderer_file: Some(yse_core::shm::RENDERER_FILE_DEFAULT.into()), ..Default::default() };

@@ -73,9 +73,11 @@ starts the holder and the core as systemd services.
   route also plays on the card's PCM for its format, its channels where the
   card plays them, each frame at the instant the player was told plus the
   picture's δ (Virtual Sound's offset not in it), the clock trim following
-  it where the renderer route does not use the trim. It joins and leaves
-  faded (10 ms); without the flag nothing is written to the HDMI
-  (`core/src/engine/beside.rs`).
+  it where the renderer route does not use the trim, else (PCM) the copy
+  read a little faster or slower (`core/src/resample.rs`). It joins and
+  leaves faded (10 ms); at Virtual Sound Off the stream takes the copy's
+  backend and place over, no gap; without the flag nothing is written to
+  the HDMI (`core/src/engine/beside.rs`).
 - **No holder.** The plugin falls back to the card's own PCMs, routed by the
   same rule (`yse_route.h`).
 - The core says `READY=1` to systemd once it advertises what the backends
