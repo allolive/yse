@@ -480,10 +480,8 @@ pub struct Paused {
     pub t_stop: u64,
     /// the content frame at the renderer's driver point at the stop (fractional)
     pub x_stop: f64,
-    /// the pump's cuts at the stop: a cut ends the hold
-    pub cuts: u64,
     /// the player's frames taken at the real-time pace and kept unreleased (its overflow ends
-    /// the hold)
+    /// the hold; a cut since it began, `since_cuts`, ends it too)
     pub paced: crate::pump::PacedHold,
     /// frames granted to the renderer's DEEPEN in this hold (`RenderOut::deepen`)
     pub deepen: u64,
@@ -1747,7 +1745,7 @@ impl RenderOut {
     /// stop is what the player's delay counts from.
     pub fn pause(&mut self, t_stop: u64, now: u64, cuts: u64) {
         let x_stop = self.told_at(t_stop).0;
-        self.vs = Some(Paused { t_stop, x_stop, cuts, paced: crate::pump::PacedHold::new(now, cuts), deepen: 0, deepen_ask: 0, deepen_told: false, pad_ns: 0.0 });
+        self.vs = Some(Paused { t_stop, x_stop, paced: crate::pump::PacedHold::new(now, cuts), deepen: 0, deepen_ask: 0, deepen_told: false, pad_ns: 0.0 });
         self.map_blocked = true;
     }
 

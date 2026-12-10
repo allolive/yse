@@ -767,9 +767,12 @@ impl Pump {
 /// the output would have taken since the hold began (or the last cut in it) goes into the ring,
 /// less the silence dropped at that pace once the ring is full. Silence that does not fit is
 /// dropped (counted, never told); the player's content never is: it overflows the hold, which
-/// ends, and the fill it ended at is kept so the pointer goes on at the same pace after it
+/// ends, and the fill it ended at is kept (`KeepFill`) so the pointer goes on at the same pace
+/// after it
 #[derive(Clone, Copy, Debug)]
 pub struct PacedHold {
+    /// the pump's cuts when the hold began (a hold a cut ends reads it)
+    pub since_cuts: u64,
     /// the real-time pace counts from here (the hold, or the last cut in it)
     pub pace_from: u64,
     /// the pump's cuts when the pace last started
@@ -780,31 +783,59 @@ pub struct PacedHold {
     pub overflow: bool,
 }
 
-/// one tick of a `PacedHold`
+/// one tick of a `PacedHold`: the fill the pump takes the player's frames up to this tick
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Paced {
-    /// the fill the pump takes the player's frames up to this tick
+    /// the hold goes on
     Take(u64),
-    /// the player's content overflowed the ring this tick: the hold ends; the fill it ended at,
-    /// to be kept (the engine's `keep_fill`) so the pointer goes on at the real-time pace
+    /// the player's content overflowed the ring this tick: the hold ends (its fill kept)
     Overflowed(u64),
     /// overflowed before
-    Over,
+    Over(u64),
+}
+
+/// The fill a paced hold ended at when the player's content overflowed it, kept so the
+/// player's pointer goes on at the real-time pace after the hold, until the next cut (the fill,
+/// the pump's cuts then). Set by `PacedHold::step` alone; every output's target goes through
+/// `target`
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeepFill(Option<(u64, u64)>);
+
+impl KeepFill {
+    /// `target`, at least the fill kept while no cut came since it (`cuts`: the pump's now);
+    /// a cut lets it go
+    pub fn target(&mut self, target: u64, cuts: u64) -> u64 {
+        match self.0 {
+            Some((f, c)) if c == cuts => target.max(f),
+            Some(_) => {
+                self.0 = None;
+                target
+            }
+            None => target,
+        }
+    }
+
+    /// a fill is kept (as of the last `target`)
+    pub fn is_kept(&self) -> bool {
+        self.0.is_some()
+    }
 }
 
 impl PacedHold {
     pub fn new(now: u64, cuts: u64) -> PacedHold {
-        PacedHold { pace_from: now, cuts, dropped: 0, overflow: false }
+        PacedHold { since_cuts: cuts, pace_from: now, cuts, dropped: 0, overflow: false }
     }
 
     /// The fill the pump takes the player's frames up to at `now`: `base` (the output's own
-    /// target) plus what the real-time pace took since, less the silence dropped. With the ring
-    /// full (less than a `period` of room) and frames due, verified silence is dropped, else the
-    /// hold overflows
+    /// target, at least the fill `keep` holds) plus what the real-time pace took since, less
+    /// the silence dropped. With the ring full (less than a `period` of room) and frames due,
+    /// verified silence is dropped, else the hold overflows and `keep` keeps the fill it ended
+    /// at
     #[allow(clippy::too_many_arguments)]
-    pub fn step(&mut self, now: u64, rate: u32, period: u64, base: u64, pump: &mut Pump, inp: &dyn Input, out: &mut dyn Output) -> Paced {
+    pub fn step(&mut self, now: u64, rate: u32, period: u64, base: u64, keep: &mut KeepFill, pump: &mut Pump, inp: &dyn Input, out: &mut dyn Output) -> Paced {
+        let base = keep.target(base, pump.stats.cuts);
         if self.overflow {
-            return Paced::Over;
+            return Paced::Over(base);
         }
         if self.cuts != pump.stats.cuts {
             (self.cuts, self.pace_from, self.dropped) = (pump.stats.cuts, now, 0);
@@ -818,7 +849,9 @@ impl PacedHold {
                 self.dropped += due;
             } else {
                 self.overflow = true;
-                return Paced::Overflowed(out.fill());
+                let f = out.fill();
+                keep.0 = Some((f, pump.stats.cuts));
+                return Paced::Overflowed(base.max(f));
             }
         }
         Paced::Take(t)
@@ -938,6 +971,22 @@ mod tests {
     use super::mem::*;
     use super::*;
     use crate::shm::{codec, fmt};
+
+    /// A paced hold's overflow keeps its fill for every target after it, through any output's
+    /// path (the soft hold's, the pause hold's, a stood stream's, the plain pump's), until a
+    /// cut: the pause hold's `Over` took its own target before (the fill dropped back to it)
+    #[test]
+    fn a_kept_fill_holds_every_target_until_a_cut() {
+        let mut k = KeepFill::default();
+        assert_eq!(k.target(100, 0), 100);
+        k.0 = Some((500, 3));
+        assert!(k.is_kept());
+        assert_eq!(k.target(100, 3), 500);
+        assert_eq!(k.target(900, 3), 900);
+        assert_eq!(k.target(100, 4), 100, "a cut lets it go");
+        assert!(!k.is_kept());
+        assert_eq!(k.target(100, 3), 100, "gone for good");
+    }
 
     /// a step and, as the engine does once the holder cut, the latch's second half (no fill)
     fn run(p: &mut Pump, inp: &dyn Input, out: &mut dyn Output, target: u64) -> Step {

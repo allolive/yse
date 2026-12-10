@@ -659,10 +659,10 @@ struct Ctx {
     soft: Option<Soft>,
     /// the clock stop the last soft hold was for: one hold per stop
     soft_stop: u64,
-    /// a soft hold that overflowed with the player's content: the pipeline
-    /// keeps the fill it ended at, so the player's pointer goes on at the
-    /// real-time rate, until the next cut (fill, the cut count then)
-    keep_fill: Option<(u64, u64)>,
+    /// a paced hold (soft, pause, stood) that overflowed with the player's content: the
+    /// pipeline keeps the fill it ended at, so the player's pointer goes on at the real-time
+    /// rate, until the next cut
+    keep_fill: crate::pump::KeepFill,
     /// the engine's history (the timed start's lead-in): core frames from
     /// here on are this stream's content since its last cut
     hist_from: u64,
@@ -1736,7 +1736,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, off_since: 0, off_said: false, beside: None },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: Default::default(), hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, off_since: 0, off_said: false, beside: None },
         );
     }
 
@@ -1993,13 +1993,7 @@ impl Engine {
             && unsafe { (*stp).ack_gen.load(Ordering::Acquire) } == pump.generation;
         let period = rd!(c.st, period_frames) as u64;
         let mut target = Self::target_frames(&self.cfg, rate);
-        if let Some((f, cuts)) = c.keep_fill {
-            if pump.stats.cuts != cuts {
-                c.keep_fill = None;
-            } else {
-                target = target.max(f);
-            }
-        }
+        target = c.keep_fill.target(target, pump.stats.cuts);
         // the soft hold: the clock stopped while this stream played
         let ps = inp.state();
         if c.soft.is_none()
@@ -2080,12 +2074,12 @@ impl Engine {
                 // taken since the hold (or its last cut) goes into the core ring; verified silence
                 // past it is dropped at that pace, the player's content never is (the hold ends)
                 let mut h = h;
-                match h.paced.step(now, rate, period, target, pump, &inp, out) {
+                match h.paced.step(now, rate, period, target, &mut c.keep_fill, pump, &inp, out) {
                     crate::pump::Paced::Take(t) => {
                         target = t;
                         c.soft = Some(h);
                     }
-                    crate::pump::Paced::Overflowed(fill) => {
+                    crate::pump::Paced::Overflowed(t) => {
                         log!(
                             "stream {s}: SOFT HOLD OVERFLOW: the clock stopped {:.0} ms ago and no pause came; the player's content does not fit the core ring: the hold ends and it plays from the hold point (nothing dropped)",
                             (now - h.t_stop) as f64 / 1e6
@@ -2094,10 +2088,13 @@ impl Engine {
                         kick(kick_fd);
                         c.soft = None;
                         c.vs_soft = false;
-                        c.keep_fill = Some((fill, pump.stats.cuts));
+                        target = t;
                     }
                     // (a soft hold ends at its overflow: never met)
-                    crate::pump::Paced::Over => c.soft = None,
+                    crate::pump::Paced::Over(t) => {
+                        target = t;
+                        c.soft = None;
+                    }
                 }
             }
         }
@@ -2166,7 +2163,7 @@ impl Engine {
                 if target != c.trace.target {
                     let why = if c.soft.is_some() {
                         "the soft hold's real-time pace"
-                    } else if c.keep_fill.is_some() {
+                    } else if c.keep_fill.is_kept() {
                         "the fill a soft hold's overflow kept"
                     } else {
                         "a core tick's lateness"

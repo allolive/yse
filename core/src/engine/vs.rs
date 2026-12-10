@@ -851,19 +851,15 @@ impl Engine {
             // player's frames are taken at the real-time pace and kept in the
             // ring (its pointer moves until its own pause lands), less the
             // silence dropped at that pace
-            let base = target.max(c.keep_fill.map_or(0, |k| k.0));
-            let t = match p.paced.step(now, rate, period, base, pump, &inp, ro) {
-                crate::pump::Paced::Take(t) => t,
-                crate::pump::Paced::Overflowed(fill) => {
+            let t = match p.paced.step(now, rate, period, target, &mut c.keep_fill, pump, &inp, ro) {
+                crate::pump::Paced::Take(t) | crate::pump::Paced::Over(t) => t,
+                crate::pump::Paced::Overflowed(t) => {
                     log!(
                         "stream {s}: PAUSE HOLD OVERFLOW (renderer route): the clock stopped {:.0} ms ago and no pause came; the player's content does not fit the ring: the hold ends and it plays from the hold point (nothing dropped)",
                         now.saturating_sub(p.t_stop) as f64 / 1e6
                     );
-                    // the pointer goes on at the real-time rate after it: the fill it ended at is kept
-                    c.keep_fill = Some((fill, pump.stats.cuts));
-                    target
+                    t
                 }
-                crate::pump::Paced::Over => target,
             };
             ro.vs = Some(p);
             // a deepening's frames taken from the player's ring at once (`vs_deepen`)
@@ -925,7 +921,7 @@ impl Engine {
         } else {
             // a deepening's frames and the release's lead still owed, past the target
             let owed = ro.extra_owed() + ro.lead_owed() + target;
-            let mut t = target.max(c.keep_fill.filter(|k| k.1 == pump.stats.cuts).map_or(0, |k| k.0)).max(owed);
+            let mut t = c.keep_fill.target(target, pump.stats.cuts).max(owed);
             // the release waits for the player's clock (`Stood`): its frames taken at the
             // real-time pace and kept, as in the pause hold, the plugin's pointer moving as a
             // device's does
@@ -944,25 +940,19 @@ impl Engine {
                         render::Stood { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) }
                     }
                 };
-                match h.paced.step(now, rate, period, t, pump, &inp, ro) {
-                    crate::pump::Paced::Take(paced) => t = paced,
-                    crate::pump::Paced::Overflowed(fill) => {
+                match h.paced.step(now, rate, period, t, &mut c.keep_fill, pump, &inp, ro) {
+                    crate::pump::Paced::Take(p) | crate::pump::Paced::Over(p) => t = p,
+                    crate::pump::Paced::Overflowed(p) => {
                         log!(
                             "stream {s}: HELD UNTIL THE CLOCK RUNS, OVERFLOW (renderer route): the clock stopped {:.0} ms ago; the player's content does not fit the ring: released from the hold point (nothing dropped)",
                             now.saturating_sub(h.t_stop) as f64 / 1e6
                         );
-                        // the pointer goes on at the real-time rate after it: the fill it ended at is kept
-                        c.keep_fill = Some((fill, pump.stats.cuts));
-                        t = t.max(fill);
+                        t = p;
                     }
-                    crate::pump::Paced::Over => {}
                 }
                 ro.stood = Some(h);
             }
             pump.step(&inp, ro, t);
-        }
-        if c.keep_fill.is_some_and(|k| k.1 != pump.stats.cuts) {
-            c.keep_fill = None;
         }
         // a landing the pump applied: its record, before a frame from its mark is released
         if let Some((mark, count, vs)) = super::reland::note_landed(pump, ro, &inp, self.delta.get(mode)) {

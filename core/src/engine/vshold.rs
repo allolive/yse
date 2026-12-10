@@ -355,7 +355,7 @@ impl Engine {
             let held = self.streams.get(&s).filter(|c| c.id == id).and_then(|c| Some((c, c.pump.as_ref()?, c.rout.as_ref()?.vs?)));
             match held {
                 None => end = Some(End::Cut { why: "the player's stream went" }),
-                Some((_, p, v)) if p.stats.cuts != v.cuts => end = Some(End::Cut { why: "a cut on the player's stream (a seek)" }),
+                Some((_, p, v)) if p.stats.cuts != v.paced.since_cuts => end = Some(End::Cut { why: "a cut on the player's stream (a seek)" }),
                 Some((_, _, v)) if v.paced.overflow && end.is_none() => end = Some(End::Release { why: "the player's content overflowed the ring", t: now, replay: None, land: now }),
                 Some((c, _, _)) if c.input().state() == state::DRAINING && end.is_none() => end = Some(End::Release { why: "the player drains", t: now, replay: None, land: now }),
                 _ => {}
