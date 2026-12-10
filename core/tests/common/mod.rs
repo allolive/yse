@@ -116,12 +116,13 @@ impl Rig {
         // the fakes' files (what each played, its meta) on tmpfs, as the writers' files
         // (`writer_file`) and the direct PCM's (the player's thread writes it): each fake
         // writes them as it plays, on a thread of the process that plays it (the holder's, the
-        // stand-in renderer's), and its meta in that process's calls. On the rig's disk such a write waited behind the machine's other writes (548
-        // ms measured on this host with 3.3 GB dirty, 12-10): a fake's sink thread fell more
+        // stand-in renderer's), and its meta in that process's calls. On the rig's disk such
+        // a write waited behind the machine's other writes (548 ms measured on this host with
+        // 3.3 GB dirty, 12-10): a fake's sink thread fell more
         // than its 2 s buffer behind the DMA in a full suite run (12-10, soft_hold.rs: it took
         // nothing from 1.9 s into an instance to its end, 8 s later, and its file held the
         // buffer's last 2 s four times over in place of what played: 5 bursts read out of
-        // order). Copied into the rig's directory when it goes (`Drop`)
+        // order). Copied into the rig's directory when it is kept (`Drop`)
         for f in fakes {
             conf += &format!(
                 "pcm.{} {{ type yfake sink \"{}\" ppm {} fifo_frames {} }}\n",
@@ -886,22 +887,28 @@ impl Drop for ClientGuard {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.stop();
-        // the /run/yse files go with the rig, which keeps a passing rig until
-        // the next run (the writers' files read through their links)
-        if let Ok(rd) = fs::read_dir(&self.run) {
-            for e in rd.flatten() {
-                let to = self.dir.join(e.file_name());
-                // a link removed first: a copy through it truncates its source
-                let _ = fs::remove_file(&to);
-                let _ = fs::copy(e.path(), &to);
-            }
-        }
-        let _ = fs::remove_dir_all(&self.run);
+        // the /run/yse files go with the rig: all of them into one that is kept (failed, or
+        // YSE_RIG_KEEP); the writers' files (`writer_file`) always, the rig's directory
+        // reading them through its links until the next run. A passing rig's other files
+        // (what the fakes played: megabytes a test) are not copied onto the disk, whose
+        // writes the rig keeps them off (`new_with_holder_env`)
         // a failed test keeps its rig (logs, client log, what the fakes
         // played) beside the next run's, which starts by clearing its own:
         // a failure is never lost to a re-run
         // YSE_RIG_KEEP: a passing one too (`.kept-<time>`), its traces read after
         let keep = std::env::var_os("YSE_RIG_KEEP").is_some();
+        if let Ok(rd) = fs::read_dir(&self.run) {
+            for e in rd.flatten() {
+                let to = self.dir.join(e.file_name());
+                let linked = fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink());
+                if linked || keep || std::thread::panicking() {
+                    // a link removed first: a copy through it truncates its source
+                    let _ = fs::remove_file(&to);
+                    let _ = fs::copy(e.path(), &to);
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&self.run);
         if std::thread::panicking() || keep {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let kept = rig_base().join(format!("{}.{}-{t}", self.test, if std::thread::panicking() { "failed" } else { "kept" }));
