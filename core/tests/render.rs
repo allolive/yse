@@ -942,3 +942,44 @@ fn a_start_on_a_renderer_slow_to_map_tells_a_continuous_delay() {
     assert!(ea.p99_abs < RENDER_EXACT_FRAMES, "after the mapping: {}", summary(&ea));
     assert_eq!((lost, dup), (0, 0));
 }
+
+/// Exploration (soak 12-10): Virtual Sound Off at moments around a seek or a pause on the
+/// renderer route; does the stream leave the renderer route at the detach?
+#[test]
+#[ignore]
+fn explore_off_after_a_route_step() {
+    let only = std::env::var("YSE_EXPLORE").ok();
+    let mut cases = vec![];
+    for keeps in ["iec"] {
+        for (script, byes) in [
+            ("1.0:spot:200", ["1100", "1400", "2000", "3500"]),
+            ("1.0:stopt:300", ["1100", "1400", "1700", "3000"]),
+            ("1.0:stopdrop:300", ["1100", "1400", "1700", "3000"]),
+            ("1.0:flush", ["1020", "1100", "1400", "2500"]),
+            ("1.0:stop:1500", ["1100", "1400", "2000", "2400"]),
+        ] {
+            for bye in byes {
+                cases.push((keeps, script, bye));
+            }
+        }
+    }
+    for (keeps, script, bye) in cases {
+        let tag = format!("explore_off_k{keeps}_{}_{bye}", script.replace([':', '.'], "_"));
+        if only.as_ref().is_some_and(|o| !tag.contains(o.as_str())) {
+            continue;
+        }
+        let Some(mut rig) = Rig::new(&tag, &fakes(), CORE).rt() else { return };
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "40", "--declared-ms", "60", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512", "--bye-after-ms", bye, "--from-ring", "--keeps", "1", "--codecs", "0x1bc"]);
+        wait_for(&rig, "core.log", "renderer attached", 1, 5);
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let (_out, log) = rig.client("c", &["--device", "yse_hdmi", "--mode", "eac3", "--seconds", "5", "--page", &page, "--start-file", &start, "--script", script]);
+        let _ = stub.wait();
+        let core = rig.read("core.log");
+        rig.stop();
+        let det = core.find("renderer detached");
+        let moved = det.is_some_and(|d| core[d..].contains("from the renderer"));
+        let stuck: Vec<&str> = core.lines().filter(|l| l.contains("Off not followed") || l.contains("no renderer to take it")).collect();
+        eprintln!("RESULT {tag}: detached {} moved {moved} write_errors {} stuck {:?}", det.is_some(), log.write_errors, stuck.first());
+    }
+}
