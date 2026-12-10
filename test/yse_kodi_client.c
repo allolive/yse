@@ -34,7 +34,10 @@
  *            restart), stopclose:MS (paused MS, then closed: Kodi's stop),
  *            stopz:MS (no pause: silence written for MS with the clock
  *            stopped, then the restart), stopw:MS (no pause: content written
- *            for MS with the clock stopped, then the restart)
+ *            for MS with the clock stopped, then the restart),
+ *            stopreopen:MS (Kodi's display reset: the clock stopped, the PCM
+ *            closed and opened again, content written for MS with the clock
+ *            stopped, then the restart)
  *   --delay-every-ms MS: while a write waits for room, the delay is asked every MS (Kodi's
  *            sink asks it at every pass of its audio thread, not only after a write): a
  *            delay told within MS of any instant, not only once a period
@@ -998,6 +1001,22 @@ int main(int argc, char **argv)
 				}
 				if (logfp)
 					fprintf(logfp, "# resumed at %llu err %d\n", (unsigned long long)now_raw(), err);
+			} else if (!strcmp(ev[k].what, "stopreopen")) {
+				/* Kodi's display reset (an HDR mode switch): its clock stops,
+				 * its sink is closed and opened again while the player stands,
+				 * and the sink writes on with the clock stopped (stopw) for
+				 * MS, then the restart */
+				page_clock(1);
+				snd_pcm_close(pcm);
+				if (initialize(name, rate, ch, fmt, iec) < 0)
+					return 1;
+				written_gen = 0;
+				seg++;
+				snprintf(stop_kind, sizeof(stop_kind), "stopw");
+				stop_arg = ev[k].arg;
+				stop_due = now_raw() + (uint64_t)(stop_arg * 1e6);
+				if (logfp)
+					fprintf(logfp, "# clockstop %llu reopened seg %u\n", (unsigned long long)clock_stop_raw, seg);
 			} else if (!strncmp(ev[k].what, "stop", 4)) {
 				page_clock(1);
 				snprintf(stop_kind, sizeof(stop_kind), "%s", ev[k].what);

@@ -779,7 +779,8 @@ impl Engine {
         let rate = rd!(c.st, rate);
         let mode = page.map(|p| p.display_mode).unwrap_or(Landing::MODE_UNKNOWN);
         let switched = self.route_switched;
-        let clock_stopped = self.clock_stop.is_some();
+        let clock_stop = self.clock_stop;
+        let clock_stopped = clock_stop.is_some();
         let clock_stops = self.clock_stops;
         let hide = Landing::target_frames(&self.delta, mode, vs_offset, rate);
         unsafe { (*c.st).hide_next.store(hide, Ordering::Release) };
@@ -807,6 +808,12 @@ impl Engine {
         if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
             ro.hold = None;
             log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
+        }
+        // the release's wait for the clock (`Stood`) is the pause hold's or the latency hold's
+        // from when one holds the ring
+        if ro.stood.is_some() && (ro.vs.is_some() || ro.hold.is_some()) {
+            ro.stood = None;
+            log!("stream {s}: no longer held until the player's clock runs: {}", if ro.vs.is_some() { "the pause hold holds it" } else { "held until the renderer's latency is measured" });
         }
         // (a timed start's hold lands once it was answered and the player's first frame is
         // there: until then its promise is the instant answered, silence fed meanwhile)
@@ -925,7 +932,50 @@ impl Engine {
         } else {
             // a deepening's frames and the release's lead still owed, past the target
             let owed = ro.extra_owed() + ro.lead_owed() + target;
-            pump.step(&inp, ro, target.max(c.keep_fill.filter(|k| k.1 == pump.stats.cuts).map_or(0, |k| k.0)).max(owed));
+            let mut t = target.max(c.keep_fill.filter(|k| k.1 == pump.stats.cuts).map_or(0, |k| k.0)).max(owed);
+            // the release waits for the player's clock (`Stood`): its frames taken at the
+            // real-time pace and kept, as in the pause hold, the plugin's pointer moving as a
+            // device's does
+            if let Some((t_stop, _, _)) = clock_stop
+                && !ro.release_running()
+            {
+                let mut h = match ro.stood {
+                    Some(h) => h,
+                    None => {
+                        log!(
+                            "stream {s}: held until the player's clock runs (stopped {:.1} ms ago; its release not started: {} frames in the ring, {} in its own): its frames taken at the real-time pace, nothing released",
+                            now.saturating_sub(t_stop) as f64 / 1e6,
+                            crate::pump::Output::fill(ro),
+                            inp.wpos().saturating_sub(pump.rd)
+                        );
+                        render::Stood { t_stop, pace_from: now, cuts: pump.stats.cuts, dropped: 0, overflow: false }
+                    }
+                };
+                if h.cuts != pump.stats.cuts {
+                    (h.cuts, h.pace_from, h.dropped) = (pump.stats.cuts, now, 0);
+                }
+                if !h.overflow {
+                    let paced = ((now.saturating_sub(h.pace_from)) as u128 * rate as u128 / 1_000_000_000) as u64;
+                    t += paced.saturating_sub(h.dropped);
+                    // the ring full: a verified silence is dropped, the player's content never is
+                    // (the hold ends, said loudly, and it plays from the hold point)
+                    let due = t.saturating_sub(crate::pump::Output::fill(ro)).min(inp.wpos().saturating_sub(pump.rd));
+                    if inp.state() == state::RUNNING && crate::pump::Output::room(ro) < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
+                        if pump.due_is_silence(&inp, due as usize) {
+                            pump.drop_silence(due, ro);
+                            h.dropped += due;
+                        } else {
+                            log!(
+                                "stream {s}: HELD UNTIL THE CLOCK RUNS, OVERFLOW (renderer route): the clock stopped {:.0} ms ago; the player's content does not fit the ring: released from the hold point (nothing dropped)",
+                                now.saturating_sub(h.t_stop) as f64 / 1e6
+                            );
+                            h.overflow = true;
+                        }
+                    }
+                }
+                ro.stood = Some(h);
+            }
+            pump.step(&inp, ro, t);
         }
         if c.keep_fill.is_some_and(|k| k.1 != pump.stats.cuts) {
             c.keep_fill = None;
@@ -971,7 +1021,16 @@ impl Engine {
         // (a timed start's hold runs it at once: the renderer reads the hold's silence so its
         // latency is measured before the answer, and the landing puts the first frame on the
         // instant answered whatever silence played before it)
-        if ro.vs.is_none() && (ro.release_running() || !clock_stopped || ro.hold.is_some_and(|h| h.spot)) {
+        if ro.vs.is_none() && (ro.release_running() || !clock_stopped || ro.hold.is_some_and(|h| h.spot) || ro.stood.is_some_and(|h| h.overflow)) {
+            if let Some(h) = ro.stood.take() {
+                log!(
+                    "stream {s}: {}: released, {:.1} ms after the clock's stop ({} frames in the ring, {} of silence dropped)",
+                    if h.overflow { "its content past the ring" } else { "the player's clock runs" },
+                    now.saturating_sub(h.t_stop) as f64 / 1e6,
+                    crate::pump::Output::fill(ro),
+                    h.dropped
+                );
+            }
             // `rel` moves at the next tick, a tick and the worst lateness measured away at worst
             ro.set_release_ahead(target_ns);
             ro.release(now);

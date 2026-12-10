@@ -502,6 +502,30 @@ pub struct Paused {
     pub pad_ns: f64,
 }
 
+/// The ring's release waiting for the player's clock to run: its release clock never started
+/// (a stream opened, or a cut taken, while the clock stood) and no pause hold holds it, so
+/// nothing of the player's content is released until the clock runs (`release_running`;
+/// released under a stopped clock, content the clock has not reached plays). A hold as the
+/// pause hold's: the player's frames are taken at the real-time pace into the ring and kept
+/// unreleased, less the silence dropped at that pace with the ring full; content that does
+/// not fit ends it, released from the hold point. Before, it was no hold: the core took the
+/// ring's target and then nothing, said nothing, and the player's plugin bounded it as a stall
+/// (the box 12-10, Kodi's sink reopened at an HDMI mode switch with its player paused, AC-3 to
+/// the renderer: "the engine took nothing from this stream for 2.2 s", an xrun)
+#[derive(Clone, Copy, Debug)]
+pub struct Stood {
+    /// the clock's stop it waits on
+    pub t_stop: u64,
+    /// the real-time pace counts from here (a cut since moves it)
+    pub pace_from: u64,
+    /// the pump's cuts when the pace last started
+    pub cuts: u64,
+    /// silence dropped at that pace (the ring full)
+    pub dropped: u64,
+    /// the player's content did not fit the ring: released from the hold point
+    pub overflow: bool,
+}
+
 /// the renderer's mapping, fitted with the nominal slope
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Fit {
@@ -609,6 +633,8 @@ pub struct RenderOut {
     pub takeover: bool,
     /// the pause hold (Paused)
     pub vs: Option<Paused>,
+    /// the release waiting for the player's clock to run (Stood)
+    pub stood: Option<Stood>,
     /// From the pause hold until its release has taken effect, the
     /// renderer's mappings are not read: one it published while its output
     /// was held (its delay counted on the stopped clock) or before the
@@ -884,6 +910,7 @@ impl RenderOut {
             off_hold: false,
             takeover: false,
             vs: None,
+            stood: None,
             map_blocked: false,
             map_after_seq: None,
             last_running_off: None,

@@ -1020,3 +1020,34 @@ fn a_restart_on_the_renderer_route_after_a_late_wake_keeps_the_content_on_the_cl
     assert!(h.told_while_stopped_ok(pad, 2.0), "{tag}: told while stopped off by {:.1} to {:.1} frames (the pad {pad:.1})", h.held_told_lo, h.held_told_hi);
     assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2} frames");
 }
+
+/// Kodi's display reset (an HDR mode switch) on the renderer route, the box 12-10 (soak11
+/// 08:48:58): the player's clock stops, its sink is closed and opened again while the player
+/// stands, and the sink writes on with the clock stopped (2.6 s, past the plugin's stall bound),
+/// then the clock restarts. The new stream never played: the ring releases nothing of it until
+/// the clock runs (a release under a stopped clock plays content the clock has not reached).
+/// That is a hold, said as one, and the player's frames are taken at the real-time pace
+/// meanwhile, as in the pause hold; before, the core took nothing and said nothing, the
+/// plugin's bound fired ("the engine took nothing from this stream for 2.2 s"), an xrun.
+/// Every frame written after the reopen is heard once, in order, after the restart
+#[test]
+fn a_stream_opened_while_the_clock_stands_is_held_until_it_runs() {
+    let Some((rig, log, text)) = run_vs("vs_open_stopped", "5", "1.5:stopreopen:2600", &[], &[]) else { return };
+    let core = rig.read("core.log");
+    let err = rig.read("c.stderr");
+    eprintln!("open stopped: {}", core.lines().filter(|l| l.contains("clock")).collect::<Vec<_>>().join("\n"));
+    assert!(text.contains("reopened seg 1"), "{text}");
+    assert!(!err.contains("DEFECT") && !text.contains("DEFECT"), "the bound fired: {err}");
+    assert!(log.xruns.is_empty(), "{:?}", log.xruns);
+    assert!(!core.contains("DEFECT"), "{core}");
+    assert!(core.contains("held until the player's clock runs"), "{core}");
+    assert!(core.contains("the player's clock runs: released"), "{core}");
+    let played = Played::new(&rig.output());
+    assert_eq!(content_holes(&played), (0, 0), "every frame once, in order");
+    // the reopened stream's content heard, and none of it before the restart
+    let clock = Clock::from_log(&text);
+    let (_, t_restart) = *clock.stops.last().unwrap();
+    let first = played.global_of(1, 0).and_then(|g| played.time_of(g)).expect("the reopened stream's first frame never played");
+    eprintln!("open stopped: its first frame heard {:.2} ms after the restart", (first - t_restart) / 1e6);
+    assert!(first > t_restart, "heard {:.2} ms before the clock ran", (t_restart - first) / 1e6);
+}
