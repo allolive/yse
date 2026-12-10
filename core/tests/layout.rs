@@ -234,7 +234,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_msg", Msg, a);
     of!(r, "yse_msg", Msg, b);
     of!(r, "yse_msg", Msg, caps);
-    for f in ["floor_us", "ring_frames", "ring_off", "map_len", "w", "rel", "cut_seq", "closed", "cut_to", "r", "cut_ack", "mseq", "running", "valid", "k", "t_k", "declared_ns", "rate_ask_ppb", "rate_applied_ppb", "reland_seq", "cut_skip", "reland", "cut", "resumed_seq", "resumed_ns"] {
+    for f in ["floor_us", "ring_frames", "ring_off", "map_len", "w", "rel", "cut_seq", "closed", "cut_to", "r", "cut_ack", "mseq", "running", "valid", "k", "t_k", "declared_ns", "rate_ask_ppb", "rate_applied_ppb", "reland_seq", "cut_skip", "reland", "cut", "resumed_seq", "resumed_t_ns", "resumed_ns"] {
         let o = match f {
             "ring_frames" => offset_of!(Render, ring_frames),
             "ring_off" => offset_of!(Render, ring_off),
@@ -259,6 +259,7 @@ fn the_rust_mirror_matches_the_c_layout() {
             "cut_skip" => offset_of!(Render, cut_skip),
             "cut" => offset_of!(Render, cut),
             "resumed_seq" => offset_of!(Render, resumed_seq),
+            "resumed_t_ns" => offset_of!(Render, resumed_t_ns),
             "resumed_ns" => offset_of!(Render, resumed_ns),
             _ => offset_of!(Render, declared_ns),
         };

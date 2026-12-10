@@ -506,8 +506,13 @@ static void take(int sock)
 			if (g->h->proto >= 6 && !(m.flags & YSE_RFLAG_CUT)) {
 				uint64_t due = (uint64_t)m.t_ns + (g->paused_at > g->stop_ns ? g->paused_at - g->stop_ns : 0);
 				int64_t d = (int64_t)(now_raw() - due);
-				atomic_store_explicit(&g->h->resumed_ns, d, memory_order_relaxed);
-				atomic_fetch_add_explicit(&g->h->resumed_seq, 1, memory_order_release);
+				/* a seqlock, tagged with the RESUME's instant */
+				uint32_t q = atomic_load_explicit(&g->h->resumed_seq, memory_order_relaxed) | 1;
+				atomic_store_explicit(&g->h->resumed_seq, q, memory_order_relaxed);
+				atomic_thread_fence(memory_order_release);
+				*(volatile int64_t *)&g->h->resumed_t_ns = m.t_ns;
+				*(volatile int64_t *)&g->h->resumed_ns = d;
+				atomic_store_explicit(&g->h->resumed_seq, q + 1, memory_order_release);
 				LOG("resume said %+.3f ms from the instant asked", d / 1e6);
 			}
 		}
@@ -928,8 +933,10 @@ static int cut_rec(struct yse_render *h, uint32_t q, uint64_t *to, uint32_t *ski
 }
 
 /* The next cut to take after the last acknowledged: its seq, `to` and skip. Proto 6: each cut
- * by its own record, oldest first; one no longer there: the newest, not kept. Before: the one
- * record, the newest. -1: the newest record is being written (taken at the next pass) */
+ * by its own record, oldest first; one no longer there: the newest, not kept (cut_seq read
+ * again: the newest may have moved since `cs` was read, and an older one's record may be
+ * gone too). Before: the one record, the newest. -1: the newest record is being written
+ * (taken at the next pass) */
 static int cut_next(struct ring *g, uint32_t cs, uint32_t *q, uint64_t *to, uint32_t *skip)
 {
 	struct yse_render *h = g->h;
@@ -942,10 +949,10 @@ static int cut_next(struct ring *g, uint32_t cs, uint32_t *q, uint64_t *to, uint
 	*q = g->cut_ack + 1;
 	if (cut_rec(h, *q, to, skip) == 0)
 		return 0;
-	*q = cs;
+	*q = atomic_load_explicit(&h->cut_seq, memory_order_acquire);
 	*skip = 0;
 	uint32_t ignored;
-	return cut_rec(h, cs, to, &ignored);
+	return cut_rec(h, *q, to, &ignored);
 }
 
 static void pass(struct ring *g)
@@ -999,13 +1006,16 @@ static void pass(struct ring *g)
 			continue;
 		}
 		/* not kept: the cuts after it are not either (the core keeps none without a
-		 * latency measured again); taken at the newest */
-		if (cq != cs) {
-			uint32_t ignored;
-			if (h->proto < 6 || cut_rec(h, cs, &cto, &ignored) < 0)
-				return;
-			cq = cs;
+		 * latency measured again); taken at the newest, as it is now */
+		if (h->proto >= 6) {
+			uint32_t n = atomic_load_explicit(&h->cut_seq, memory_order_acquire), ignored;
+			if (cq != n) {
+				if (cut_rec(h, n, &cto, &ignored) < 0)
+					return;
+				cq = n;
+			}
 		}
+		cs = cq;
 		break;
 	}
 	if (cs != g->cut_ack) {

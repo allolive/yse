@@ -644,6 +644,8 @@ impl Engine {
             if cut {
                 // the cut's own handling (its acknowledgement, the route's re-measurement) reads it
                 ro.map_blocked = false;
+            } else {
+                ro.resume_sent(land as i64);
             }
             if let Some(r) = self.renderer.as_ref() {
                 r.send_resume(s as u32, id, land, shift as i64, cut);

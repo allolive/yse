@@ -750,11 +750,12 @@ pub struct Render {
     pub reland: [Reland; RELANDS],
     /// proto 6: each cut's own record, cut `q` at `q % CUTS` (yse_shm.h)
     pub cut: [CutRec; CUTS],
-    /// proto 6, renderer-written: its held output went on `resumed_ns` after the instant its
-    /// RESUME asked (+ late), said before it went on: `resumed_ns`, then `resumed_seq` + 1
+    /// proto 6, renderer-written, a seqlock (odd while written): its held output went on
+    /// `resumed_ns` after the instant the RESUME of instant `resumed_t_ns` asked (+ late)
     pub resumed_seq: AtomicU32,
     pub _r6: u32,
-    pub resumed_ns: AtomicI64,
+    pub resumed_t_ns: i64,
+    pub resumed_ns: i64,
 }
 
 /// proto 6: a cut's record in the render ring, a seqlock (`seq` 0 while written)

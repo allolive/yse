@@ -741,7 +741,8 @@ struct yse_render {
 	 * YSE_RELANDS later only once the renderer's reads (r) are past its mark: the core
 	 * waits for that before a live re-land. See PROTO5.md for the reading rules */
 	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
-	/* Proto 4 and 5 (a renderer reading the newest cut alone; one of 6 reads `cut`).
+	/* Proto 4 and 5 (a renderer reading the newest cut alone; one of 6 reads `cut`, and the
+	 * core writes no cut_skip on its ring).
 	 * Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
 	 * frames the release moved on by since the last cut the renderer took (cut_to less the
 	 * release at that cut ack: every cut since, untaken, is in it, the record being one), for a
@@ -775,12 +776,16 @@ struct yse_render {
 	/* Proto 6, renderer-written: its held output, on a device of its own (not the engine's,
 	 * which the core measures), went on resumed_ns after the instant its RESUME asked (that
 	 * instant plus as long as the output paused after the clock's stop; + late, - early),
-	 * said before it goes on (resumed_ns, then resumed_seq + 1, release), once a RESUME that
-	 * no cut ended. The core moves the ring's timing by it (the told delay with it), and
-	 * owes back what is late, as for a release it measured itself */
+	 * for the RESUME whose t_ns it echoes in resumed_t_ns: once for each RESUME that no cut
+	 * ended. Said before the output goes on and before any mapping published after the
+	 * RESUME, as a seqlock: resumed_seq odd while written, even (release) once whole. The
+	 * core takes the word whose tag is the instant of the RESUME it sent last (a word of
+	 * another release is not this one's), moves the ring's timing by it (the told delay with
+	 * it), and owes back what is late, as for a release it measured itself */
 	YSE_ATOMIC(uint32_t) resumed_seq;
 	uint32_t _r6;
-	YSE_ATOMIC(int64_t) resumed_ns;
+	int64_t resumed_t_ns;
+	int64_t resumed_ns;
 };
 
 /* The renderer's file, read by the player (/run/yse/renderer): created by the
