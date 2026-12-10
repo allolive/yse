@@ -1242,7 +1242,6 @@ impl Engine {
         })
     }
 
-    /// close backend i when nothing is pending on it, else once it is answered
     /// Backend `i` given to stream slot `s` (opened, reused, taken over): the one place its
     /// stream_slot is written, so no record of an HDMI copy's let-go backend outlives the
     /// backend's next owner (`beside_let_go`)
@@ -1251,6 +1250,7 @@ impl Engine {
         self.beside_let_go[i] = None;
     }
 
+    /// close backend i when nothing is pending on it, else once it is answered
     fn close_later(&mut self, i: usize) {
         if self.busy(i) {
             if !self.reap.contains(&i) {
