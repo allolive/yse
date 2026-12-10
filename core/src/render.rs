@@ -108,7 +108,10 @@ fn recv_rmsg(fd: RawFd) -> io::Result<Option<RMsg>> {
     }
     // a proto-4 renderer is taken and renders as before it (no live re-land: yse_shm.h)
     if n as usize != std::mem::size_of::<RMsg>() || !(PROTO_RENDERER_MIN..=PROTO).contains(&m.proto) {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "renderer message"));
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("a renderer message refused: {n} bytes, type {}, proto {} (taken: {} bytes, proto {PROTO_RENDERER_MIN} to {PROTO})", m.kind, m.proto, std::mem::size_of::<RMsg>()),
+        ));
     }
     Ok(Some(m))
 }
@@ -281,6 +284,11 @@ impl Renderer {
                 },
                 Err(e) => {
                     self.conn = None;
+                    // (one this engine does not take: said whoever sent it, a BYE of the add-on's
+                    // for a lost renderer too, which it would otherwise drop with no word)
+                    if e.kind() == io::ErrorKind::InvalidData {
+                        log!("{e}: its connection dropped");
+                    }
                     if self.attached && !self.lost {
                         // died: no BYE. Today's Virtual Sound went silent until its
                         // daemon was back; so does this, never the bitstream direct
