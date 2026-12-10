@@ -219,19 +219,19 @@ impl Engine {
         log!("stream {s}: to the renderer (backend {cur} plays out {:.1} ms; silence to the renderer until its latency is measured)", ahead_old * 1e3 / rate as f64);
     }
 
-    /// a stream on the renderer goes to a backend: false until one is there
+    /// a stream on the renderer goes to a backend: Ok once it is there, else why not yet
     #[allow(clippy::wrong_self_convention)] // a move of the stream, not a conversion
-    pub(super) fn to_backend(&mut self, s: usize, now: u64) -> bool {
+    pub(super) fn to_backend(&mut self, s: usize, now: u64) -> Result<(), &'static str> {
         // its HDMI copy (engine/beside.rs): its backend and place taken over, or let go first
         match self.beside_handover(s, now) {
             Some(done) => return done,
-            None if self.beside_blocks(s) => return self.off_no("its HDMI copy still lets go of the PCM"),
+            None if self.beside_blocks(s) => return Err("its HDMI copy still lets go of the PCM"),
             None => {}
         }
         self.route_switched = true;
         // the PCM the stream goes to still carries another stream (the
         // renderer's output, closing): one PCM opens once on the box, so wait
-        let Some(class) = self.route_for(&self.streams[&s], None) else { return self.off_no("no route for its format") };
+        let Some(class) = self.route_for(&self.streams[&s], None) else { return Err("no route for its format") };
         // The renderer gone (its BYE), its output still on the PCM this stream goes to and in
         // this stream's own format: let go of now, make before break. Waiting for its stream to
         // close left it running with nothing written while the renderer tore down (its
@@ -258,12 +258,12 @@ impl Engine {
                 && name_str(&rd!(self.be(i), pcm)) == class.pcm
                 && self.carriers(i).is_some_and(|k| k != s)
         }) {
-            return self.off_no("its PCM carries another stream");
+            return Err("its PCM carries another stream");
         }
         // nor may the closed stream's own pump still write to it: its frames would
         // land after the replay (its context goes with the holder's STREAM_GONE)
         if self.streams.values().any(|o| o.slot != s && o.out.as_ref().is_some_and(|b| name_str(&rd!(b.be, pcm)) == class.pcm)) {
-            return self.off_no("another stream's pump still writes its PCM");
+            return Err("another stream's pump still writes its PCM");
         }
         // The renderer's output, closed, is held there as a carrier. In the player's own format
         // (and channel map) it is taken over, make before break: the stream goes on that
@@ -284,7 +284,7 @@ impl Engine {
                         self.close_later(k);
                     }
                 }
-                return self.off_no("a carrier in another format holds its PCM, closing");
+                return Err("a carrier in another format holds its PCM, closing");
             }
         }
         // the renderer's output backend in this format, if one is held (taken over by `place`)
@@ -294,11 +294,11 @@ impl Engine {
         if kept.is_some() && fault_late_takeover_ns() != 0 {
             let went = FAULT_OUT_WENT_NS.load(Ordering::Relaxed);
             if went == 0 || now_raw_ns() < went + fault_late_takeover_ns() {
-                return self.off_no("fault: a late takeover");
+                return Err("fault: a late takeover");
             }
             log!("stream {s}: fault: the takeover {:.1} ms after the renderer's output went", (now_raw_ns() - went) as f64 / 1e6);
         }
-        let Some(i) = self.place(s) else { return self.off_no("no backend placed") };
+        let Some(i) = self.place(s) else { return Err("no backend placed") };
         self.trim_route(i);
         let be = self.be(i);
         let c = self.streams.get_mut(&s).unwrap();
@@ -315,7 +315,7 @@ impl Engine {
         c.reland_want = false;
         log!("stream {s}: to backend {i} from the renderer: fed silence until it runs");
         let _ = now;
-        true
+        Ok(())
     }
 
     /// Off, held: the backend is fed silence until it runs (its pointer has an
@@ -1130,82 +1130,83 @@ impl Engine {
 
     /// the route wanted against the route taken, for an owned stream
     pub(super) fn reconcile(&mut self, s: usize, now: u64) {
-        let off = !self.wants_render(s) && self.streams.get(&s).is_some_and(|c| c.rout.is_some());
-        self.off_why = "";
-        self.reconcile_in(s, now);
+        let r = self.reconcile_in(s, now);
         // an Off the stream has not followed: why, said once it waited a second
-        self.off_refused(s, now, off);
-    }
-
-    /// to_backend's refusal, kept for `off_refused`
-    fn off_no(&mut self, why: &'static str) -> bool {
-        self.off_why = why;
-        false
+        self.off_refused(s, now, r.err());
     }
 
     /// A stream on the renderer route that Virtual Sound Off wants direct and is still there
-    /// after a second: said once as a DEFECT with the step that held it, as the player's
-    /// stall bound fires a second later (on the box 12-10, 6 of 64 Offs left the stream on the
-    /// renderer route with no renderer, nothing read, the plugin's EPIPE every 2.25 s)
-    fn off_refused(&mut self, s: usize, now: u64, off: bool) {
-        let still = off && self.streams.get(&s).is_some_and(|c| c.rout.is_some());
-        let why = if self.off_why.is_empty() { "a route step still to finish" } else { self.off_why };
+    /// after a second (`refused`: why, this tick): said once as a DEFECT with the step that held
+    /// it, as the player's stall bound fires a second later (on the box 12-10, 6 of 64 Offs left
+    /// the stream on the renderer route with no renderer, nothing read, the plugin's EPIPE
+    /// every 2.25 s)
+    fn off_refused(&mut self, s: usize, now: u64, refused: Option<&'static str>) {
         let gone = self.renderer_gone();
         let Some(c) = self.streams.get_mut(&s) else { return };
-        if !still {
+        let Some(why) = refused else {
             (c.off_since, c.off_said) = (0, false);
-        } else if c.off_since == 0 {
+            return;
+        };
+        if c.off_since == 0 {
             c.off_since = now;
         } else if !c.off_said && now - c.off_since > super::IDLE_SAY_NS {
             c.off_said = true;
-            let (pending_fill, pre, switching, placing) = (
-                c.pump.as_ref().is_some_and(|p| p.pending_fill.is_some()),
-                c.pre.is_some(),
-                c.switching.is_some(),
-                c.placing.is_some(),
-            );
-            let vs_hold = c.rout.as_ref().is_some_and(|r| r.vs.is_some());
             log!(
-                "DEFECT stream {s}: Virtual Sound Off not followed for {:.0} ms: {why} (a landing pending {pending_fill}, make before break {pre}, a switch {switching}, a placement {placing}, the pause hold {vs_hold}, the renderer gone {})",
-                (now - c.off_since) as f64 / 1e6,
-                gone
+                "DEFECT stream {s}: Virtual Sound Off not followed for {:.0} ms: {why} (the renderer gone {gone})",
+                (now - c.off_since) as f64 / 1e6
             );
         }
     }
 
-    fn reconcile_in(&mut self, s: usize, now: u64) {
+    /// Ok: the route is the one wanted, or a step towards it was taken; Err: an Off wanted and
+    /// not followed this tick, and why
+    fn reconcile_in(&mut self, s: usize, now: u64) -> Result<(), &'static str> {
         let want = self.wants_render(s);
         let c = &self.streams[&s];
-        let Some(p) = c.pump.as_ref() else { return };
+        let off = !want && c.rout.is_some();
+        let wait = |why| if off { Err(why) } else { Ok(()) };
+        let Some(p) = c.pump.as_ref() else { return wait("no pump yet") };
         // a placement or a route change posted to the holder finishes first
         if c.switching.is_some() || (c.placing.is_some() && c.rout.is_none()) {
-            return;
+            return wait("a placement or a route change posted to the holder finishes first");
         }
         // under the pause hold the stream stays where it is until the clock
         // runs again (Off then replays from the timeline moved by the hold),
         // unless the hold ended with its renderer gone: then Off replays from
         // the first frame not heard (`vs_gone`)
         if c.rout.as_ref().is_some_and(|r| r.vs.is_some()) && (want || self.vs.as_ref().is_some_and(|h| h.players.iter().any(|p| p.0 == s))) {
-            return;
+            return wait("under the pause hold until the clock runs again");
         }
         if p.pending_fill.is_some() {
-            return; // a landing in progress finishes on its route
+            return wait("a landing in progress finishes on its route");
         }
         // On, make before break (engine/mbb.rs): the player stays direct meanwhile
         if c.pre.is_some() {
             if !want {
                 self.cancel_pre(s, "the renderer went before its output carried the stream");
             }
-            return;
+            return Ok(());
         }
         if want && c.rout.is_none() && c.out.is_some() {
+            // On while the backend holds the stream at the clock's stop: the held frames are
+            // that backend's to place (as a route change waits, `switch_route`); the stream goes
+            // once the clock runs again. Write-closed while held, the backend never played out
+            // (only this stream's tick releases its hold): it stayed open, carrying nothing, for
+            // all of Virtual Sound On, its PCM taken from HDMI alongside and the Off's move
+            // waiting on it (the box 12-10, 03:35:44 to 03:37:27)
+            if c.soft.is_some() {
+                return Ok(());
+            }
             if self.mbb_eligible(s) && !c.no_mbb {
                 self.start_pre(s, now);
             } else {
                 self.to_render(s, now);
             }
-        } else if !want && c.rout.is_some() {
-            self.to_backend(s, now);
+            Ok(())
+        } else if off {
+            self.to_backend(s, now)
+        } else {
+            Ok(())
         }
     }
 }

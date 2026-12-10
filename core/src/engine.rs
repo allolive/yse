@@ -715,9 +715,6 @@ struct Ctx {
     off_said: bool,
     /// on the renderer route with HDMI alongside it: the stream's copy on the card (engine/beside.rs)
     beside: Option<beside::Beside>,
-    /// the backend its HDMI copy let go (engine/beside.rs `beside_leave`): a move to a backend
-    /// waits for that one to close, and only that one (`beside_blocks`)
-    beside_left: Option<usize>,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -896,8 +893,11 @@ pub struct Engine {
     advertised_vs: bool,
     /// what was advertised was for HDMI alongside the renderer (engine/beside.rs)
     advertised_beside: bool,
-    /// why the last `to_backend` did not move its stream (`engine/vs.rs` `off_refused`)
-    off_why: &'static str,
+    /// each backend an HDMI copy let go, by the stream (slot, id) whose copy it was
+    /// (engine/beside.rs `beside_leave`): its move to a backend waits for that one to close.
+    /// Set where the copy lets it go, cleared where the backend opens for anything again and
+    /// where it is seen closed
+    beside_let_go: [Option<(usize, u32)>; MAX_BACKENDS],
 }
 
 /// The first line of `delta_file`: its version (a file without it is not read).
@@ -1060,7 +1060,7 @@ impl Engine {
             renderer,
             advertised_vs: false,
             advertised_beside: false,
-            off_why: "",
+            beside_let_go: [None; MAX_BACKENDS],
             vs: None,
             vs_stop: 0,
             vs_gate: None,
@@ -1545,6 +1545,8 @@ impl Engine {
             return None;
         }
         let i = (0..MAX_BACKENDS).find(|&i| !self.busy(i) && !matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING))?;
+        // closed: no copy's any more
+        self.beside_let_go[i] = None;
         let be = self.be(i);
         let rate = class.rate;
         let period = (rate * self.cfg.period_ms / 1000).max(64);
@@ -1746,7 +1748,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, off_since: 0, off_said: false, beside: None, beside_left: None },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, off_since: 0, off_said: false, beside: None },
         );
     }
 

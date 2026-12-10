@@ -619,8 +619,8 @@ impl Engine {
     /// and the holder closes it); the copy goes
     fn beside_leave(&mut self, s: usize, mut b: Beside) {
         let Some(i) = b.be else { return };
-        if let Some(c) = self.streams.get_mut(&s) {
-            c.beside_left = Some(i);
+        if let Some(c) = self.streams.get(&s) {
+            self.beside_let_go[i] = Some((s, c.id));
         }
         if !b.opened {
             // an OPEN still posted: closed once answered
@@ -680,16 +680,16 @@ impl Engine {
     /// Sound offset (its H is δ less the offset): the HDMI's content stepped by the offset.
     ///
     /// None: no copy to hand over (the Off goes as before; a copy that cannot be handed over
-    /// lets go first, `beside_blocks`). Some(false): not this tick (a latch, a cut or a landing
-    /// still to apply; the copy read between two frames, brought to a whole one first at the
-    /// resampler's most speed). Some(true): handed over
-    pub(super) fn beside_handover(&mut self, s: usize, now: u64) -> Option<bool> {
+    /// lets go first, `beside_blocks`). Some(Err(why)): not this tick (a latch, a cut or a
+    /// landing still to apply; the copy read between two frames, brought to a whole one first
+    /// at the resampler's most speed). Some(Ok(())): handed over
+    pub(super) fn beside_handover(&mut self, s: usize, now: u64) -> Option<Result<(), &'static str>> {
         let mut b = self.streams.get_mut(&s)?.beside.take()?;
         let back = |e: &mut Engine, b: Beside| {
             if let Some(c) = e.streams.get_mut(&s) {
                 c.beside = Some(b);
             }
-            Some(false)
+            Some(Err("its HDMI copy hands over at its next whole frame"))
         };
         let (Some(i), true, Some(n)) = (b.be, b.opened, b.next) else {
             self.beside_leave(s, b);
@@ -795,7 +795,7 @@ impl Engine {
             rd - n,
             if fade_left > 0 { ", its fade-in finishing" } else { "" }
         );
-        Some(true)
+        Some(Ok(()))
     }
 
     /// A stream that leaves the renderer route lets its HDMI copy go first (it plays on the same
@@ -805,21 +805,22 @@ impl Engine {
             log!("stream {s}: leaves the renderer route: its HDMI copy goes first");
             self.beside_leave(s, b);
         }
-        // only the backend the copy let go: any other this stream's slot last wrote is none of
-        // the copy's (a backend write-closed at an On while the holder held it at the clock's
-        // stop never plays out and stays open, held, carrying nothing: the move to a backend
-        // takes it over or closes it. Taken for the copy's, on the box (soaks 12-10) the Off was
-        // never followed, the stream left on the renderer route with no renderer, nothing read)
-        let Some(k) = self.streams.get(&s).and_then(|c| c.beside_left) else { return false };
-        let held = matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) && self.carriers(k).is_none() && rd!(self.be(k), stream_slot) == s as u32 && rd!(self.be(k), write_closed) != 0;
-        let reaped = self.busy(k) && rd!(self.be(k), stream_slot) == s as u32 && self.reap.contains(&k);
-        if !(held || reaped) {
-            if let Some(c) = self.streams.get_mut(&s) {
-                c.beside_left = None;
+        // only a backend this stream's own copy let go (by its slot and id: a new stream in
+        // the same slot waits for no copy of its predecessor), until that backend is closed
+        let Some(id) = self.streams.get(&s).map(|c| c.id) else { return false };
+        let mut waits = false;
+        for k in 0..MAX_BACKENDS {
+            if self.beside_let_go[k] != Some((s, id)) {
+                continue;
             }
-            return false;
+            if matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) || self.busy(k) {
+                waits = true;
+            } else {
+                // seen closed
+                self.beside_let_go[k] = None;
+            }
         }
-        true
+        waits
     }
 }
 

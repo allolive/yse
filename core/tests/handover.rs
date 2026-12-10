@@ -260,15 +260,14 @@ fn a_renderer_killed_while_playing_sends_the_stream_direct_until_one_is_back() {
     assert_eq!(twice, 0);
 }
 
-/// Virtual Sound On while the player is paused on a backend: no make before break (the
-/// backend's soft hold holds the stream), so the stream goes to the renderer and its backend
-/// is write-closed while the holder still holds it at the clock's stop: it never plays out,
-/// it stays open, held, carrying no stream. Then Off: the stream goes to a backend at once
-/// (that held backend taken over), never left on the renderer route with no renderer. On the
-/// box (soaks 12-10) the HDMI copy's let-go wait (engine/beside.rs `beside_blocks`) took that
-/// held backend for one its copy had let go, with no copy ever made: "Virtual Sound Off not
-/// followed ... its HDMI copy still lets go of the PCM", nothing read, the player's EPIPE
-/// every 2.25 s until the next seek
+/// Virtual Sound On while the player is paused on a backend (its soft hold holds the stream at
+/// the clock's stop), then Off. The stream goes to the renderer once the clock runs again (as a
+/// route change waits), never leaving a backend write-closed while held: such a backend never
+/// played out (only its stream's tick releases the hold) and stayed open, carrying nothing, for
+/// all of Virtual Sound On; the Off's move then waited for it as for a backend an HDMI copy had
+/// let go (box, soaks 12-10: "Virtual Sound Off not followed ... its HDMI copy still lets go of
+/// the PCM", nothing read, the player's EPIPE every 2.25 s until the next seek). The Off goes
+/// to a backend at once
 #[test]
 fn virtual_sound_on_while_paused_then_off_goes_direct_at_once() {
     for (tag, bye) in [("ho_on_paused_off", "1500"), ("ho_on_paused_off_late", "3000")] {
@@ -288,7 +287,9 @@ fn virtual_sound_on_while_paused_then_off_goes_direct_at_once() {
         rig.stop();
         assert!(text.contains("write_errors 0"), "{tag}: the player's writes failed: {err}");
         let on = core.find("stream 0: to the renderer").unwrap_or_else(|| panic!("{tag}: no On: {core}"));
-        assert!(!core[on..].starts_with("stream 0: to the renderer, make before break"), "{tag}: the On made before break, not the case: {core}");
+        let restarted = core.find("the player's clock restarted").unwrap_or_else(|| panic!("{tag}: no restart: {core}"));
+        assert!(core.find("the player's clock stopped").is_some_and(|t| t < restarted), "{tag}: {core}");
+        assert!(on > restarted, "{tag}: the stream left its backend while held at the clock's stop: {core}");
         let det = core.find("renderer detached").unwrap_or_else(|| panic!("{tag}: no Off: {core}"));
         let moved = core[det..].find("from the renderer");
         assert!(moved.is_some(), "{tag}: the stream stayed on the renderer route after the Off: {core}");
