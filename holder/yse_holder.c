@@ -203,7 +203,7 @@ struct hstream {
 };
 
 struct hbe {
-	double hold_pad; /* frames past hold_lead a release puts before the first held frame (hold_tell) */
+	double hold_pad; /* frames past hold_lead told while stopped: the latest a release can place (hold_tell) */
 	int player_dry; /* a run of the player's own underrun said; its frames since (said at its end) */
 	int render_end_said; /* the renderer's output run dry at the programme's end said (render_input_ended) */
 	/* a run dry said as a DEFECT (its forward) and not yet in a published timeline: when it was
@@ -2040,10 +2040,17 @@ static void hold_end(int i, uint64_t t_restart)
 	if (!h->started)
 		return;
 	h->resuming = 1;
-	/* the pad only for a release acted on once its restart has come (the player's own: a
-	 * timed start's is asked ahead by the core's release budget, its frames placed as told) */
+	/* The first held frame where the clock puts it: the lead past the restart's driver point.
+	 * A release acted on after its restart came places it there as long as the DMA can still
+	 * be rewound to it (`lowest`), and only as late as this release really is when it cannot.
+	 * The pad told while stopped (`hold_tell`, the worst a release can be late) is no part of
+	 * where it goes: placed with it, the content moved later by the whole pad at every
+	 * restart learned from the page, told so (the rig under load: 0.5 to 3.7 ms for a pad of
+	 * 28 to 180 frames, its margin grown by one late wake; the box's margins, core 1.74 ms and
+	 * holder 2.97 ms at worst, several ms at each). What was told while stopped is long by the
+	 * unused pad until the release; the timeline is exact from the release on (placed_end) */
 	uint64_t now = now_raw();
-	double T = driver_at(i, t_restart) + h->hold_lead + (now >= t_restart ? h->hold_pad : 0);
+	double T = driver_at(i, t_restart) + h->hold_lead;
 	uint64_t to = T > 0 ? (uint64_t)llround(T) : 0;
 	if (to < h->appl_core_end)
 		to = h->appl_core_end;

@@ -176,7 +176,8 @@ fn a_pause_after_the_clock_stop_stops_the_sound_there_pcm() {
         assert!(core.contains("held at the clock's stop"), "{core}");
         assert!(h.tail_ms < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", h.tail_ms);
         assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
-        assert!(h.held_told_n >= 2 && h.held_told_worst.abs() < 2.0, "{tag}: told while stopped off by {:.1} frames", h.held_told_worst);
+        let pad = hold_pad(&rig.read("holder.log"));
+        assert!(h.told_while_stopped_ok(pad, 2.0), "{tag}: told while stopped off by {:.1} to {:.1} frames (the pad {pad:.1})", h.held_told_lo, h.held_told_hi);
         let after = ClientLog { samples: log.samples.iter().copied().filter(|s| s.t1 as f64 > clock.stops[0].1 + 50e6).collect(), opens: log.opens.clone(), ..Default::default() };
         let e = delay_errors(&played, &after, clamp_of(&log));
         assert!(e.n > 20 && e.over_one_frame == 0, "{tag}: after the restart {:?}", e.worst);
@@ -202,7 +203,8 @@ fn a_pause_after_the_clock_stop_stops_the_sound_there_bitstream() {
         let burst_ms = slot as f64 / 192.0;
         assert!(h.tail_ms < TAIL_MS + burst_ms, "{tag}: the sound went on {:.2} ms after the stop", h.tail_ms);
         assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
-        assert!(h.held_told_n >= 2 && h.held_told_worst.abs() < 8.0, "{tag}: told while stopped off by {:.1} frames", h.held_told_worst);
+        let pad = hold_pad(&rig.read("holder.log"));
+        assert!(h.told_while_stopped_ok(pad, 8.0), "{tag}: told while stopped off by {:.1} to {:.1} frames (the pad {pad:.1})", h.held_told_lo, h.held_told_hi);
     }
 }
 
@@ -464,4 +466,40 @@ fn a_timed_restart_after_a_seek_while_paused_leaves_the_next_streams_whole() {
         }
         rig.stop();
     }
+}
+
+/// A pause whose restart the core learns only from the page, after one late wake of the core
+/// earlier in the run (`YSE_CORE_FAULT=stall-in-commit`: a 2 ms stall, the core's worst lateness
+/// then about 2 ms, which sizes the hold's pad, `hold_margin`). The release places the first held
+/// frame where the clock puts it, the pad no part of it: the content keeps its place on the
+/// clock, the delay told while stopped long by the pad at most, exact after the restart.
+/// Before, placed with the whole pad: the content moved later by it at every such restart (the
+/// rig under load 0.5 to 3.7 ms; the box's worst latenesses, core 1.74 ms and holder 2.97 ms,
+/// several ms at each)
+#[test]
+fn a_restart_after_a_late_wake_keeps_the_content_on_the_clock() {
+    let tag = "soft_late_wake";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    rig.reap_core();
+    rig.start_core_env(&[("YSE_CORE_FAULT", "stall-in-commit:400:2")]);
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let (out, log) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.5:stop:600", "--start-file", &start, "--late-ms", "140"]);
+    let text = rig.read("c.client");
+    rig.stop();
+    assert!(out.status.success(), "{tag}");
+    let holder = rig.read("holder.log");
+    let pad = hold_pad(&holder);
+    let played = Played::new(&rig.output());
+    assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once, in order");
+    let clock = Clock::from_log(&text);
+    let (heard, told) = pcm_heard(&played, &log, 0);
+    let h = assess(&heard, &clock, &told, 48000.0);
+    eprintln!("{tag}: the pad {pad:.1} frames; {h:?}; {}", holder.lines().filter(|l| l.contains("released at") || l.contains("late for")).collect::<Vec<_>>().join(" | "));
+    assert!(pad > 48.0, "{tag}: the late wake did not grow the pad ({pad:.1} frames)\n{holder}");
+    assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
+    assert!(h.told_while_stopped_ok(pad, 2.0), "{tag}: told while stopped off by {:.1} to {:.1} frames (the pad {pad:.1})", h.held_told_lo, h.held_told_hi);
+    let after = ClientLog { samples: log.samples.iter().copied().filter(|s| s.t1 as f64 > clock.stops[0].1 + 50e6).collect(), opens: log.opens.clone(), ..Default::default() };
+    let e = delay_errors(&played, &after, clamp_of(&log));
+    assert!(e.n > 20 && e.over_one_frame == 0, "{tag}: after the restart {:?}", e.worst);
 }

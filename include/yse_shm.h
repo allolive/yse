@@ -478,11 +478,13 @@ struct yse_backend {
 	 * hw_ns. The pointer is an integer: the position it says lies anywhere
 	 * in [hw_total, hw_total + 1) */
 	YSE_ATOMIC(uint32_t) hw_frac_mframes;
-	/* holder-written with hold_lead: frames past hold_lead the release puts before the first
-	 * held frame (thousandths). A release places it no nearer the driver point than the
+	/* holder-written with hold_lead: frames past hold_lead told while stopped (thousandths):
+	 * the latest a release acted on after its restart can place the first held frame, the
 	 * core's tick and both daemons' worst wake lateness after the restart, the FIFO and the
-	 * rewind's millisecond allow; a shorter hold_lead is told and placed that much longer.
-	 * hold_lead stays what was heard past the stop */
+	 * rewind's millisecond. Told only: a release places the first held frame hold_lead past
+	 * the restart's driver point, later only by as much as it really comes too late for
+	 * that, so the delay told while stopped is long by the pad it did not need until the
+	 * release, and exact from then on. hold_lead stays what was heard past the stop */
 	YSE_ATOMIC(int64_t) hold_pad;
 };
 

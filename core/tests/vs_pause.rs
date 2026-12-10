@@ -116,7 +116,8 @@ fn a_pause_on_the_renderer_route_stops_the_sound_at_the_clock_stop() {
         );
         assert!(h.tail_ms < TAIL_MS, "{tag}: the sound went on {:.2} ms after the stop", h.tail_ms);
         assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
-        assert!(h.held_told_n >= 2 && h.held_told_worst.abs() < 2.0, "{tag}: told while stopped off by {:.1} frames", h.held_told_worst);
+        let pad = hold_pad(&rig.read("holder.log"));
+        assert!(h.told_while_stopped_ok(pad, 2.0), "{tag}: told while stopped off by {:.1} to {:.1} frames (the pad {pad:.1})", h.held_told_lo, h.held_told_hi);
         assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2} frames");
         assert_eq!(played.inner_underrun, 0, "{tag}: no silence fill inside the stream");
     }
@@ -430,7 +431,11 @@ fn a_stop_during_the_renderer_routes_hold_cuts_what_is_held() {
 /// (36 to 79 frames past the driver point on the rig), so a release told with
 /// only what was heard past its stop came 2 to 5 frames late now and then (the
 /// rig 12-06: "+2.8", "+4.5 frames placed", every delay told while stopped
-/// that much early); told with what a release can place, none does
+/// that much early); told with what a release can place, none does.
+/// The release places the first held frame where the clock puts it, the pad told while stopped
+/// no part of it (hold_end): a release acted on that late comes as late as it really is and no
+/// later (0.02 ms on the rig), and the delay told while stopped is long by the pad at most, never
+/// short (before, placed with the pad: never late, the content later by the whole pad)
 #[test]
 fn releases_acted_on_late_place_the_first_held_frame_where_it_was_told() {
     let tag = "vs_late_release";
@@ -451,11 +456,15 @@ fn releases_acted_on_late_place_the_first_held_frame_where_it_was_told() {
             .fold(0.0f64, |m, e| if e.abs() > m.abs() { e } else { m });
         worst.push(w);
     }
-    let late: Vec<&str> = holder.lines().filter(|l| l.contains("late for the clock's restart") || l.contains("last releases")).collect();
-    eprintln!("{tag}: {} holds, told while stopped worst per hold {worst:.2?}; {late:#?}", clock.stops.len());
+    // each hold's pad, in order (the holder's "frames of pad for what a release can place")
+    let pads: Vec<f64> = holder.lines().filter(|l| l.contains("held at the clock's stop:")).map(hold_pad).collect();
+    let late: Vec<f64> = holder.lines().filter_map(|l| l.split("released ").nth(1)?.strip_suffix(" ms late for the clock's restart")?.parse().ok()).collect();
+    eprintln!("{tag}: {} holds, told while stopped worst per hold {worst:.2?}, pads {pads:.1?}; releases late (ms) {late:?}", clock.stops.len());
     assert_eq!(clock.stops.len(), 8, "{tag}: {:?}", clock.stops);
-    assert!(late.is_empty(), "{tag}: a release could not place the first held frame where told: {late:#?}");
-    assert!(worst.iter().all(|e| e.abs() < 2.0), "{tag}: told while stopped off: {worst:.2?}");
+    assert_eq!(pads.len(), 8, "{tag}: {holder}");
+    // acted on 1 ms after the restart: never later than that
+    assert!(late.iter().all(|&l| l <= 1.0), "{tag}: a release later than it was acted on: {late:?}");
+    assert!(worst.iter().zip(&pads).all(|(&e, &p)| e > -2.0 && e < p + 2.0), "{tag}: told while stopped off: {worst:.2?} (pads {pads:.1?})");
 }
 
 /// (released, heard) of the renderer route's ring in the core's report
@@ -970,4 +979,44 @@ fn told_errs(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> Vec<f64
         v.push(s.delay as f64 - (t - (s.t1 as f64 + s.t2 as f64) / 2.0) * rate / 1e9);
     }
     v
+}
+
+/// On the renderer route, a pause whose restart the core learns only from the page after one
+/// late wake of the core (`YSE_CORE_FAULT=stall-in-commit`, the core's worst lateness then
+/// about 2 ms, which sizes the hold's pad): the renderer's held output placed where the clock
+/// puts it, the pad no part of it; the content keeps its place on the clock, told exactly after
+/// the restart, told while stopped long by the pad at most. Before, the content moved later by
+/// the pad, told so (the rig under load: 0.5 to 3.7 ms, "told 217.0: 89.9 frames of pad")
+#[test]
+fn a_restart_on_the_renderer_route_after_a_late_wake_keeps_the_content_on_the_clock() {
+    let tag = "vs_late_wake";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    rig.reap_core();
+    rig.start_core_env(&[("YSE_CORE_FAULT", "stall-in-commit:400:2")]);
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20"]);
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    let mut args: Vec<&str> = PCM.to_vec();
+    args.extend_from_slice(&["--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.5:stop:600", "--start-file", &start, "--late-ms", "140"]);
+    let (out, log) = rig.client("c", &args);
+    let text = rig.read("c.client");
+    let _ = stub.kill();
+    let _ = stub.wait();
+    rig.stop();
+    assert!(out.status.success(), "{tag}");
+    let holder = rig.read("holder.log");
+    let pad = hold_pad(&holder);
+    let played = Played::new(&rig.output());
+    assert_eq!(content_holes(&played), (0, 0), "{tag}: every frame once, in order");
+    let clock = Clock::from_log(&text);
+    let (_, t_restart) = clock.stops[0];
+    let (heard, told) = pcm_heard(&played, &log, 0);
+    let h = assess(&heard, &clock, &told, 48000.0);
+    let (n, p99, worst) = time_errors(&played, &log, |t| t as f64 > t_restart + 50e6);
+    eprintln!("{tag}: the pad {pad:.1} frames; {h:?}; after the restart {n} samples p99 {p99:.2} max {worst:.2} frames");
+    assert!(pad > 48.0, "{tag}: the late wake did not grow the pad ({pad:.1} frames)\n{holder}");
+    assert!(h.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock", h.moved_ms);
+    assert!(h.told_while_stopped_ok(pad, 2.0), "{tag}: told while stopped off by {:.1} to {:.1} frames (the pad {pad:.1})", h.held_told_lo, h.held_told_hi);
+    assert!(n > 20 && worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {n} samples, worst {worst:.2} frames");
 }

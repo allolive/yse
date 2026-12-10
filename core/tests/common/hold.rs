@@ -84,6 +84,28 @@ pub struct Hold {
     pub moved_ms: f64,
     pub held_told_worst: f64,
     pub held_told_n: usize,
+    /// the least and the most of those errors
+    pub held_told_lo: f64,
+    pub held_told_hi: f64,
+}
+
+impl Hold {
+    /// Told while stopped: never short of where the first held frame goes (by more than
+    /// `tol` frames), long by the hold's pad at most (`pad`, the holder's "frames of pad for
+    /// what a release can place": the worst a release can be late, which a release acted on
+    /// in time does not use, `hold_end`)
+    pub fn told_while_stopped_ok(&self, pad: f64, tol: f64) -> bool {
+        self.held_told_n >= 2 && self.held_told_lo > -tol && self.held_told_hi < pad + tol
+    }
+}
+
+/// the pad the holder told while stopped (frames): its "frames of pad for what a release can
+/// place", the largest of the holds in `holder`'s log
+pub fn hold_pad(holder: &str) -> f64 {
+    holder
+        .lines()
+        .filter_map(|l| l.split(" frames of pad for what a release can place").next()?.rsplit(": ").next()?.trim().parse::<f64>().ok())
+        .fold(0.0, f64::max)
 }
 
 /// heard content: (time it reached the driver point, its content time in s)
@@ -101,6 +123,13 @@ pub fn assess(heard: &[(f64, f64)], clock: &Clock, told: &[(f64, f64, i64, f64)]
     let before = off(t_stop - 1.0e9, t_stop - 0.05e9);
     let after = off(t_restart + 0.3e9, t_restart + 1.3e9);
     h.moved_ms = (after - before) * 1e3;
+    if std::env::var_os("YSE_DUMP_OFF").is_some() {
+        let mut a = t_stop - 1.0e9;
+        while a < t_restart + 1.3e9 {
+            eprintln!("off {:+8.1} ms: {:+.3} ms", (a - t_restart) / 1e6, (off(a, a + 0.1e9) - before) * 1e3);
+            a += 0.1e9;
+        }
+    }
     // told while stopped: (sample instant, heard instant of the frame written next, told, -) against the clock
     for &(t, th, d, _) in told {
         let want = (clock.at(th) - clock.at(t)) * rate / 1e9;
@@ -112,6 +141,10 @@ pub fn assess(heard: &[(f64, f64)], clock: &Clock, told: &[(f64, f64, i64, f64)]
             continue;
         }
         h.held_told_n += 1;
+        if h.held_told_n == 1 {
+            (h.held_told_lo, h.held_told_hi) = (e, e);
+        }
+        (h.held_told_lo, h.held_told_hi) = (h.held_told_lo.min(e), h.held_told_hi.max(e));
         if e.abs() > h.held_told_worst.abs() {
             h.held_told_worst = e;
         }
