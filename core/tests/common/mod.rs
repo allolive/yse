@@ -541,7 +541,7 @@ impl Rig {
     /// grant waited 4.1 s)
     pub fn stub_spawn_gated(&self, tag: &str, args: &[&str]) -> ClientGuard {
         // the output it is given last; the engine's own device (`ENGINE_PCMS`) said so
-        let out = args.windows(2).filter(|w| w[0] == "--out").last().map_or("yse_render", |w| w[1]);
+        let out = args.windows(2).filter(|w| w[0] == "--out").next_back().map_or("yse_render", |w| w[1]);
         let c = Command::new("timeout")
             .arg("120")
             .arg(build_dir().join("yse-render-stub"))
