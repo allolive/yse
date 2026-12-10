@@ -3863,11 +3863,21 @@ int main(int argc, char **argv)
 	if (getenv("YSE_HOLDER_TRACE")) {
 		/* tests only. Written by the tick: a buffer bigger than a run's trace
 		 * (10 MB over the 100 s gate run), so the tick never writes it out
-		 * itself (a write can block, see the log); written at exit */
+		 * itself (a write can block, see the log); written at exit. Locked
+		 * whole here (mlock faults it in), before the first tick: a page the
+		 * tick touched first faulted in that line's fprintf (mlockall on
+		 * fault), 5 to 166 us, and a fault between a backend's start stamp
+		 * and its snd_pcm_start (the start's tl and start lines) ran the
+		 * published line ahead of the DMA by that much (switching.rs: the
+		 * told delay moved up to 15 frames in a route change's gap, each
+		 * time such a line crossed a page) */
 		trace = fopen(getenv("YSE_HOLDER_TRACE"), "w");
 		char *tb = trace ? malloc(64u << 20) : NULL; /* glibc ignores a size without a buffer */
-		if (tb)
+		if (tb) {
+			if (mlock(tb, 64u << 20) < 0)
+				LOG("the trace buffer not locked (mlock: %s): its pages fault in the tick", strerror(errno));
 			setvbuf(trace, tb, _IOFBF, 64u << 20);
+		}
 	}
 	session_create();
 	for (int i = 0; i < YSE_MAX_BACKENDS; i++)
