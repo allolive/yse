@@ -325,3 +325,40 @@ fn explore_off_after_an_on_and_a_reopen() {
         }
     }
 }
+
+/// Virtual Sound On while the player is paused on a backend: no make before break (the
+/// backend's soft hold holds the stream), so the stream goes to the renderer and its backend
+/// is write-closed while the holder still holds it at the clock's stop: it never plays out,
+/// it stays open, held, carrying no stream. Then Off: the stream goes to a backend at once
+/// (that held backend taken over), never left on the renderer route with no renderer. On the
+/// box (soaks 12-10) the HDMI copy's let-go wait (engine/beside.rs `beside_blocks`) took that
+/// held backend for one its copy had let go, with no copy ever made: "Virtual Sound Off not
+/// followed ... its HDMI copy still lets go of the PCM", nothing read, the player's EPIPE
+/// every 2.25 s until the next seek
+#[test]
+fn virtual_sound_on_while_paused_then_off_goes_direct_at_once() {
+    for (tag, bye) in [("ho_on_paused_off", "1500"), ("ho_on_paused_off_late", "3000")] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "40", "--declared-ms", "60", "--keeps", "1", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512", "--bye-after-ms", bye]);
+        let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "6", "--page", &page, "--start-file", &start, "--script", "1.0:stop:1500"]].concat());
+        // On in the pause (the player paused 1.0 s to 2.5 s after its start)
+        std::thread::sleep(Duration::from_millis(1700));
+        rig.go("r");
+        let _ = stub.wait();
+        assert!(c.wait().unwrap().success(), "{tag}: {}", rig.read("c.stderr"));
+        let core = rig.read("core.log");
+        let err = rig.read("c.stderr");
+        let text = rig.read("c.client");
+        rig.stop();
+        assert!(text.contains("write_errors 0"), "{tag}: the player's writes failed: {err}");
+        let on = core.find("stream 0: to the renderer").unwrap_or_else(|| panic!("{tag}: no On: {core}"));
+        assert!(!core[on..].starts_with("stream 0: to the renderer, make before break"), "{tag}: the On made before break, not the case: {core}");
+        let det = core.find("renderer detached").unwrap_or_else(|| panic!("{tag}: no Off: {core}"));
+        let moved = core[det..].find("from the renderer");
+        assert!(moved.is_some(), "{tag}: the stream stayed on the renderer route after the Off: {core}");
+        assert!(!core.contains("Off not followed"), "{tag}: {core}");
+        assert!(!err.contains("engine took nothing"), "{tag}: the player stalled: {err}");
+    }
+}

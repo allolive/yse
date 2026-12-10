@@ -619,6 +619,9 @@ impl Engine {
     /// and the holder closes it); the copy goes
     fn beside_leave(&mut self, s: usize, mut b: Beside) {
         let Some(i) = b.be else { return };
+        if let Some(c) = self.streams.get_mut(&s) {
+            c.beside_left = Some(i);
+        }
         if !b.opened {
             // an OPEN still posted: closed once answered
             self.close_later(i);
@@ -802,9 +805,21 @@ impl Engine {
             log!("stream {s}: leaves the renderer route: its HDMI copy goes first");
             self.beside_leave(s, b);
         }
-        (0..MAX_BACKENDS).any(|k| {
-            matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) && self.carriers(k).is_none() && rd!(self.be(k), stream_slot) == s as u32 && rd!(self.be(k), write_closed) != 0
-        }) || (0..MAX_BACKENDS).any(|k| self.busy(k) && rd!(self.be(k), stream_slot) == s as u32 && self.reap.contains(&k))
+        // only the backend the copy let go: any other this stream's slot last wrote is none of
+        // the copy's (a backend write-closed at an On while the holder held it at the clock's
+        // stop never plays out and stays open, held, carrying nothing: the move to a backend
+        // takes it over or closes it. Taken for the copy's, on the box (soaks 12-10) the Off was
+        // never followed, the stream left on the renderer route with no renderer, nothing read)
+        let Some(k) = self.streams.get(&s).and_then(|c| c.beside_left) else { return false };
+        let held = matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) && self.carriers(k).is_none() && rd!(self.be(k), stream_slot) == s as u32 && rd!(self.be(k), write_closed) != 0;
+        let reaped = self.busy(k) && rd!(self.be(k), stream_slot) == s as u32 && self.reap.contains(&k);
+        if !(held || reaped) {
+            if let Some(c) = self.streams.get_mut(&s) {
+                c.beside_left = None;
+            }
+            return false;
+        }
+        true
     }
 }
 
