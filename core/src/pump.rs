@@ -450,8 +450,12 @@ impl Pump {
             let mut s = self.latch_done.wrapping_add(1);
             while (ls.wrapping_sub(s) as i32) >= 0 {
                 let l = inp.latch(s);
+                // nor a SPOT: the plugin latches it at wpos 0, the carrier ahead of the first
+                // frame heard, which a drop's frames never are; bounded at its wpos, a drop with
+                // a latch waiting for it in front (a LAND) never ended (on the box 12-10: "nothing
+                // taken ... latches 2/4", a film's GEN dropping H, the page's LAND, the SPOT)
                 let bound = match self.skip_to {
-                    Some(to) if l.kind == latch::LAND => l.wpos.max(to),
+                    Some(to) if l.kind == latch::LAND || l.kind == latch::SPOT => l.wpos.max(to),
                     _ => l.wpos,
                 };
                 if l.generation == self.generation && bound < limit {
@@ -1078,6 +1082,41 @@ mod tests {
             assert_eq!(p.stats.inserted_frames, 1696, "kind {first}: the SPOT's carrier, once");
             let tail = &out.bytes[out.bytes.len() - (9600 - at as usize - 300) * fb..];
             assert_eq!(tail, &data[(at as usize + 300) * fb..], "kind {first}: the frames after the drop, in order, last");
+        }
+    }
+
+    /// The same with the page's LAND between the cut and the SPOT (the plugin's first transfer
+    /// after a prepare: the page's generation moved, a LAND at wpos 0, then the SPOT at wpos 0).
+    /// On the box (soak 12-10, 05:09:03, a film opened, its display mode changed) the LAND
+    /// waited for the drop, the drop was bounded by the SPOT at 0: "nothing taken for 1001 ms
+    /// ... latches 2/4", the plugin's stall bound, Kodi's EPIPE
+    #[test]
+    fn a_timed_start_after_a_dropping_cut_and_a_land_takes_the_frames() {
+        for land_insert in [0i64, -100, 100] {
+            let fb = 8;
+            let mut inp = MemIn::new(fb);
+            inp.add_latch(latch::GEN, 1, 0, 0, 0);
+            let mut out = MemOut::new(fb);
+            let mut p = Pump::new(fb, false, fmt::S32_LE, 2, 48000, codec::STEREO_PCM);
+            run(&mut p, &inp, &mut out, 1 << 30);
+            let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
+            inp.add_latch(latch::GEN, 2, 0, -300, -300);
+            inp.add_latch_keep(latch::LAND, 2, 0, -300 + land_insert, land_insert, land_insert == 0);
+            inp.add_latch(latch::SPOT, 2, 0, -300 + land_insert, 1696);
+            inp.push(&data);
+            for _ in 0..3 {
+                run(&mut p, &inp, &mut out, 1 << 30);
+            }
+            let case = format!("LAND inserting {land_insert}");
+            assert_eq!(p.latch_done, inp.latch_seq(), "{case}: the LAND and the SPOT applied");
+            assert_eq!(p.rd, inp.wpos(), "{case}: everything written was taken");
+            let dropped = 300 + (-land_insert).max(0) as u64;
+            let padded = 1696 + land_insert.max(0) as u64;
+            assert_eq!(p.stats.dropped_frames, dropped, "{case}: the cut's H and the LAND's move dropped, once");
+            assert_eq!(p.stats.inserted_frames, padded, "{case}: the SPOT's carrier and the LAND's move, once");
+            assert_eq!(out.written(), 9600 - dropped + padded, "{case}");
+            assert!(out.bytes[..padded as usize * fb].iter().all(|&x| x == 0), "{case}: the pads first");
+            assert_eq!(&out.bytes[padded as usize * fb..], &data[dropped as usize * fb..], "{case}: then the frames after the drop, in order");
         }
     }
 
