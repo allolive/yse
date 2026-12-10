@@ -972,20 +972,45 @@ mod tests {
     use super::*;
     use crate::shm::{codec, fmt};
 
-    /// A paced hold's overflow keeps its fill for every target after it, through any output's
-    /// path (the soft hold's, the pause hold's, a stood stream's, the plain pump's), until a
-    /// cut: the pause hold's `Over` took its own target before (the fill dropped back to it)
+    /// A paced hold's overflow keeps its fill for every target after it, until a cut: driven
+    /// through `PacedHold::step` as the pause hold drives it (its fill from what each tick
+    /// returns), the overflow's tick, the ticks after it (`Over`), and a cut. The pause hold's
+    /// `Over` took its own target before (the fill dropped back to it at the next tick), and its
+    /// kept fill was applied with no look at the cuts (held past one)
     #[test]
-    fn a_kept_fill_holds_every_target_until_a_cut() {
-        let mut k = KeepFill::default();
-        assert_eq!(k.target(100, 0), 100);
-        k.0 = Some((500, 3));
-        assert!(k.is_kept());
-        assert_eq!(k.target(100, 3), 500);
-        assert_eq!(k.target(900, 3), 900);
-        assert_eq!(k.target(100, 4), 100, "a cut lets it go");
-        assert!(!k.is_kept());
-        assert_eq!(k.target(100, 3), 100, "gone for good");
+    fn a_paced_holds_overflow_keeps_its_fill_until_a_cut() {
+        let mut inp = MemIn::new(4);
+        gen1(&mut inp);
+        let data: Vec<u8> = (1..=4800u32).flat_map(|i| i.to_le_bytes()).collect();
+        inp.push(&data);
+        let mut out = MemOut::new(4);
+        let mut p = Pump::new(4, false, fmt::S16_LE, 2, 48000, codec::STEREO_PCM);
+        // the output holds 1000 frames as the hold begins, its own target 480
+        run(&mut p, &inp, &mut out, 1000);
+        assert_eq!(out.fill(), 1000);
+        let (target, ms) = (480, 1_000_000);
+        let mut hold = PacedHold::new(0, p.stats.cuts);
+        let mut keep = KeepFill::default();
+        // the ring full (less than a period of room) and the player's content due: it overflows
+        let full = 1 << 31;
+        let tick = |hold: &mut PacedHold, keep: &mut KeepFill, p: &mut Pump, out: &mut MemOut, now: u64| {
+            let r = hold.step(now, 48000, full, target, keep, p, &inp, out);
+            let (Paced::Take(t) | Paced::Overflowed(t) | Paced::Over(t)) = r;
+            run(p, &inp, out, t);
+            r
+        };
+        assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, 0), Paced::Take(480), "nothing paced yet");
+        assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, 20 * ms), Paced::Overflowed(1000), "overflowed at the fill");
+        for n in 1..=3 {
+            assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, (20 + n) * ms), Paced::Over(1000), "kept after it ({n})");
+            assert_eq!(out.fill(), 1000);
+        }
+        // a cut lets it go: the output's own target
+        p.stats.cuts += 1;
+        assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, 30 * ms), Paced::Over(480), "let go at the cut");
+        assert!(!keep.is_kept());
+        p.stats.cuts -= 1;
+        assert_eq!(keep.target(target, p.stats.cuts), 480, "gone for good");
     }
 
     /// a step and, as the engine does once the holder cut, the latch's second half (no fill)
