@@ -729,11 +729,8 @@ fn wall_ms() -> String {
 #[derive(Clone, Copy, Debug)]
 struct Soft {
     t_stop: u64,
-    /// the real-time pace counts from here (the hold, or the last cut in it)
-    pace_from: u64,
-    cuts: u64,
-    /// silence dropped at that pace since (the core ring full)
-    dropped: u64,
+    /// the player's frames taken at the real-time pace (the core ring)
+    paced: crate::pump::PacedHold,
 }
 
 impl Ctx {
@@ -2018,7 +2015,7 @@ impl Engine {
             && (ps == state::RUNNING || ps == state::PAUSED)
         {
             c.soft_stop = t_stop;
-            c.soft = Some(Soft { t_stop, pace_from: now, cuts: pump.stats.cuts, dropped: 0 });
+            c.soft = Some(Soft { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) });
             post_hold(out.be, true, t_stop, (release_ns * rate as u64).div_ceil(1_000_000_000) as u32);
             kick(kick_fd);
             log!("stream {s}: held at the clock's stop, {:.1} ms after it", now.saturating_sub(t_stop) as f64 / 1e6);
@@ -2079,28 +2076,16 @@ impl Engine {
                 c.soft = None;
                 log!("stream {s}: released, {why} ({:.1} ms after it)", now.saturating_sub(t) as f64 / 1e6);
             } else {
+                // the player's pointer moves at the real-time rate: what the output would have
+                // taken since the hold (or its last cut) goes into the core ring; verified silence
+                // past it is dropped at that pace, the player's content never is (the hold ends)
                 let mut h = h;
-                if pump.stats.cuts != h.cuts {
-                    h.cuts = pump.stats.cuts;
-                    h.pace_from = now;
-                    h.dropped = 0;
-                }
-                // the player's pointer moves at the real-time rate: what the
-                // output would have taken since the hold (or its last cut),
-                // less the silence dropped at that pace
-                let paced = ((now - h.pace_from) as u128 * rate as u128 / 1_000_000_000) as u64;
-                target += paced.saturating_sub(h.dropped);
-                // the core ring full: a verified silence is dropped at that
-                // pace, the player's content never is (the hold ends instead)
-                let w = inp.wpos();
-                let due = target.saturating_sub(out.fill()).min(w.saturating_sub(pump.rd));
-                if ps == state::RUNNING && out.room() < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
-                    let n = due as usize;
-                    // through the pump's own buffer, not a Vec per tick (Y6)
-                    if pump.due_is_silence(&inp, n) {
-                        pump.drop_silence(n as u64, out);
-                        h.dropped += n as u64;
-                    } else {
+                match h.paced.step(now, rate, period, target, pump, &inp, out) {
+                    crate::pump::Paced::Take(t) => {
+                        target = t;
+                        c.soft = Some(h);
+                    }
+                    crate::pump::Paced::Overflowed(fill) => {
                         log!(
                             "stream {s}: SOFT HOLD OVERFLOW: the clock stopped {:.0} ms ago and no pause came; the player's content does not fit the core ring: the hold ends and it plays from the hold point (nothing dropped)",
                             (now - h.t_stop) as f64 / 1e6
@@ -2109,11 +2094,10 @@ impl Engine {
                         kick(kick_fd);
                         c.soft = None;
                         c.vs_soft = false;
-                        c.keep_fill = Some((out.fill(), pump.stats.cuts));
+                        c.keep_fill = Some((fill, pump.stats.cuts));
                     }
-                }
-                if c.soft.is_some() {
-                    c.soft = Some(h);
+                    // (a soft hold ends at its overflow: never met)
+                    crate::pump::Paced::Over => c.soft = None,
                 }
             }
         }

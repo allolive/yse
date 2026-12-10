@@ -289,7 +289,7 @@ impl Engine {
             let c = self.streams.get_mut(&s).unwrap();
             let rate = rd!(c.st, rate);
             let (Some(pump), Some(out)) = (c.pump.as_ref(), c.out.as_ref()) else { continue };
-            c.soft = Some(Soft { t_stop, pace_from: now, cuts: pump.stats.cuts, dropped: 0 });
+            c.soft = Some(Soft { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) });
             c.soft_stop = t_stop;
             c.vs_soft = true;
             post_hold(out.be, true, t_stop, (release_ns * rate as u64).div_ceil(1_000_000_000) as u32);
@@ -356,7 +356,7 @@ impl Engine {
             match held {
                 None => end = Some(End::Cut { why: "the player's stream went" }),
                 Some((_, p, v)) if p.stats.cuts != v.cuts => end = Some(End::Cut { why: "a cut on the player's stream (a seek)" }),
-                Some((_, _, v)) if v.overflow && end.is_none() => end = Some(End::Release { why: "the player's content overflowed the ring", t: now, replay: None, land: now }),
+                Some((_, _, v)) if v.paced.overflow && end.is_none() => end = Some(End::Release { why: "the player's content overflowed the ring", t: now, replay: None, land: now }),
                 Some((c, _, _)) if c.input().state() == state::DRAINING && end.is_none() => end = Some(End::Release { why: "the player drains", t: now, replay: None, land: now }),
                 _ => {}
             }

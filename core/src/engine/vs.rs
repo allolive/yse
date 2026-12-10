@@ -851,31 +851,24 @@ impl Engine {
             // player's frames are taken at the real-time pace and kept in the
             // ring (its pointer moves until its own pause lands), less the
             // silence dropped at that pace
-            let paced = ((now.saturating_sub(p.pace_from)) as u128 * rate as u128 / 1_000_000_000) as u64;
-            let t = target.max(c.keep_fill.map_or(0, |k| k.0)) + paced.saturating_sub(p.dropped);
-            // the ring full: a verified silence is dropped, the player's content
-            // never is (the hold ends, said loudly, and it plays from the hold point)
-            let ps = inp.state();
-            let due = t.saturating_sub(crate::pump::Output::fill(ro)).min(inp.wpos().saturating_sub(pump.rd));
-            if ps == state::RUNNING && crate::pump::Output::room(ro) < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done && !p.overflow {
-                let n = due as usize;
-                if pump.due_is_silence(&inp, n) {
-                    pump.drop_silence(n as u64, ro);
-                    p.dropped += n as u64;
-                } else {
+            let base = target.max(c.keep_fill.map_or(0, |k| k.0));
+            let t = match p.paced.step(now, rate, period, base, pump, &inp, ro) {
+                crate::pump::Paced::Take(t) => t,
+                crate::pump::Paced::Overflowed(fill) => {
                     log!(
                         "stream {s}: PAUSE HOLD OVERFLOW (renderer route): the clock stopped {:.0} ms ago and no pause came; the player's content does not fit the ring: the hold ends and it plays from the hold point (nothing dropped)",
                         now.saturating_sub(p.t_stop) as f64 / 1e6
                     );
-                    p.overflow = true;
                     // the pointer goes on at the real-time rate after it: the fill it ended at is kept
-                    c.keep_fill = Some((crate::pump::Output::fill(ro), pump.stats.cuts));
+                    c.keep_fill = Some((fill, pump.stats.cuts));
+                    target
                 }
-            }
+                crate::pump::Paced::Over => target,
+            };
             ro.vs = Some(p);
             // a deepening's frames taken from the player's ring at once (`vs_deepen`)
             let owed = ro.extra_owed() + target;
-            pump.step(&inp, ro, if p.overflow { target } else { t }.max(owed));
+            pump.step(&inp, ro, t.max(owed));
             // a deepening's frames from a player whose own pause landed first (its pointer
             // still): read all the same, they were written before it (`vs_deepen_take` took the
             // ask on that). The step above reads nothing from a paused player, and the grant
@@ -948,30 +941,21 @@ impl Engine {
                             crate::pump::Output::fill(ro),
                             inp.wpos().saturating_sub(pump.rd)
                         );
-                        render::Stood { t_stop, pace_from: now, cuts: pump.stats.cuts, dropped: 0, overflow: false }
+                        render::Stood { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) }
                     }
                 };
-                if h.cuts != pump.stats.cuts {
-                    (h.cuts, h.pace_from, h.dropped) = (pump.stats.cuts, now, 0);
-                }
-                if !h.overflow {
-                    let paced = ((now.saturating_sub(h.pace_from)) as u128 * rate as u128 / 1_000_000_000) as u64;
-                    t += paced.saturating_sub(h.dropped);
-                    // the ring full: a verified silence is dropped, the player's content never is
-                    // (the hold ends, said loudly, and it plays from the hold point)
-                    let due = t.saturating_sub(crate::pump::Output::fill(ro)).min(inp.wpos().saturating_sub(pump.rd));
-                    if inp.state() == state::RUNNING && crate::pump::Output::room(ro) < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
-                        if pump.due_is_silence(&inp, due as usize) {
-                            pump.drop_silence(due, ro);
-                            h.dropped += due;
-                        } else {
-                            log!(
-                                "stream {s}: HELD UNTIL THE CLOCK RUNS, OVERFLOW (renderer route): the clock stopped {:.0} ms ago; the player's content does not fit the ring: released from the hold point (nothing dropped)",
-                                now.saturating_sub(h.t_stop) as f64 / 1e6
-                            );
-                            h.overflow = true;
-                        }
+                match h.paced.step(now, rate, period, t, pump, &inp, ro) {
+                    crate::pump::Paced::Take(paced) => t = paced,
+                    crate::pump::Paced::Overflowed(fill) => {
+                        log!(
+                            "stream {s}: HELD UNTIL THE CLOCK RUNS, OVERFLOW (renderer route): the clock stopped {:.0} ms ago; the player's content does not fit the ring: released from the hold point (nothing dropped)",
+                            now.saturating_sub(h.t_stop) as f64 / 1e6
+                        );
+                        // the pointer goes on at the real-time rate after it: the fill it ended at is kept
+                        c.keep_fill = Some((fill, pump.stats.cuts));
+                        t = t.max(fill);
                     }
+                    crate::pump::Paced::Over => {}
                 }
                 ro.stood = Some(h);
             }
@@ -1021,14 +1005,14 @@ impl Engine {
         // (a timed start's hold runs it at once: the renderer reads the hold's silence so its
         // latency is measured before the answer, and the landing puts the first frame on the
         // instant answered whatever silence played before it)
-        if ro.vs.is_none() && (ro.release_running() || !clock_stopped || ro.hold.is_some_and(|h| h.spot) || ro.stood.is_some_and(|h| h.overflow)) {
+        if ro.vs.is_none() && (ro.release_running() || !clock_stopped || ro.hold.is_some_and(|h| h.spot) || ro.stood.is_some_and(|h| h.paced.overflow)) {
             if let Some(h) = ro.stood.take() {
                 log!(
                     "stream {s}: {}: released, {:.1} ms after the clock's stop ({} frames in the ring, {} of silence dropped)",
-                    if h.overflow { "its content past the ring" } else { "the player's clock runs" },
+                    if h.paced.overflow { "its content past the ring" } else { "the player's clock runs" },
                     now.saturating_sub(h.t_stop) as f64 / 1e6,
                     crate::pump::Output::fill(ro),
-                    h.dropped
+                    h.paced.dropped
                 );
             }
             // `rel` moves at the next tick, a tick and the worst lateness measured away at worst

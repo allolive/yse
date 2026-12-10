@@ -1051,3 +1051,32 @@ fn a_stream_opened_while_the_clock_stands_is_held_until_it_runs() {
     eprintln!("open stopped: its first frame heard {:.2} ms after the restart", (first - t_restart) / 1e6);
     assert!(first > t_restart, "heard {:.2} ms before the clock ran", (t_restart - first) / 1e6);
 }
+
+/// The same with the sink writing content for 4 s with the clock stopped, longer than the ring
+/// holds (3 s): the wait overflows, said loudly, and it is released from the hold point, nothing
+/// dropped. The fill it ended at is kept, as the pause hold's overflow keeps it: the player's
+/// pointer goes on at the real-time pace, its writes never wait, no stall bound, no xrun
+#[test]
+fn a_stream_opened_while_the_clock_stands_overflowing_with_content_drops_nothing() {
+    let Some((rig, log, text)) = run_vs("vs_open_stopped_over", "7", "1.0:stopreopen:4000", &[], &[]) else { return };
+    let core = rig.read("core.log");
+    let err = rig.read("c.stderr");
+    let played = Played::new(&rig.output());
+    let mut worst = 0u64;
+    for w in log.samples.windows(2) {
+        worst = worst.max(w[1].t1.saturating_sub(w[0].t2));
+    }
+    eprintln!(
+        "open stopped, overflow: holes {:?}; longest wait between two delays {:.1} ms; xruns {:?}",
+        content_holes(&played),
+        worst as f64 / 1e6,
+        log.xruns
+    );
+    assert!(text.contains("reopened seg 1"), "{text}");
+    assert!(core.contains("HELD UNTIL THE CLOCK RUNS, OVERFLOW"), "{core}");
+    assert!(core.contains("its content past the ring: released"), "{core}");
+    assert!(!err.contains("DEFECT") && !text.contains("DEFECT") && !core.contains("DEFECT"), "{err}");
+    assert!(log.xruns.is_empty(), "{:?}", log.xruns);
+    assert_eq!(content_holes(&played), (0, 0), "nothing dropped");
+    assert!(worst < 200_000_000, "the player's writes waited {:.1} ms", worst as f64 / 1e6);
+}

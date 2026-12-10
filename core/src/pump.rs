@@ -761,6 +761,70 @@ impl Pump {
     }
 }
 
+/// A hold that takes the player's frames at the real-time pace and keeps them unheard: the
+/// soft hold (a backend's), the renderer route's pause hold (`render::Paused`) and its wait for
+/// the player's clock (`render::Stood`). The player's pointer moves as a device's does: what
+/// the output would have taken since the hold began (or the last cut in it) goes into the ring,
+/// less the silence dropped at that pace once the ring is full. Silence that does not fit is
+/// dropped (counted, never told); the player's content never is: it overflows the hold, which
+/// ends, and the fill it ended at is kept so the pointer goes on at the same pace after it
+#[derive(Clone, Copy, Debug)]
+pub struct PacedHold {
+    /// the real-time pace counts from here (the hold, or the last cut in it)
+    pub pace_from: u64,
+    /// the pump's cuts when the pace last started
+    pub cuts: u64,
+    /// silence dropped at that pace since (the ring full)
+    pub dropped: u64,
+    /// the player's content did not fit the ring: the hold ends
+    pub overflow: bool,
+}
+
+/// one tick of a `PacedHold`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paced {
+    /// the fill the pump takes the player's frames up to this tick
+    Take(u64),
+    /// the player's content overflowed the ring this tick: the hold ends; the fill it ended at,
+    /// to be kept (the engine's `keep_fill`) so the pointer goes on at the real-time pace
+    Overflowed(u64),
+    /// overflowed before
+    Over,
+}
+
+impl PacedHold {
+    pub fn new(now: u64, cuts: u64) -> PacedHold {
+        PacedHold { pace_from: now, cuts, dropped: 0, overflow: false }
+    }
+
+    /// The fill the pump takes the player's frames up to at `now`: `base` (the output's own
+    /// target) plus what the real-time pace took since, less the silence dropped. With the ring
+    /// full (less than a `period` of room) and frames due, verified silence is dropped, else the
+    /// hold overflows
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, now: u64, rate: u32, period: u64, base: u64, pump: &mut Pump, inp: &dyn Input, out: &mut dyn Output) -> Paced {
+        if self.overflow {
+            return Paced::Over;
+        }
+        if self.cuts != pump.stats.cuts {
+            (self.cuts, self.pace_from, self.dropped) = (pump.stats.cuts, now, 0);
+        }
+        let paced = (now.saturating_sub(self.pace_from) as u128 * rate as u128 / 1_000_000_000) as u64;
+        let t = base + paced.saturating_sub(self.dropped);
+        let due = t.saturating_sub(out.fill()).min(inp.wpos().saturating_sub(pump.rd));
+        if inp.state() == state::RUNNING && out.room() < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
+            if pump.due_is_silence(inp, due as usize) {
+                pump.drop_silence(due, out);
+                self.dropped += due;
+            } else {
+                self.overflow = true;
+                return Paced::Overflowed(out.fill());
+            }
+        }
+        Paced::Take(t)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Unit {
     Data(Header),
