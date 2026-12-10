@@ -709,6 +709,10 @@ struct Ctx {
     /// and whether that was said (`idle_say`)
     idle_since: u64,
     idle_said: bool,
+    /// Virtual Sound Off wanted for this stream on the renderer route and not done: since when
+    /// (`off_since`), whether that was said (`engine/vs.rs` `off_refused`)
+    off_since: u64,
+    off_said: bool,
     /// on the renderer route with HDMI alongside it: the stream's copy on the card (engine/beside.rs)
     beside: Option<beside::Beside>,
 }
@@ -889,6 +893,8 @@ pub struct Engine {
     advertised_vs: bool,
     /// what was advertised was for HDMI alongside the renderer (engine/beside.rs)
     advertised_beside: bool,
+    /// why the last `to_backend` did not move its stream (`engine/vs.rs` `off_refused`)
+    off_why: &'static str,
 }
 
 /// The first line of `delta_file`: its version (a file without it is not read).
@@ -1051,6 +1057,7 @@ impl Engine {
             renderer,
             advertised_vs: false,
             advertised_beside: false,
+            off_why: "",
             vs: None,
             vs_stop: 0,
             vs_gate: None,
@@ -1736,7 +1743,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, beside: None },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, off_since: 0, off_said: false, beside: None },
         );
     }
 
