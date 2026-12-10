@@ -325,7 +325,7 @@ fn the_hdmi_gets_each_channel_where_the_card_plays_it() {
     let core = rig.read("core.log");
     rig.stop();
     // multichannel PCM goes to the card's surround PCM (its HDMI too: Kodi's rule, route.rs)
-    let meta = std::fs::read_to_string(rig.dir.join("yfake_b.meta")).unwrap_or_default();
+    let meta = std::fs::read_to_string(rig.run.join("yfake_b.meta")).unwrap_or_default();
     eprintln!("{err}\n{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("advertis")).collect::<Vec<_>>().join("\n"));
     // the renderer's 7.1: FL FR RL RR FC LFE SL SR
     assert!(err.contains("map set 3,4,5,6,7,8,9,10"), "{err}");

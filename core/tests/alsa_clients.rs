@@ -159,7 +159,7 @@ fn with_no_holder_the_player_gets_the_cards_own_pcm() {
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     rig.stop();
     assert!(stderr.contains("client: direct_file ") || stderr.contains("client: yse_direct"), "{stderr}");
-    let raw = std::fs::read(rig.dir.join("direct.raw")).unwrap();
+    let raw = std::fs::read(rig.run.join("direct.raw")).unwrap();
     let fb = 4;
     let tags: Vec<u32> = raw.chunks_exact(fb).map(|f| u32::from_le_bytes([f[0], f[1], f[2], f[3]])).collect();
     let written = log.samples.iter().map(|s| s.written).max().unwrap_or(0);
@@ -242,8 +242,8 @@ fn channel_maps_the_card_offers_after_the_start_reach_the_player() {
     let (out, _) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--channels", "6", "--seconds", "0.5"]);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     rig.stop();
-    let meta = std::fs::read_to_string(rig.dir.join("yfake_a.meta")).unwrap_or_default()
-        + &std::fs::read_to_string(rig.dir.join("yfake_b.meta")).unwrap_or_default();
+    let meta = std::fs::read_to_string(rig.run.join("yfake_a.meta")).unwrap_or_default()
+        + &std::fs::read_to_string(rig.run.join("yfake_b.meta")).unwrap_or_default();
     assert!(meta.contains("channels 6"), "the 6-channel map set on the card: {meta}");
 }
 
@@ -264,7 +264,7 @@ fn maps_rig(test: &str, env: &[(&str, &str)]) -> Option<Rig> {
 }
 
 fn metas(rig: &Rig) -> (String, String) {
-    let m = |n: &str| std::fs::read_to_string(rig.dir.join(format!("{n}.meta"))).unwrap_or_default();
+    let m = |n: &str| std::fs::read_to_string(rig.run.join(format!("{n}.meta"))).unwrap_or_default();
     (m("yfake_a"), m("yfake_b"))
 }
 

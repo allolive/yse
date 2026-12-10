@@ -106,13 +106,22 @@ impl Rig {
             b = b.display(),
             page = page.display(),
             codec = dir.join("codec").display(),
-            direct = dir.join("direct.raw").display()
+            direct = run.join("direct.raw").display()
         );
+        // the fakes' files (what each played, its meta) on tmpfs, as the writers' files
+        // (`writer_file`) and the direct PCM's (the player's thread writes it): each fake
+        // writes them as it plays, on a thread of the process that plays it (the holder's, the
+        // stand-in renderer's), and its meta in that process's calls. On the rig's disk such a write waited behind the machine's other writes (548
+        // ms measured on this host with 3.3 GB dirty, 12-10): a fake's sink thread fell more
+        // than its 2 s buffer behind the DMA in a full suite run (12-10, soft_hold.rs: it took
+        // nothing from 1.9 s into an instance to its end, 8 s later, and its file held the
+        // buffer's last 2 s four times over in place of what played: 5 bursts read out of
+        // order). Copied into the rig's directory when it goes (`Drop`)
         for f in fakes {
             conf += &format!(
                 "pcm.{} {{ type yfake sink \"{}\" ppm {} fifo_frames {} }}\n",
                 f.name,
-                dir.join(f.name).display(),
+                run.join(f.name).display(),
                 f.ppm,
                 f.fifo
             );
@@ -558,7 +567,7 @@ impl Rig {
         assert!(self.holder.is_none(), "stop the rig before reading what it played");
         let mut v = Vec::new();
         for f in &self.fakes {
-            v.extend(Instance::load(&self.dir, f));
+            v.extend(Instance::load(&self.run, f));
         }
         v.retain(|i| i.t_start > 0);
         v.sort_by_key(|i| i.t_start);
@@ -869,18 +878,14 @@ impl Drop for ClientGuard {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.stop();
-        // the /run/yse files go with the rig: into it when it is kept. The
-        // writers' files (`writer_file`) always: the rig's directory reads
-        // them through its links, and keeps a passing rig until the next run
+        // the /run/yse files go with the rig, which keeps a passing rig until
+        // the next run (the writers' files read through their links)
         if let Ok(rd) = fs::read_dir(&self.run) {
             for e in rd.flatten() {
                 let to = self.dir.join(e.file_name());
-                let linked = fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink());
-                if linked || std::thread::panicking() {
-                    // a link removed first: a copy through it truncates its source
-                    let _ = fs::remove_file(&to);
-                    let _ = fs::copy(e.path(), &to);
-                }
+                // a link removed first: a copy through it truncates its source
+                let _ = fs::remove_file(&to);
+                let _ = fs::copy(e.path(), &to);
             }
         }
         let _ = fs::remove_dir_all(&self.run);
@@ -972,6 +977,12 @@ impl Instance {
                         p.1 = w[2].parse::<u64>().unwrap().saturating_sub(p.1);
                     }
                 }
+                // the fake's own defect: what it played is not in its file (pcm_yfake.c)
+                Some(&"lost") => panic!(
+                    "{fake} instance {}: {} frames written over in the fake's buffer before its sink took them (its thread more than the buffer behind the DMA): the reference is void, a rig defect, not the engine's",
+                    w[1],
+                    w[2]
+                ),
                 Some(&"stop") => {
                     if let Some(i) = by.get_mut(&w[1].parse().unwrap()) {
                         i.frames = w[3].parse().unwrap();
