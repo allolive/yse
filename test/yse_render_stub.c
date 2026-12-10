@@ -245,6 +245,11 @@ static unsigned out_channels;
  * the stream's format (float as the renderer writes: a format the engine does not
  * offer, so a plug in front must convert) */
 static int out_s32, out_float;
+/* --out-engine: its output is the engine's own device (the rig says so: it wrote the device's
+ * configuration). Such an output says its delay rounded, and holds nothing at a pause (the
+ * engine holds). Nothing the stub can ask the output says it: snd_pcm_info of an ioplug names
+ * its configuration node ("yse_render"), never the plugin */
+static int out_engine;
 static uint8_t outbuf[1 << 20];
 static int follow_rate;
 static long deepen_frames;
@@ -320,6 +325,7 @@ static int open_out(struct ring *g)
 	}
 	if (snd_pcm_open(&g->out, out_name, SND_PCM_STREAM_PLAYBACK, 0) < 0)
 		return -1;
+	LOG("output %s: %s", out_name, out_engine ? "the engine's own device" : "a card");
 	snd_pcm_hw_params_t *hw;
 	snd_pcm_hw_params_alloca(&hw);
 	snd_pcm_hw_params_any(g->out, hw);
@@ -485,7 +491,7 @@ static void take(int sock)
 		/* its output on its own device (not the engine's), as binaurald's: it goes on at the
 		 * RESUME's instant, as long after it as it paused after the clock's stop (what it
 		 * played past the stop), where its held output plays again; the engine holds nothing */
-		if (!on && g->out && g->paused && strncmp(out_name, "yse", 3) && m.t_ns > 0) {
+		if (!on && g->out && g->paused && !out_engine && m.t_ns > 0) {
 			uint64_t now = now_raw(), at = (uint64_t)m.t_ns;
 			if (g->paused_at > g->stop_ns)
 				at += g->paused_at - g->stop_ns;
@@ -1161,7 +1167,7 @@ static void pass(struct ring *g)
 		 * (yse) says its delay rounded: none to take off (taken off there, the told position at
 		 * an Off's takeover sat half a frame off the grid and its rounding lost or doubled a
 		 * frame, 5 runs in 6) */
-		double half = strncmp(out_name, "yse", 3) ? 0.5 : 0.0;
+		double half = out_engine ? 0.0 : 0.5;
 		int64_t ahead = (int64_t)(((double)(d - tail_in) - half) * 1e9 / h->rate);
 		uint64_t t = (uint64_t)((int64_t)((t1 + t2) / 2) + ahead);
 		publish(g, 1, s == SND_PCM_STATE_RUNNING, (int64_t)g->r, t);
@@ -1228,6 +1234,10 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(a, "--pointer-at-pause")) {
 			pointer_at_pause = 1;
+			continue;
+		}
+		if (!strcmp(a, "--out-engine")) {
+			out_engine = 1;
 			continue;
 		}
 		if (!v)

@@ -48,6 +48,11 @@ pub struct Fake {
     pub fifo: u32,
 }
 
+/// The PCMs of the rig's configuration (`Rig::new`) that are the engine's own devices (the
+/// plugin, or a plug over it); every other is a card (a fake). The stand-in renderer is told
+/// which its output is (`--out-engine`)
+pub const ENGINE_PCMS: &[&str] = &["yse", "yse_direct", "yse_render", "yse_render_plug", "yse_hdmi"];
+
 pub struct Rig {
     pub dir: PathBuf,
     pub sock: String,
@@ -534,12 +539,15 @@ impl Rig {
     /// renderer meant to come back after a second came after 5.1 s: its
     /// grant waited 4.1 s)
     pub fn stub_spawn_gated(&self, tag: &str, args: &[&str]) -> ClientGuard {
+        // the output it is given last; the engine's own device (`ENGINE_PCMS`) said so
+        let out = args.windows(2).filter(|w| w[0] == "--out").last().map_or("yse_render", |w| w[1]);
         let c = Command::new("timeout")
             .arg("120")
             .arg(build_dir().join("yse-render-stub"))
             .args(["--sock", &self.render_sock, "--out", "yse_render", "--log"])
             .arg(self.writer_file(&format!("{tag}.stub")))
             .args(args)
+            .args(ENGINE_PCMS.contains(&out).then_some("--out-engine"))
             .env("ALSA_CONFIG_PATH", self.alsa_path())
             .env("YSE_RIG_GO", {
                 let _ = fs::remove_file(self.go_file(tag));
