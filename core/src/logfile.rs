@@ -146,19 +146,28 @@ mod tests {
 
     /// two writers (the holder and the core) on one file: the file rotated by one of them only
     /// (each line in one of the two files, none in a third, none torn), and the writer whose
-    /// file was renamed under it writes to the new one at the path
+    /// file was renamed under it writes to the new one at the path. The two write side by side,
+    /// neither more than 100 lines (7 KB) ahead of the other (a barrier): the two files keep at
+    /// least `max` bytes of the newest lines, so each writer's last line is in them. Unpaced, a
+    /// writer scheduled after the other had finished wrote its 2000 lines (146 KB, over the two
+    /// files' 128 KB) alone, the other's all rotated out ("its last line kept": none, 1 run in 9)
     #[test]
     fn two_writers_rotate_it_once_each_time() {
         let d = dir("two");
         let p = d.join("yse.log");
         let max = 64 * 1024;
+        let side_by_side = std::sync::Arc::new(std::sync::Barrier::new(2));
         let hs: Vec<_> = ["core", "holder"]
             .into_iter()
             .map(|who| {
                 let p = p.clone();
+                let b = side_by_side.clone();
                 std::thread::spawn(move || {
                     let mut f = LogFile::new(&p, max);
                     for i in 0..2000 {
+                        if i % 100 == 0 {
+                            b.wait();
+                        }
                         f.write_line(format!("{who}: line {i:05} {}", "y".repeat(30)).as_bytes());
                     }
                 })
