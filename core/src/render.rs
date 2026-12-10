@@ -2011,10 +2011,25 @@ impl crate::pump::Output for RenderOut {
         self.generation = generation;
         self.applied = latch_applied;
         if let Some(f) = cut_from {
-            // the tail before the cut goes, in the renderer too: it reads on from f
-            self.cut_seq = self.cut_seq.wrapping_add(1);
             // the header through its pointer: it lives as long as the mapping, not a borrow of self
             let h = unsafe { &*self.hdr };
+            // A cut at the frame of the last one, which the renderer has not taken yet, nothing
+            // released past it since, is that cut: told again, its record (one, `cut_to`,
+            // `cut_skip`) is overwritten before the renderer reads it. Kodi's seek is a FLUSH and
+            // a GEN, two cuts at one ring frame in one tick; the second, kept, said a skip of 0
+            // (the release already at the frame), and the renderer, seeing only it, took the
+            // release before the cut for the cut's frame: the frames the first cut skipped were
+            // never skipped. On the box (soak11, 12-10) binaurald then took a seek in a pause
+            // hold for a release that ran through the hold and took the hold's whole length out
+            // of its silence (-739009 frames after a 4012 ms hold, 192 kHz): its reads stopped,
+            // the hold's mapping with them, "its mapping stopped ... after 4 in the hold", 19 of
+            // 22 such DEFECTs with a pad past -35000 frames
+            if self.cut_pending && f == self.rel && h.cut_to.load(Ordering::Relaxed) == f && h.cut_ack.load(Ordering::Acquire) != self.cut_seq {
+                self.h().w.store(self.core_w, Ordering::Release);
+                return;
+            }
+            // the tail before the cut goes, in the renderer too: it reads on from f
+            self.cut_seq = self.cut_seq.wrapping_add(1);
             // a renderer that keeps its latency across the cut (PCM or bitstream): the release goes on
             // from the cut as it went (its clock moved on by the frames the cut skips), and the
             // renderer plays silence at the depth it held, so its fit moves by the skip and
@@ -2307,6 +2322,45 @@ mod tests {
         map(&mut r, 50_000, base + 2_100_000_000, true);
         assert!(r.declared_fit.is_none(), "the mapping takes over");
         assert!((r.told_at(base + 2_100_000_000).0 - 50_000.0).abs() < 1.0);
+    }
+
+    /// Kodi's seek is two cuts at one ring frame in one tick (its FLUSH, then its GEN), on a
+    /// renderer that keeps its latency: the renderer, taking the cut after both, reads one
+    /// record. It must say the first cut's skip (the frames the release moved on by), so the
+    /// renderer finds the release before the cut where it was; the second, at the same frame
+    /// with nothing released since, is the same cut and tells nothing new. Before, the second
+    /// overwrote the record with a skip of 0 (the box, soak11: binaurald's kept pad wrong by the
+    /// pause hold's length, its reads stopped, "its mapping stopped" 2 s later)
+    #[test]
+    fn a_second_cut_at_the_frame_of_one_not_taken_keeps_its_skip() {
+        let mut r = ro();
+        r.keeps = true;
+        r.write(&vec![0u8; 4800 * 4]);
+        r.release(1_000_000_000);
+        // a settled, running fit (the renderer's latency measured)
+        for i in 0..40u64 {
+            map(&mut r, (i * 48) as i64, 1_080_000_000 + i * 1_000_000, true);
+        }
+        assert!(r.settled_off.is_some() && r.fit.is_some(), "a measured fit");
+        let rel = r.released();
+        let f = r.written();
+        assert!(f > rel, "written past the release");
+        r.commit(f, 2, 3, Some(f), 0);
+        let h = r.h();
+        let (seq, skip) = (h.cut_seq.load(Ordering::Acquire), h.cut_skip.load(Ordering::Relaxed));
+        assert_eq!(skip, crate::shm::CUT_SKIP_SAID | (f - rel) as u32, "the first cut kept, its skip said");
+        // the GEN in the same tick: the same frame, the renderer has not taken the first
+        r.commit(f, 3, 4, Some(f), 0);
+        let h = r.h();
+        assert_eq!(h.cut_skip.load(Ordering::Relaxed), skip, "the skip the renderer reads is the first cut's");
+        assert_eq!(h.cut_to.load(Ordering::Relaxed), f);
+        assert_eq!(h.cut_seq.load(Ordering::Acquire), seq, "one cut told");
+        assert_eq!((r.generation, r.applied), (3, 4), "the second latch's commit counts");
+        // taken: the next cut at that frame is one of its own
+        h.cut_ack.store(seq, Ordering::Release);
+        r.read_mapping(1_200_000_000);
+        r.commit(f, 4, 5, Some(f), 0);
+        assert_ne!(r.h().cut_seq.load(Ordering::Acquire), seq, "a cut after the renderer took the last is told");
     }
 
     /// A pause hold's release moves the release clock past now (the
