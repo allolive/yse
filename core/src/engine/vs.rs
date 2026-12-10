@@ -788,7 +788,7 @@ impl Engine {
         let st = c.st;
         let period = rd!(st, period_frames) as u64;
         let target = (target_ns * rate as u64).div_ceil(1_000_000_000);
-        wr!(st, ((HOLDER_TICK_NS + 1_000_000) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
+        wr!(st, ((HOLDER_TICK_NS + crate::shm::CUT_MARGIN_NS) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
         if c.rout.as_ref().is_some_and(|r| r.off_hold) {
             return self.off_land(s, now);
         }

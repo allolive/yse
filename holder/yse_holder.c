@@ -1892,7 +1892,7 @@ static int cut_dma_to(int i, uint64_t at_least)
 	snd_pcm_sframes_t rw = snd_pcm_rewindable(h->pcm);
 	if (rw <= 0)
 		return 0;
-	uint64_t margin = b->rate / 1000; /* one ms: the DMA moves while we rewind */
+	uint64_t margin = (uint64_t)b->rate * YSE_CUT_MARGIN_NS / 1000000000u; /* the DMA moves while we rewind */
 	if ((uint64_t)rw <= margin)
 		return 0;
 	uint64_t lowest = h->appl - (uint64_t)rw + margin;

@@ -31,6 +31,8 @@ pub const DELTA_MODES: usize = 16;
 /// the core ring per backend in the session, then two pad-pattern halves
 pub const YSE_RING_BYTES: u32 = 192000 * 32 * 3 / 2;
 pub const YSE_PAD_HALF: u32 = 61440;
+/// a cut of the DMA tail keeps this much past the DMA pointer (yse_shm.h YSE_CUT_MARGIN_NS)
+pub const CUT_MARGIN_NS: u64 = 1_000_000;
 
 pub const STREAM_MAGIC: u32 = 0x3153_5359;
 pub const KPAGE_MAGIC: u32 = 0x3147_5059;

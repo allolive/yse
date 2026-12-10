@@ -492,9 +492,9 @@ impl Engine {
             // a step is followed by the copy's speed (or the clock trim) as any displacement
             if let Some(u) = b.unheard {
                 // (the DMA pointer now; the cut acts at the holder's next tick, as late as it
-                // may be, and keeps a millisecond past the pointer: yse_holder.c cut_dma_to)
+                // may be, and keeps its margin past the pointer: yse_holder.c cut_dma_to)
                 let x_now = x_hw + now.saturating_sub(ns) as f64 / npf;
-                let reach = (super::HOLDER_TICK_NS + self.cfg.holder_late_ns + 1_000_000) as f64 / npf;
+                let reach = (super::HOLDER_TICK_NS + self.cfg.holder_late_ns + crate::shm::CUT_MARGIN_NS) as f64 / npf;
                 if (u.slot as f64) < x_now + reach {
                     b.unheard = None;
                 } else if d.abs() > crate::trim::DEADBAND_S * 1e9 {

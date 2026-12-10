@@ -62,6 +62,11 @@
 #define YSE_RING_BYTES (192000u * 32u * 3u / 2u)
 #define YSE_PAD_HALF 61440u
 
+/* a cut of the DMA tail keeps this much past the DMA pointer: the DMA moves while the
+ * holder rewinds (yse_holder.c cut_dma_to). The core keeps its promises and a re-placement
+ * that far ahead too, beyond the holder's tick */
+#define YSE_CUT_MARGIN_NS 1000000u
+
 /* IEC958_mode_codec as Kodi's AESinkALSA.h numbers it (the "Audio Codec" items) */
 enum yse_codec {
 	YSE_CODEC_STEREO_PCM = 0,

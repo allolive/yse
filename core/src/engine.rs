@@ -2102,9 +2102,9 @@ impl Engine {
             }
         }
         // a promise the holder can still cut back to: a holder tick and its
-        // millisecond's margin ahead of the driver point, else the plugin makes
+        // cut margin ahead of the driver point, else the plugin makes
         // a new one from the timeline it reads
-        wr!(stp, ((HOLDER_TICK_NS + 1_000_000) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
+        wr!(stp, ((HOLDER_TICK_NS + crate::shm::CUT_MARGIN_NS) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
         let before_applied = pump.latch_applied;
         let traced = (trace_n > 0).then(|| (pump.rd, inp.wpos(), out.fill(), out.core_w - unsafe { (*out.be).core_r.load(Ordering::Acquire) }));
         let rd_before = pump.rd;
