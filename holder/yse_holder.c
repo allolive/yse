@@ -58,6 +58,20 @@ static uint64_t gap_max_ns, run_max_ns, last_wake_ns; /* between two ticks' star
 static uint64_t rt_since, gap_max_at; /* the first tick that ran real-time (0: none yet); when the longest gap ended */
 static FILE *trace; /* YSE_HOLDER_TRACE=file: every published timeline */
 static int trace_fit; /* the driver line's outcome, for the trace: 0 stamp, 1 mean phase, 2 fit */
+/* A published timeline's trace line, its values: taken as data while a backend starts and
+ * written after its snd_pcm_start (`trace_tl`), so no trace work lies between the start's
+ * stamp and the DMA's start. The timeline published there says running from the stamp; a
+ * line written between (an fprintf into a page of the buffer not touched yet faulted it in,
+ * 5 to 166 us) ran the published line ahead of the DMA by that much (switching.rs: the told
+ * delay up to 15 frames short in a route change's gap, each time such a line crossed a page) */
+struct tl_line {
+	int s, running, fit, d;
+	uint32_t gen, be, fit_n;
+	int64_t x0, e, base, x_end;
+	uint64_t t0, c_e, appl, hw, pub;
+};
+static struct tl_line tl_held[YSE_MAX_STREAMS];
+static int tl_held_n, tl_holding;
 static long tick_us = 1000;
 static _Atomic int fifo_quit;
 
@@ -495,6 +509,8 @@ static int fault_torn_open_view(void)
 }
 
 static void publish(int s);
+struct tl_line;
+static void trace_tl(const struct tl_line *l);
 
 /* The core's commit is a few stores, but preempted inside one it holds the
  * sequence odd for as long as it is off the CPU. The holder never waits for
@@ -2684,12 +2700,20 @@ static void be_service(int i)
 			h->started = 1;
 			h->t_stamp = now_raw();
 			h->fit_n = 0;
+			tl_holding = 1;
 			for (int s = 0; s < YSE_MAX_STREAMS; s++)
 				if (hs[s].st && atomic_load(&S->streams[s].used) && atomic_load(&S->streams[s].backend) == (uint32_t)i)
 					publish(s);
+			int64_t base = be_base(i);
+			int started = snd_pcm_start(h->pcm) == 0;
+			/* the trace after the start (`struct tl_line`) */
+			tl_holding = 0;
+			for (int k = 0; k < tl_held_n; k++)
+				trace_tl(&tl_held[k]);
+			tl_held_n = 0;
 			if (trace)
-				fprintf(trace, "start %d t %llu base %lld\n", i, (unsigned long long)h->t_stamp, (long long)be_base(i));
-			if (snd_pcm_start(h->pcm) == 0) {
+				fprintf(trace, "start %d t %llu base %lld\n", i, (unsigned long long)h->t_stamp, (long long)base);
+			if (started) {
 				atomic_store(&b->hstate, YSE_BE_RUNNING);
 				status_update(i);
 				DBG("backend %d started at stream frame %lld", i, (long long)be_base(i));
@@ -3168,6 +3192,14 @@ static void driver_line(int i, double *x_at_stamp, double *ns_per_frame)
 }
 
 /* the timeline the plugin's delay reads (yse_shm.h) */
+static void trace_tl(const struct tl_line *l)
+{
+	fprintf(trace, "tl %d t0 %llu x0 %lld run %d e %lld c_e %llu gen %u be %u base %lld appl %llu fit %d n %u hw %llu pub %llu d %d x_end %lld\n", l->s,
+		(unsigned long long)l->t0, (long long)l->x0, l->running, (long long)l->e, (unsigned long long)l->c_e, l->gen, l->be,
+		(long long)l->base, (unsigned long long)l->appl, l->fit, l->fit_n, (unsigned long long)l->hw, (unsigned long long)l->pub, l->d,
+		(long long)l->x_end);
+}
+
 static void publish(int s)
 {
 	struct hstream *x = &hs[s];
@@ -3374,12 +3406,16 @@ static void publish(int s)
 		    (unsigned long long)tl->pub_ns, (tl->pub_ns - hb[be].dry_pub_from) / 1e6);
 		hb[be].dry_pub_from = 0;
 	}
-	if (trace)
-		fprintf(trace, "tl %d t0 %llu x0 %lld run %d e %lld c_e %llu gen %u be %u base %lld appl %llu fit %d n %u hw %llu pub %llu d %d x_end %lld\n", s,
-			(unsigned long long)t0, (long long)x0, running, (long long)e, (unsigned long long)c_e, gen, be,
-			be < YSE_MAX_BACKENDS ? (long long)be_base(be) : 0LL, be < YSE_MAX_BACKENDS ? (unsigned long long)hb[be].appl : 0ULL,
-			trace_fit, be < YSE_MAX_BACKENDS ? hb[be].fit_n : 0, be < YSE_MAX_BACKENDS ? (unsigned long long)hb[be].hw_total : 0ULL,
-			(unsigned long long)tl->pub_ns, trace_d, (long long)tl->x_end);
+	if (trace) {
+		int on = be < YSE_MAX_BACKENDS;
+		struct tl_line l = { .s = s, .running = running, .fit = trace_fit, .d = trace_d, .gen = gen, .be = be,
+				     .fit_n = on ? hb[be].fit_n : 0, .x0 = x0, .e = e, .base = on ? be_base(be) : 0, .x_end = tl->x_end,
+				     .t0 = t0, .c_e = c_e, .appl = on ? hb[be].appl : 0, .hw = on ? hb[be].hw_total : 0, .pub = tl->pub_ns };
+		if (tl_holding && tl_held_n < YSE_MAX_STREAMS)
+			tl_held[tl_held_n++] = l;
+		else
+			trace_tl(&l);
+	}
 }
 
 /* a stream with no backend while the holder owns it: frames pass at the
@@ -3863,21 +3899,15 @@ int main(int argc, char **argv)
 	if (getenv("YSE_HOLDER_TRACE")) {
 		/* tests only. Written by the tick: a buffer bigger than a run's trace
 		 * (10 MB over the 100 s gate run), so the tick never writes it out
-		 * itself (a write can block, see the log); written at exit. Locked
-		 * whole here (mlock faults it in), before the first tick: a page the
-		 * tick touched first faulted in that line's fprintf (mlockall on
-		 * fault), 5 to 166 us, and a fault between a backend's start stamp
-		 * and its snd_pcm_start (the start's tl and start lines) ran the
-		 * published line ahead of the DMA by that much (switching.rs: the
-		 * told delay moved up to 15 frames in a route change's gap, each
-		 * time such a line crossed a page) */
+		 * itself (a write can block, see the log); written at exit. Nothing of
+		 * it is written while a backend starts (`struct tl_line`) */
 		trace = fopen(getenv("YSE_HOLDER_TRACE"), "w");
 		char *tb = trace ? malloc(64u << 20) : NULL; /* glibc ignores a size without a buffer */
-		if (tb) {
-			if (mlock(tb, 64u << 20) < 0)
-				LOG("the trace buffer not locked (mlock: %s): its pages fault in the tick", strerror(errno));
+		if (tb)
 			setvbuf(trace, tb, _IOFBF, 64u << 20);
-		}
+		/* (the held lines' pages touched now, not at the first start) */
+		for (int k = 0; k < YSE_MAX_STREAMS; k++)
+			tl_held[k].s = -1;
 	}
 	session_create();
 	for (int i = 0; i < YSE_MAX_BACKENDS; i++)
