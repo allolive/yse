@@ -169,8 +169,11 @@ impl Rig {
     pub fn start_holder_with(&mut self, env: &[(&str, &str)], stderr: Stdio) {
         let go = self.go_file("holder");
         let _ = fs::remove_file(&go);
+        // YSE_RIG_HOLDER_ARGS in `env`: more arguments for the holder, space-separated (the test's)
+        let extra: Vec<String> = env.iter().find(|(k, _)| *k == "YSE_RIG_HOLDER_ARGS").map(|(_, v)| v.split_whitespace().map(String::from).collect()).unwrap_or_default();
         let c = Command::new(build_dir().join("yse-holder"))
             .args(["--sock", &self.sock, "--verbose"])
+            .args(&extra)
             .envs(rig_gated().then(|| ("YSE_RIG_GO", go.clone())))
             .envs(env.iter().copied())
             .env("ALSA_CONFIG_PATH", self.alsa_path())

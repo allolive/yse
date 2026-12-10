@@ -10,7 +10,7 @@ fn usage() -> ! {
     eprintln!(
         "usage: yse-core [--holder @sock] [--soc FAMILY] [--pcm hdmi=NAME] [--pcm surround71=NAME] \
          [--fifo-frames [ROLE=]N] [--page PATH] [--render-sock @SOCK|none] [--renderer-file PATH|none] [--vs-offset-ms MS] [--tick-us N] [--switch-every-ms A:B] \
-         [--seed N] [--rt-cpu N] [--no-trim] [--lead-in-ms MS] [--spot-margin-ms MS] [--start-file PATH|none] [--trace-reads N] [--verbose]"
+         [--seed N] [--rt-cpu N] [--no-trim] [--lead-in-ms MS] [--spot-margin-ms MS] [--start-file PATH|none] [--log-file PATH] [--log-max-bytes N] [--trace-reads N] [--verbose]"
     );
     std::process::exit(2)
 }
@@ -65,6 +65,7 @@ fn main() {
         cfg.delta_file = Some(std::path::Path::new(DELTA_DIR).join("yse-delta-prev"));
     }
     let mut rt_cpu = None;
+    let (mut log_file, mut log_max) = (None, yse_core::logfile::MAX_BYTES);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         let mut val = || args.next().unwrap_or_else(|| usage());
@@ -111,9 +112,14 @@ fn main() {
             "--no-trim" => cfg.trim = false,
             "--lead-in-ms" => cfg.lead_in_ms = val().parse().unwrap_or_else(|_| usage()),
             "--spot-margin-ms" => cfg.spot_margin_ns = val().parse::<u64>().unwrap_or_else(|_| usage()) * 1_000_000,
+            "--log-file" => log_file = Some(std::path::PathBuf::from(val())),
+            "--log-max-bytes" => log_max = val().parse().unwrap_or_else(|_| usage()),
             "--start-file" => cfg.start_file = Some(val().into()).filter(|p: &std::path::PathBuf| p.as_os_str() != "none"),
             _ => usage(),
         }
+    }
+    if let Some(p) = log_file {
+        yse_core::log::to_file(p, log_max);
     }
     // every page locked as it is touched, now and in later mappings (Y4): the tick's text,
     // data and rings never evicted under the box's memory pressure. On fault, the lock is the

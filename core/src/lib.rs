@@ -14,6 +14,7 @@ pub mod engine;
 pub mod iec;
 pub mod landing;
 pub mod log;
+pub mod logfile;
 pub mod notify;
 pub mod page;
 pub mod picprobe;

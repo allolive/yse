@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <semaphore.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -120,6 +121,79 @@ static void hlog(const char *fmt, ...)
 	pthread_mutex_unlock(&log_mu);
 }
 
+/* --log-file: each line also to the engine's own log file, time-stamped, as the core does
+ * (core/src/logfile.rs: the same file, O_APPEND, rotated to <path>.1 at log_max bytes under an
+ * flock on <path>.lock, only by the writer whose file is still the one at the path). Written by
+ * the log's thread only */
+static const char *log_path;
+static unsigned long long log_max = 20ull * 1024 * 1024;
+static int log_fd = -1, log_failed;
+
+static int logfile_open(void)
+{
+	log_fd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+	return log_fd < 0 ? -errno : 0;
+}
+
+static int logfile_rotate(void)
+{
+	char lk[PATH_MAX], old[PATH_MAX];
+	snprintf(lk, sizeof(lk), "%s.lock", log_path);
+	snprintf(old, sizeof(old), "%s.1", log_path);
+	int l = open(lk, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+	if (l < 0)
+		return -errno;
+	int err = 0;
+	if (flock(l, LOCK_EX) == 0) {
+		struct stat a, b;
+		if (fstat(log_fd, &a) == 0 && stat(log_path, &b) == 0 && a.st_ino == b.st_ino && (unsigned long long)b.st_size >= log_max &&
+		    rename(log_path, old) < 0)
+			err = -errno;
+		flock(l, LOCK_UN);
+	} else {
+		err = -errno;
+	}
+	close(l);
+	close(log_fd);
+	log_fd = -1;
+	return err;
+}
+
+static void logfile_write(const char *line)
+{
+	if (!log_path)
+		return;
+	struct stat a, b;
+	/* renamed by the other daemon, or removed: the file at the path again */
+	if (log_fd >= 0 && (stat(log_path, &b) < 0 || fstat(log_fd, &a) < 0 || a.st_ino != b.st_ino)) {
+		close(log_fd);
+		log_fd = -1;
+	}
+	int err = log_fd < 0 ? logfile_open() : 0;
+	if (!err) {
+		struct timespec ts;
+		struct tm tm;
+		char t[40], out[LOGL + 64];
+		clock_gettime(CLOCK_REALTIME, &ts);
+		localtime_r(&ts.tv_sec, &tm);
+		strftime(t, sizeof(t), "%b %d %H:%M:%S", &tm);
+		int n = snprintf(out, sizeof(out), "%s.%06ld %s\n", t, ts.tv_nsec / 1000, line);
+		if (n > (int)sizeof(out) - 1)
+			n = sizeof(out) - 1;
+		if (write(log_fd, out, (size_t)n) != n)
+			err = -errno;
+		else if (fstat(log_fd, &a) == 0 && (unsigned long long)a.st_size >= log_max)
+			err = logfile_rotate();
+	}
+	if (err && !log_failed)
+		fprintf(stderr, "holder: log file %s: %s: lines go to stderr only until it can be written\n", log_path, strerror(-err));
+	log_failed = err != 0;
+	if (err && log_fd >= 0) {
+		close(log_fd);
+		log_fd = -1;
+	}
+}
+
 static void *log_writer(void *arg)
 {
 	(void)arg;
@@ -135,9 +209,14 @@ static void *log_writer(void *arg)
 		unsigned long long d = log_dropped - log_dropped_told;
 		log_dropped_told = log_dropped;
 		pthread_mutex_unlock(&log_mu);
-		if (d)
-			fprintf(stderr, "holder: %llu log lines dropped (the log could not keep up)\n", d);
+		if (d) {
+			char dl[96];
+			snprintf(dl, sizeof(dl), "holder: %llu log lines dropped (the log could not keep up)", d);
+			fprintf(stderr, "%s\n", dl);
+			logfile_write(dl);
+		}
 		fprintf(stderr, "%s\n", b);
+		logfile_write(b);
 		pthread_mutex_lock(&log_mu);
 	}
 	pthread_mutex_unlock(&log_mu);
@@ -3759,8 +3838,12 @@ int main(int argc, char **argv)
 			rt_cpu = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--verbose"))
 			verbose = 1;
+		else if (!strcmp(argv[i], "--log-file") && i + 1 < argc)
+			log_path = argv[++i];
+		else if (!strcmp(argv[i], "--log-max-bytes") && i + 1 < argc)
+			log_max = strtoull(argv[++i], NULL, 10);
 		else {
-			fprintf(stderr, "usage: yse-holder [--sock @name] [--tick-us N] [--rt-cpu N] [--verbose]\n");
+			fprintf(stderr, "usage: yse-holder [--sock @name] [--tick-us N] [--rt-cpu N] [--log-file PATH] [--log-max-bytes N] [--verbose]\n");
 			return 2;
 		}
 	}
