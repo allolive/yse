@@ -272,6 +272,27 @@ fn the_rust_mirror_matches_the_c_layout() {
     // PAUSE and RESUME: t_ns where HELLO's offset is, shift_ns where its lead is
     of!(r, "yse_rmsg", RMsg, vs_offset_ns => "t_ns");
     of!(r, "yse_rmsg", RMsg, lead_ns => "shift_ns");
+    // the constants the two carry (a value hand-copied in each, held equal here)
+    for (k, v) in [
+        ("YSE_PROTO", PROTO as usize),
+        ("YSE_PROTO_RENDERER_MIN", PROTO_RENDERER_MIN as usize),
+        ("YSE_RELANDS", RELANDS),
+        ("YSE_MAX_CH", MAX_CH),
+        ("YSE_LATCHES", LATCHES),
+        ("YSE_MAX_BACKENDS", MAX_BACKENDS),
+        ("YSE_MAX_STREAMS", MAX_STREAMS),
+        ("YSE_UB", UB),
+        ("YSE_PCM_NAME", PCM_NAME),
+        ("YSE_MAX_CTLS", MAX_CTLS),
+        ("YSE_CTL_NAME", CTL_NAME),
+        ("YSE_DELTA_MODES", DELTA_MODES),
+        ("YSE_RING_BYTES", YSE_RING_BYTES as usize),
+        ("YSE_PAD_HALF", YSE_PAD_HALF as usize),
+        ("YSE_CUT_MARGIN_NS", CUT_MARGIN_NS as usize),
+        ("YSE_CUT_SKIP_SAID", CUT_SKIP_SAID as usize),
+    ] {
+        r.push((k.to_string(), v));
+    }
     let mut bad = Vec::new();
     for (k, v) in &r {
         match c.get(k) {

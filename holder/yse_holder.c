@@ -1896,6 +1896,13 @@ static void holder_cut(int i)
 	cut_dma(i);
 }
 
+/* the cut margin (YSE_CUT_MARGIN_NS) in frames: a rewind keeps this far past the DMA pointer,
+ * which moves while the holder rewinds */
+static uint64_t cut_margin_frames(uint64_t rate)
+{
+	return rate * YSE_CUT_MARGIN_NS / 1000000000u;
+}
+
 /* rewind the DMA tail to the first unit start at or past both hw + margin
  * and `at_least` (an appl position); the pad pattern resumes in the phase it
  * had there */
@@ -1908,7 +1915,7 @@ static int cut_dma_to(int i, uint64_t at_least)
 	snd_pcm_sframes_t rw = snd_pcm_rewindable(h->pcm);
 	if (rw <= 0)
 		return 0;
-	uint64_t margin = (uint64_t)b->rate * YSE_CUT_MARGIN_NS / 1000000000u; /* the DMA moves while we rewind */
+	uint64_t margin = cut_margin_frames(b->rate);
 	if ((uint64_t)rw <= margin)
 		return 0;
 	uint64_t lowest = h->appl - (uint64_t)rw + margin;
@@ -1975,7 +1982,7 @@ static double driver_at(int i, uint64_t t)
  * at: the core sees the restart on the page within its tick, later by its worst wake lateness,
  * and kicks the holder (YSE_MSG_KICK), which acts at once, later by its own; the DMA's FIFO
  * lies between the driver point and the frames a rewind can reach, and the rewind keeps its
- * millisecond. Without the FIFO and the two latenesses the release came a few frames late
+ * cut margin. Without the FIFO and the two latenesses the release came a few frames late
  * after any restart the core saw at the end of its tick (the rig, 12-06: "released 0.06 ms
  * late", "+2.8 frames placed", and every delay told while stopped that much early; 4 frames
  * under load), the holder unable to place a frame in the past */
@@ -1983,7 +1990,7 @@ static uint64_t hold_margin(int i)
 {
 	uint64_t rate = S->be[i].rate;
 	uint64_t ns = (uint64_t)tick_us * 1000 + atomic_load(&S->core_late_play_ns) + atomic_load(&S->holder_late_play_ns);
-	return rate / 1000 + (uint64_t)ceil(fifo_frames_now(i)) + (ns * rate + 999999999) / 1000000000;
+	return cut_margin_frames(rate) + (uint64_t)ceil(fifo_frames_now(i)) + (ns * rate + 999999999) / 1000000000;
 }
 
 /* a hold's lead: `lead` frames heard past the stop (hold_lead), and the pad a release puts
@@ -2150,7 +2157,7 @@ static void hold_end(int i, uint64_t t_restart)
 	if (to < h->appl_core_end)
 		to = h->appl_core_end;
 	snd_pcm_sframes_t rw = snd_pcm_rewindable(h->pcm);
-	uint64_t lowest = rw > 0 ? h->appl - (uint64_t)rw + b->rate / 1000 : h->appl;
+	uint64_t lowest = rw > 0 ? h->appl - (uint64_t)rw + cut_margin_frames(b->rate) : h->appl;
 	if (lowest < h->appl_core_end)
 		lowest = h->appl_core_end;
 	struct holdrec *rec = &holdlog[i][holdlog_n[i]++ % HOLDLOG_N];
@@ -2655,11 +2662,12 @@ static void be_service(int i)
 			/* a carrier under a core stream that is not running (between a
 			 * prepare and the first write, a pause): the player's next frame
 			 * goes at a promise, and the pads past it are cut when it
-			 * arrives. The promise lies at least the pipeline target and 2 ms
-			 * ahead, so the frame is in (a core and a holder tick and their
-			 * lateness) with a millisecond's cut margin to spare. */
-			uint64_t ms = b->rate / 1000;
-			uint64_t c_low = start_fill + 2 * ms, buf = b->buffer_frames;
+			 * arrives. The promise lies at least the pipeline target, a
+			 * holder tick and the cut margin ahead, so the frame is in with
+			 * the cut margin to spare (the core keeps its promise a tick and
+			 * the margin ahead too: engine.rs promise_keep). */
+			uint64_t c_low = start_fill + ((uint64_t)tick_us * 1000u * b->rate + 999999999u) / 1000000000u + cut_margin_frames(b->rate);
+			uint64_t buf = b->buffer_frames;
 			if (c_low > buf - b->period_frames)
 				c_low = buf - b->period_frames;
 			to = fill < c_low ? c_low + b->period_frames : 0;

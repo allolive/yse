@@ -59,5 +59,10 @@ int main(void)
 	SZ(yse_renderer_file); OF(yse_renderer_file, generation); OF(yse_renderer_file, codecs); OF(yse_renderer_file, caps_generation);
 	SZ(yse_rmsg); OF(yse_rmsg, codecs); OF(yse_rmsg, slot); OF(yse_rmsg, id); OF(yse_rmsg, vs_offset_ns);
 	OF(yse_rmsg, lead_ns); OF(yse_rmsg, declared_ns); OF(yse_rmsg, flags); OF(yse_rmsg, t_ns); OF(yse_rmsg, shift_ns);
+	/* the constants the Rust mirror carries too (shm.rs) */
+#define K(c) printf(#c " %llu\n", (unsigned long long)(c))
+	K(YSE_PROTO); K(YSE_PROTO_RENDERER_MIN); K(YSE_RELANDS); K(YSE_MAX_CH); K(YSE_LATCHES); K(YSE_MAX_BACKENDS);
+	K(YSE_MAX_STREAMS); K(YSE_UB); K(YSE_PCM_NAME); K(YSE_MAX_CTLS); K(YSE_CTL_NAME); K(YSE_DELTA_MODES);
+	K(YSE_RING_BYTES); K(YSE_PAD_HALF); K(YSE_CUT_MARGIN_NS); K(YSE_CUT_SKIP_SAID);
 	return 0;
 }
