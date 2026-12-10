@@ -13,12 +13,16 @@ use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
 
 /// 5: the live re-land (yse_shm.h): the timeline's hide_shift, the latch's keep, the
 /// backend's hide_shift, the render ring's re-land records
-pub const PROTO: u32 = 5;
+pub const PROTO: u32 = 6;
 /// the oldest renderer proto taken: a proto-4 renderer renders as before (no live re-land)
 pub const PROTO_RENDERER_MIN: u32 = 4;
 /// the render ring's first proto with the re-land records
 pub const PROTO_RELAND: u32 = 5;
 pub const RELANDS: usize = 16;
+/// proto 6: the render ring's cut records (yse_shm.h YSE_CUTS)
+pub const CUTS: usize = 16;
+/// the first proto with the cut records and the renderer's word on its resume
+pub const PROTO_CUTS: u32 = 6;
 pub const MAX_CH: usize = 8;
 pub const LATCHES: usize = 16;
 pub const MAX_BACKENDS: usize = 4;
@@ -730,11 +734,28 @@ pub struct Render {
     pub rate_applied_ppb: AtomicI64,
     /// proto 5: the newest re-land record (yse_shm.h), written after the record (release)
     pub reland_seq: AtomicU32,
-    /// with each cut, before cut_seq: `CUT_SKIP_SAID` | the frames the release moved on by
-    /// since the last cut the renderer took (every cut since in it), for a renderer keeping its
-    /// latency across it (yse_shm.h); 0: none kept
+    /// proto 4 and 5: with each cut, before cut_seq: `CUT_SKIP_SAID` | the frames the release
+    /// moved on by since the last cut the renderer took (every cut since in it), for a renderer
+    /// keeping its latency across it (yse_shm.h); 0: none kept
     pub cut_skip: AtomicU32,
     pub reland: [Reland; RELANDS],
+    /// proto 6: each cut's own record, cut `q` at `q % CUTS` (yse_shm.h)
+    pub cut: [CutRec; CUTS],
+    /// proto 6, renderer-written: its held output went on `resumed_ns` after the instant its
+    /// RESUME asked (+ late), said before it went on: `resumed_ns`, then `resumed_seq` + 1
+    pub resumed_seq: AtomicU32,
+    pub _r6: u32,
+    pub resumed_ns: AtomicI64,
+}
+
+/// proto 6: a cut's record in the render ring, a seqlock (`seq` 0 while written)
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct CutRec {
+    pub seq: AtomicU32,
+    /// `CUT_SKIP_SAID` | the frames the release moved on by at this cut; 0: not kept
+    pub skip: u32,
+    pub to: u64,
 }
 
 /// proto 5: where the feed's offset in force changes in a render ring (yse_shm.h)

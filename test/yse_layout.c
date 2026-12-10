@@ -54,14 +54,16 @@ int main(void)
 	OF(yse_render, rel); OF(yse_render, cut_seq); OF(yse_render, closed); OF(yse_render, cut_to); OF(yse_render, r);
 	OF(yse_render, cut_ack); OF(yse_render, mseq); OF(yse_render, running); OF(yse_render, valid); OF(yse_render, k);
 	OF(yse_render, t_k); OF(yse_render, declared_ns); OF(yse_render, rate_ask_ppb); OF(yse_render, rate_applied_ppb);
-	OF(yse_render, reland_seq); OF(yse_render, reland);
+	OF(yse_render, reland_seq); OF(yse_render, cut_skip); OF(yse_render, reland); OF(yse_render, cut);
+	OF(yse_render, resumed_seq); OF(yse_render, resumed_ns);
+	SZ(yse_cut); OF(yse_cut, seq); OF(yse_cut, skip); OF(yse_cut, to);
 	SZ(yse_reland); OF(yse_reland, mark); OF(yse_reland, count); OF(yse_reland, vs_offset_ns); OF(yse_reland, kind);
 	SZ(yse_renderer_file); OF(yse_renderer_file, generation); OF(yse_renderer_file, codecs); OF(yse_renderer_file, caps_generation);
 	SZ(yse_rmsg); OF(yse_rmsg, codecs); OF(yse_rmsg, slot); OF(yse_rmsg, id); OF(yse_rmsg, vs_offset_ns);
 	OF(yse_rmsg, lead_ns); OF(yse_rmsg, declared_ns); OF(yse_rmsg, flags); OF(yse_rmsg, t_ns); OF(yse_rmsg, shift_ns);
 	/* the constants the Rust mirror carries too (shm.rs) */
 #define K(c) printf(#c " %llu\n", (unsigned long long)(c))
-	K(YSE_PROTO); K(YSE_PROTO_RENDERER_MIN); K(YSE_RELANDS); K(YSE_MAX_CH); K(YSE_LATCHES); K(YSE_MAX_BACKENDS);
+	K(YSE_PROTO); K(YSE_PROTO_RENDERER_MIN); K(YSE_RELANDS); K(YSE_CUTS); K(YSE_MAX_CH); K(YSE_LATCHES); K(YSE_MAX_BACKENDS);
 	K(YSE_MAX_STREAMS); K(YSE_UB); K(YSE_PCM_NAME); K(YSE_MAX_CTLS); K(YSE_CTL_NAME); K(YSE_DELTA_MODES);
 	K(YSE_RING_BYTES); K(YSE_PAD_HALF); K(YSE_CUT_MARGIN_NS); K(YSE_CUT_SKIP_SAID);
 	return 0;

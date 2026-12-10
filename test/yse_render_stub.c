@@ -501,6 +501,15 @@ static void take(int sock)
 				struct timespec ts = { (time_t)((at - now) / 1000000000ull), (long)((at - now) % 1000000000ull) };
 				nanosleep(&ts, NULL);
 			}
+			/* proto 6: where it goes on, from the instant asked, said before it does
+			 * (yse_render.resumed_ns); a cut's resume plays nothing held */
+			if (g->h->proto >= 6 && !(m.flags & YSE_RFLAG_CUT)) {
+				uint64_t due = (uint64_t)m.t_ns + (g->paused_at > g->stop_ns ? g->paused_at - g->stop_ns : 0);
+				int64_t d = (int64_t)(now_raw() - due);
+				atomic_store_explicit(&g->h->resumed_ns, d, memory_order_relaxed);
+				atomic_fetch_add_explicit(&g->h->resumed_seq, 1, memory_order_release);
+				LOG("resume said %+.3f ms from the instant asked", d / 1e6);
+			}
 		}
 		/* (its pause instant read before the call: read after it, a call preempted for 6.3 ms
 		 * on a loaded rig said its output stopped that much later than it did, and the resume
@@ -905,6 +914,40 @@ static void relands(struct ring *g)
 	}
 }
 
+/* proto 6: cut q's record (yse_render.cut), read whole; -1: not cut q's (overwritten, or
+ * being written) */
+static int cut_rec(struct yse_render *h, uint32_t q, uint64_t *to, uint32_t *skip)
+{
+	struct yse_cut *c = &h->cut[q % YSE_CUTS];
+	if (atomic_load_explicit(&c->seq, memory_order_acquire) != q)
+		return -1;
+	*skip = *(volatile uint32_t *)&c->skip;
+	*to = *(volatile uint64_t *)&c->to;
+	atomic_thread_fence(memory_order_acquire);
+	return atomic_load_explicit(&c->seq, memory_order_relaxed) == q ? 0 : -1;
+}
+
+/* The next cut to take after the last acknowledged: its seq, `to` and skip. Proto 6: each cut
+ * by its own record, oldest first; one no longer there: the newest, not kept. Before: the one
+ * record, the newest. -1: the newest record is being written (taken at the next pass) */
+static int cut_next(struct ring *g, uint32_t cs, uint32_t *q, uint64_t *to, uint32_t *skip)
+{
+	struct yse_render *h = g->h;
+	if (h->proto < 6) {
+		*q = cs;
+		*to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
+		*skip = atomic_load_explicit(&h->cut_skip, memory_order_relaxed);
+		return 0;
+	}
+	*q = g->cut_ack + 1;
+	if (cut_rec(h, *q, to, skip) == 0)
+		return 0;
+	*q = cs;
+	*skip = 0;
+	uint32_t ignored;
+	return cut_rec(h, cs, to, &ignored);
+}
+
 static void pass(struct ring *g)
 {
 	struct yse_render *h = g->h;
@@ -924,10 +967,15 @@ static void pass(struct ring *g)
 			return;
 		cut_late_ms = 0;
 	}
-	if (cs != g->cut_ack) {
-		/* everything before cut_to goes, what the output holds too */
-		uint64_t to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
-		uint32_t skip = atomic_load_explicit(&h->cut_skip, memory_order_relaxed);
+	uint32_t cq = cs;
+	uint64_t cto = 0;
+	uint32_t cskip = 0;
+	while (cs != g->cut_ack) {
+		/* everything before the cut's `to` goes, what the output holds too */
+		if (cut_next(g, cs, &cq, &cto, &cskip) < 0)
+			return;
+		uint64_t to = cto;
+		uint32_t skip = cskip;
 		if (keeps && (skip & YSE_CUT_SKIP_SAID) && g->out && cap_b == 0 && !(paced_t > 0 && paced_b > 0)) {
 			/* its latency kept: what the core had released and it had not read is played
 			 * as silence, then what follows the cut; its output plays on */
@@ -943,15 +991,25 @@ static void pass(struct ring *g)
 			}
 			LOG("cut to %llu kept at %llu rel %llu: %llu frames unread as silence", (unsigned long long)to, (unsigned long long)now_raw(),
 			    (unsigned long long)atomic_load_explicit(&h->rel, memory_order_acquire), (unsigned long long)(before > g->r ? before - g->r : 0));
-			g->r = to;
+			if (to > g->r)
+				g->r = to;
 			atomic_store_explicit(&h->r, g->r, memory_order_release);
-			g->cut_ack = cs;
-			atomic_store_explicit(&h->cut_ack, cs, memory_order_release);
-			cs = g->cut_ack;
+			g->cut_ack = cq;
+			atomic_store_explicit(&h->cut_ack, cq, memory_order_release);
+			continue;
 		}
+		/* not kept: the cuts after it are not either (the core keeps none without a
+		 * latency measured again); taken at the newest */
+		if (cq != cs) {
+			uint32_t ignored;
+			if (h->proto < 6 || cut_rec(h, cs, &cto, &ignored) < 0)
+				return;
+			cq = cs;
+		}
+		break;
 	}
 	if (cs != g->cut_ack) {
-		uint64_t to = atomic_load_explicit(&h->cut_to, memory_order_relaxed);
+		uint64_t to = cto;
 		/* --capture: as the renderer, the output plays on (its capture ends, its player
 		 * fades; it idles until the next capture); --keep-out: kept as it is */
 		if (g->out && !keep_out && (cap_b == 0 || cap_drop)) {

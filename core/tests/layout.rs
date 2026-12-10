@@ -233,7 +233,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_msg", Msg, a);
     of!(r, "yse_msg", Msg, b);
     of!(r, "yse_msg", Msg, caps);
-    for f in ["floor_us", "ring_frames", "ring_off", "map_len", "w", "rel", "cut_seq", "closed", "cut_to", "r", "cut_ack", "mseq", "running", "valid", "k", "t_k", "declared_ns", "rate_ask_ppb", "rate_applied_ppb", "reland_seq", "reland"] {
+    for f in ["floor_us", "ring_frames", "ring_off", "map_len", "w", "rel", "cut_seq", "closed", "cut_to", "r", "cut_ack", "mseq", "running", "valid", "k", "t_k", "declared_ns", "rate_ask_ppb", "rate_applied_ppb", "reland_seq", "cut_skip", "reland", "cut", "resumed_seq", "resumed_ns"] {
         let o = match f {
             "ring_frames" => offset_of!(Render, ring_frames),
             "ring_off" => offset_of!(Render, ring_off),
@@ -255,10 +255,18 @@ fn the_rust_mirror_matches_the_c_layout() {
             "rate_applied_ppb" => offset_of!(Render, rate_applied_ppb),
             "reland_seq" => offset_of!(Render, reland_seq),
             "reland" => offset_of!(Render, reland),
+            "cut_skip" => offset_of!(Render, cut_skip),
+            "cut" => offset_of!(Render, cut),
+            "resumed_seq" => offset_of!(Render, resumed_seq),
+            "resumed_ns" => offset_of!(Render, resumed_ns),
             _ => offset_of!(Render, declared_ns),
         };
         r.push((format!("yse_render.{f}"), o));
     }
+    r.push(("yse_cut".into(), size_of::<CutRec>()));
+    of!(r, "yse_cut", CutRec, seq);
+    of!(r, "yse_cut", CutRec, skip);
+    of!(r, "yse_cut", CutRec, to);
     of!(r, "yse_renderer_file", RendererFile, generation);
     of!(r, "yse_renderer_file", RendererFile, codecs);
     of!(r, "yse_renderer_file", RendererFile, caps_generation);
@@ -277,6 +285,7 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("YSE_PROTO", PROTO as usize),
         ("YSE_PROTO_RENDERER_MIN", PROTO_RENDERER_MIN as usize),
         ("YSE_RELANDS", RELANDS),
+        ("YSE_CUTS", CUTS),
         ("YSE_MAX_CH", MAX_CH),
         ("YSE_LATCHES", LATCHES),
         ("YSE_MAX_BACKENDS", MAX_BACKENDS),

@@ -746,14 +746,11 @@ impl Engine {
         self.vs_place = place;
         for (s, id) in g.players {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()) {
+                // (a renderer's output on its own device: the renderer says it, `take_resumed`)
                 if let Some(c) = corr {
-                    ro.shift_timing(c);
-                    // placed late (a late tick): owed back at once, faster, never left
-                    if c > 0.0 {
-                        ro.owe(c, now);
-                    }
+                    ro.release_placed(c, now);
                 }
-                ro.open_mapping(corr.is_none());
+                ro.open_mapping();
             }
         }
     }

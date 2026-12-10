@@ -40,10 +40,14 @@
  *    (yse_timeline.hide_shift, yse_latch.keep, yse_backend.hide_shift, yse_render.reland).
  *    The plugin, the holder and the core are one package and speak 5 only. A renderer may
  *    speak 4 (YSE_PROTO_RENDERER_MIN): it is taken, its messages and rings carry 4, and its
- *    SETs re-land nothing (the offset goes in at the next landing, as before 5) */
-#define YSE_PROTO 5
+ *    SETs re-land nothing (the offset goes in at the next landing, as before 5)
+ * 6: the render ring's cut records (yse_render.cut: each cut its own, taken in order) and the
+ *    renderer's word on where its held output went on after a RESUME (yse_render.resumed_*).
+ *    A renderer of 4 or 5 reads the one cut record (cut_to, cut_skip) and says nothing */
+#define YSE_PROTO 6
 #define YSE_PROTO_RENDERER_MIN 4
 #define YSE_RELANDS 16
+#define YSE_CUTS 16
 #define YSE_MAX_CH 8
 #define YSE_LATCHES 16
 #define YSE_MAX_BACKENDS 4
@@ -727,18 +731,46 @@ struct yse_render {
 	 * YSE_RELANDS later only once the renderer's reads (r) are past its mark: the core
 	 * waits for that before a live re-land. See PROTO5.md for the reading rules */
 	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
-	/* Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
+	/* Proto 4 and 5 (a renderer reading the newest cut alone; one of 6 reads `cut`).
+	 * Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
 	 * frames the release moved on by since the last cut the renderer took (cut_to less the
 	 * release at that cut ack: every cut since, untaken, is in it, the record being one), for a
-	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS), PCM or bitstream; 0: the
-	 * core keeps no latency across it (the renderer starts over, its latency measured again).
-	 * Such a renderer plays silence in place of everything it held of before the cut, at the
-	 * same depth, then what it had not read of the release before it (cut_to - skip - r, its
-	 * read position before the cut: also silence), and reads on from cut_to: frame cut_to is
-	 * heard where the frame released first after the cut would have been, and its mapping's
-	 * offset (t_k - k npf) moves by -skip npf, which the core takes into its fit at once */
+	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS); 0: none kept. One record
+	 * for several cuts cannot be read right by a renderer that took one of them and had not
+	 * acknowledged it yet when the next came: proto 6 gives each cut its own */
 	YSE_ATOMIC(uint32_t) cut_skip;
 	struct yse_reland reland[YSE_RELANDS];
+	/* Proto 6: each cut's own record, cut `q` at cut[q % YSE_CUTS], written whole before
+	 * cut_seq moves to q (release). The renderer takes every cut after the last it
+	 * acknowledged, oldest first, each by its record, then acknowledges the newest (cut_ack):
+	 * one taken before its acknowledgement and another cut after it read the same either way.
+	 * A record is a seqlock: the core stores seq 0, the record, then seq q (release); read
+	 * seq, the record, seq again (acquire), and it is cut q's if both say q. One no longer
+	 * cut q's (the renderer YSE_CUTS cuts behind: the core told that cut not kept, so it
+	 * starts over there): the renderer takes the newest cut alone, not kept.
+	 * skip: YSE_CUT_SKIP_SAID | the frames the release moved on by at this cut (to less the
+	 * release just before it), for a renderer that keeps its latency across a cut
+	 * (YSE_RFLAG_KEEPS), PCM or bitstream; 0: the core keeps no latency across it (the
+	 * renderer starts over, its latency measured again). Such a renderer plays silence in
+	 * place of everything it held of before the cut, at the same depth, then what it had not
+	 * read of the release before it (to - skip - r, its read position before the cut: also
+	 * silence), and reads on from to: frame `to` is heard where the frame released first
+	 * after the cut would have been, and its mapping's offset (t_k - k npf) moves by -skip
+	 * npf, which the core takes into its fit at once */
+	struct yse_cut {
+		YSE_ATOMIC(uint32_t) seq;
+		uint32_t skip;
+		uint64_t to;
+	} cut[YSE_CUTS];
+	/* Proto 6, renderer-written: its held output, on a device of its own (not the engine's,
+	 * which the core measures), went on resumed_ns after the instant its RESUME asked (that
+	 * instant plus as long as the output paused after the clock's stop; + late, - early),
+	 * said before it goes on (resumed_ns, then resumed_seq + 1, release), once a RESUME that
+	 * no cut ended. The core moves the ring's timing by it (the told delay with it), and
+	 * owes back what is late, as for a release it measured itself */
+	YSE_ATOMIC(uint32_t) resumed_seq;
+	uint32_t _r6;
+	YSE_ATOMIC(int64_t) resumed_ns;
 };
 
 /* The renderer's file, read by the player (/run/yse/renderer): created by the

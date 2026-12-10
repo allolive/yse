@@ -634,9 +634,9 @@ pub struct RenderOut {
     /// publishes after the mapping sequence it had then (`open_mapping`).
     pub map_blocked: bool,
     map_after_seq: Option<u32>,
-    /// The release's place, where nothing of the engine's measured it (`open_mapping`): read
-    /// from the renderer's first running mapping after it
-    place_by_map: bool,
+    /// proto 6: the renderer's last word on where its held output went on (`resumed_seq`)
+    /// taken: one after it is the release that followed (`take_resumed`)
+    resumed_seen: u32,
     /// the last running mapping sample's offset, and the latest that agreed
     /// with the one before it (a just-started output's first reading can be
     /// a tick off what it settles to): what a held switch lands on
@@ -909,7 +909,7 @@ impl RenderOut {
             stood: None,
             map_blocked: false,
             map_after_seq: None,
-            place_by_map: false,
+            resumed_seen: 0,
             last_running_off: None,
             last_running_t: 0.0,
             settled_off: None,
@@ -1162,6 +1162,18 @@ impl RenderOut {
         }) else {
             return;
         };
+        // (read after the mapping: one the renderer published after its word comes with it; not
+        // while a cut is untaken: a word written before the renderer took a cut it keeps no
+        // latency across is of a release that no longer is, `forget_resumed` at its ack)
+        if !self.cut_pending
+            && let Some(d) = self.take_resumed(now)
+        {
+            crate::yse_log!(
+                "renderer route: its output went on {:+.3} ms from where the release asked, it says: the ring's timing moves with it{}",
+                d / 1e6,
+                if d > 0.0 { ", owed back at 500 ppm" } else { "" }
+            );
+        }
         if self.gap_maps_until != 0 {
             let t = crate::shm::now_raw_ns();
             let q = unsafe { (*h).mseq.load(Ordering::Acquire) };
@@ -1179,10 +1191,12 @@ impl RenderOut {
             // the renderer took the cut: a mapping published after it counts
             self.cut_pending = false;
             self.last_t_k = t_k;
-            // one it kept its latency across: the fit, moved by the cut's skip, stands
+            // one it kept its latency across: the fit, moved by the cut's skip, stands (and a word
+            // on the release before it still places it)
             if std::mem::take(&mut self.kept_cut) {
                 return;
             }
+            self.forget_resumed();
             self.samples.clear();
             self.merged = 0;
             self.fit_epoch += 1;
@@ -1242,22 +1256,6 @@ impl RenderOut {
         }
         if self.take_out_gap(off, t_k, running != 0) {
             return;
-        }
-        // The first running mapping after a release nothing else measured: where the renderer
-        // went on. Its timing moves by how far that is from where the release asked, whatever
-        // it is, as a measured release moves it (vshold.rs `vs_gate_tick`), the told delay with
-        // it at once. Under FIT_JUMP_NS it was averaged into the window instead: a renderer
-        // going on 0.8 ms before the asked instant (the RESUME read after it) had the told delay
-        // walk the 38 frames over 2.3 s, and the HDMI copy, placed on its instant at the
-        // release, followed that walk by its speed (beside.rs: 22 frames off, then its
-        // resampled frames no longer the player's)
-        if running != 0
-            && std::mem::take(&mut self.place_by_map)
-            && let Some(f) = self.fit
-        {
-            let d = off - f.off_at(t_k as f64);
-            crate::yse_log!("renderer route: its output went on {:+.3} ms from where the release asked: its timing moves with it", d / 1e6);
-            self.shift_timing(d);
         }
         if running != 0 {
             let agrees = self.last_running_off.is_some_and(|p| (off - p).abs() < SETTLED_NS);
@@ -1745,21 +1743,60 @@ impl RenderOut {
     /// stop is what the player's delay counts from.
     pub fn pause(&mut self, t_stop: u64, now: u64, cuts: u64) {
         let x_stop = self.told_at(t_stop).0;
+        self.forget_resumed();
         self.vs = Some(Paused { t_stop, x_stop, paced: crate::pump::PacedHold::new(now, cuts), deepen: 0, deepen_ask: 0, deepen_told: false, pad_ns: 0.0 });
         self.map_blocked = true;
     }
 
     /// the pause hold's release has taken effect (the renderer's held output
     /// placed, its timeline published since): its mappings are read again,
-    /// from the next one it publishes. `unmeasured`: nothing of the engine's
-    /// saw where the release took effect (the renderer's output on its own
-    /// device, which goes on when the renderer does; or the release not seen
-    /// placed in time): the renderer's first running mapping says it, and the
-    /// timing moves by what it shows (`read_fit`)
-    pub fn open_mapping(&mut self, unmeasured: bool) {
+    /// from the next one it publishes
+    pub fn open_mapping(&mut self) {
         self.map_blocked = false;
         self.map_after_seq = Some(self.h().mseq.load(Ordering::Acquire));
-        self.place_by_map = unmeasured;
+    }
+
+    /// The release took effect `d` ns from where it asked (+ late): measured by the engine where
+    /// it holds the renderer's output (vshold.rs `vs_gate_tick`), said by the renderer where its
+    /// output is on a device of its own (`take_resumed`). The ring's timing moves by it, so the
+    /// renderer is fed as before the stop relative to what it plays and the told delay follows
+    /// it at once; what is late is owed back (`owe`: played faster, never left)
+    pub fn release_placed(&mut self, d: f64, now: u64) {
+        self.shift_timing(d);
+        if d > 0.0 {
+            self.owe(d, now);
+        }
+    }
+
+    /// Proto 6: the renderer's word on where its held output went on after the RESUME this
+    /// ring's last release sent (`yse_render.resumed_ns`), once: the release placed by it
+    /// (`release_placed`); None when there is none new. Its first mapping after it was all
+    /// there was before: a sample of the fit as any, a step under FIT_JUMP_NS walked over the
+    /// fit's window (a renderer 0.8 ms early: the told delay 38 frames off for 2.3 s, the HDMI
+    /// copy following the walk), one over it restarted the fit, the told delay stepped and
+    /// never owed back; a first sample is noisy besides (`same_k`), and a renderer's own new
+    /// latency (a generation) looked the same
+    pub fn take_resumed(&mut self, now: u64) -> Option<f64> {
+        if self.h().proto < crate::shm::PROTO_CUTS {
+            return None;
+        }
+        let q = self.h().resumed_seq.load(Ordering::Acquire);
+        if q == self.resumed_seen {
+            return None;
+        }
+        self.resumed_seen = q;
+        let d = self.h().resumed_ns.load(Ordering::Relaxed) as f64;
+        self.release_placed(d, now);
+        Some(d)
+    }
+
+    /// what the renderer said of its resumes so far is let go: a word after this is of a
+    /// later one (a pause hold begins; a cut not kept taken by the renderer, which says its
+    /// word before it takes a cut: the release it would place is gone)
+    fn forget_resumed(&mut self) {
+        if self.h().proto >= crate::shm::PROTO_CUTS {
+            self.resumed_seen = self.h().resumed_seq.load(Ordering::Acquire);
+        }
     }
 
     /// The pause hold released: the renderer's held output plays again
@@ -2031,17 +2068,25 @@ impl crate::pump::Output for RenderOut {
         if let Some(f) = cut_from {
             // the header through its pointer: it lives as long as the mapping, not a borrow of self
             let h = unsafe { &*self.hdr };
-            // The record (`cut_to`, `cut_skip`) is one: a cut told while the last is untaken by
-            // the renderer (its ack) overwrites it before the renderer reads it. So the skip said
-            // is counted from the release the renderer last took a cut at (`cut_base`), every cut
-            // since in it: the renderer, reading only the newest, finds the release before them
-            // where it was. Kodi's seek is a FLUSH and a GEN, two cuts at one ring frame in one
-            // tick; counted from the release at each, the second said a skip of 0 and the
-            // renderer took the release before both for the cut's frame. On the box (soak11,
-            // 12-10) binaurald then took a seek in a pause hold for a release that ran through
-            // the hold and took the hold's whole length out of its silence (-739009 frames after
-            // a 4012 ms hold, 192 kHz): its reads stopped, the hold's mapping with them
-            if !self.cut_pending || h.cut_ack.load(Ordering::Acquire) == self.cut_seq {
+            // A renderer of proto 6 reads each cut's own record (`yse_render.cut`), taking every
+            // cut since the last it acknowledged in order: its skip is the release's move at
+            // this cut alone, as the core's fit moves (`shift_frames` below). A cut is kept only
+            // while the record after the renderer's last acknowledged one is still there (no more
+            // than CUTS untaken with this one): one further behind finds it overwritten and
+            // starts over at the newest cut, which then says not kept.
+            // Proto 4 and 5 read one record (`cut_to`, `cut_skip`), the newest: a cut told
+            // while the last is untaken (its ack) overwrites it before the renderer reads it, so
+            // its skip is counted from the release the renderer last took a cut at
+            // (`cut_base`), every cut since in it. Kodi's seek is a FLUSH and a GEN, two cuts at
+            // one ring frame in one tick; counted from the release at each, the second said a
+            // skip of 0 and the renderer took the release before both for the cut's frame (the
+            // box, soak11 12-10: binaurald took a seek in a pause hold for a release that ran
+            // through the hold, -739009 frames after a 4012 ms hold, 192 kHz). Such a renderer
+            // that took a cut and had not acknowledged it when the next came reads the next's
+            // skip from the base before both (its own read is past the first): what proto 6's
+            // records are for
+            let acked = h.cut_ack.load(Ordering::Acquire);
+            if !self.cut_pending || acked == self.cut_seq {
                 self.cut_base = self.rel;
             }
             // the tail before the cut goes, in the renderer too: it reads on from f
@@ -2051,9 +2096,24 @@ impl crate::pump::Output for RenderOut {
             // renderer plays silence at the depth it held, so its fit moves by the skip and
             // stands: nothing measured again, a start answered at once
             let skip = f.saturating_sub(self.rel);
-            let said = f.saturating_sub(self.cut_base);
-            let keep = self.keeps && self.clock.is_some() && self.fit.is_some() && self.settled_off.is_some() && said < crate::shm::CUT_SKIP_SAID as u64;
-            h.cut_skip.store(if keep { crate::shm::CUT_SKIP_SAID | said as u32 } else { 0 }, Ordering::Relaxed);
+            let records = self.h().proto >= crate::shm::PROTO_CUTS;
+            let said = if records { skip } else { f.saturating_sub(self.cut_base) };
+            let in_reach = !records || self.cut_seq.wrapping_sub(acked) as usize <= crate::shm::CUTS;
+            let keep = self.keeps && self.clock.is_some() && self.fit.is_some() && self.settled_off.is_some() && in_reach && said < crate::shm::CUT_SKIP_SAID as u64;
+            let skip_word = if keep { crate::shm::CUT_SKIP_SAID | said as u32 } else { 0 };
+            if records {
+                // (the record's plain fields through the header pointer, as the re-land records)
+                let p = unsafe { std::ptr::addr_of_mut!((*self.hdr).cut[self.cut_seq as usize % crate::shm::CUTS]) };
+                let seq = unsafe { &(*p).seq };
+                seq.store(0, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
+                unsafe {
+                    std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).skip), skip_word);
+                    std::ptr::write_volatile(std::ptr::addr_of_mut!((*p).to), f);
+                }
+                seq.store(self.cut_seq, Ordering::Release);
+            }
+            h.cut_skip.store(skip_word, Ordering::Relaxed);
             h.cut_to.store(f, Ordering::Relaxed);
             h.cut_seq.store(self.cut_seq, Ordering::Release);
             // kept for the DEFECT a cut the renderer left untaken says (`cutlog`)
@@ -2342,8 +2402,9 @@ mod tests {
     }
 
     /// a renderer that keeps its latency, its fit measured: the ring written past the release
-    fn kept_cut_ro() -> RenderOut {
-        let mut r = ro();
+    fn kept_cut_ro(proto: u32) -> RenderOut {
+        let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
+        let mut r = RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, proto).unwrap();
         r.keeps = true;
         r.write(&vec![0u8; 4800 * 4]);
         r.release(1_000_000_000);
@@ -2355,7 +2416,7 @@ mod tests {
         r
     }
 
-    /// Kodi's seek is two cuts at one ring frame in one tick (its FLUSH, then its GEN), on a
+    /// Proto 5. Kodi's seek is two cuts at one ring frame in one tick (its FLUSH, then its GEN), on a
     /// renderer that keeps its latency: the renderer, taking the cut after both, reads one
     /// record. It must say the skip from the release it last took a cut at (the first cut's),
     /// so the renderer finds the release before the cuts where it was. Before, the second
@@ -2363,7 +2424,7 @@ mod tests {
     /// pause hold's length, its reads stopped, "its mapping stopped" 2 s later)
     #[test]
     fn a_second_cut_at_the_frame_of_one_not_taken_keeps_its_skip() {
-        let mut r = kept_cut_ro();
+        let mut r = kept_cut_ro(5);
         let (rel, f) = (r.released(), r.written());
         r.commit(f, 2, 3, Some(f), 0);
         let h = r.h();
@@ -2388,11 +2449,11 @@ mod tests {
         assert_eq!(r.h().cut_skip.load(Ordering::Relaxed), crate::shm::CUT_SKIP_SAID | (f2 - f) as u32, "counted from the release at the cut taken");
     }
 
-    /// two cuts at different frames, the renderer taking neither before the second: the record
+    /// Proto 5. two cuts at different frames, the renderer taking neither before the second: the record
     /// it reads says both skips together, from the release before the first
     #[test]
     fn two_cuts_at_different_frames_not_taken_say_both_skips() {
-        let mut r = kept_cut_ro();
+        let mut r = kept_cut_ro(5);
         let rel = r.released();
         let f1 = r.written();
         r.commit(f1, 2, 3, Some(f1), 0);
@@ -2404,6 +2465,100 @@ mod tests {
         assert_eq!(h.cut_to.load(Ordering::Relaxed), f2);
         assert_eq!(h.cut_skip.load(Ordering::Relaxed), crate::shm::CUT_SKIP_SAID | (f2 - rel) as u32, "both skips, from the release before the first");
         assert_eq!(r.released(), f2, "the release on by both");
+    }
+
+    /// The proto-6 renderer's cut reader (binaurald yse.rs, the stand-in renderer): every cut
+    /// after `ack` in order, each by its record (a seqlock); one no longer there: the newest
+    /// alone, not kept. Returns per cut taken (to, the silence it pads: before - r; None: not
+    /// kept), and the new read position; None: the newest record is being written (read again)
+    #[allow(clippy::type_complexity)]
+    fn take_cuts(h: &Render, ack: u32, mut r: u64) -> Option<(Vec<(u64, Option<i64>)>, u64, u32)> {
+        let read = |q: u32| -> Option<(u32, u64)> {
+            let rec = &h.cut[q as usize % crate::shm::CUTS];
+            let s1 = rec.seq.load(Ordering::Acquire);
+            let (skip, to) = unsafe { (std::ptr::read_volatile(&rec.skip), std::ptr::read_volatile(&rec.to)) };
+            std::sync::atomic::fence(Ordering::Acquire);
+            (s1 == q && rec.seq.load(Ordering::Relaxed) == q).then_some((skip, to))
+        };
+        let cs = h.cut_seq.load(Ordering::Acquire);
+        let mut out = Vec::new();
+        let mut q = ack;
+        while q != cs {
+            q = q.wrapping_add(1);
+            let Some((skip, to)) = read(q) else {
+                let (_, to) = read(cs)?;
+                out.push((to, None));
+                return Some((out, r.max(to), cs));
+            };
+            let kept = (skip & crate::shm::CUT_SKIP_SAID != 0).then(|| (to - (skip & !crate::shm::CUT_SKIP_SAID) as u64) as i64 - r as i64);
+            out.push((to, kept));
+            r = r.max(to);
+        }
+        Some((out, r, cs))
+    }
+
+    /// Proto 6: the renderer reads a cut and pads its silence before it acknowledges it; a
+    /// second cut in between (Kodi's seek: its FLUSH, then its GEN at one frame; or a later
+    /// frame) has its own record, its skip the release's move at it alone: taken in order, each
+    /// pad is what the core's fit moved by at it, never negative. With the one record of proto
+    /// 5 the second said the skip from the release before both, and a renderer past the first
+    /// padded -(the first's skip) (binaurald's kept = -skip)
+    #[test]
+    fn cuts_read_before_their_ack_are_each_taken_by_their_own_record() {
+        for second_later in [false, true] {
+            let mut r = kept_cut_ro(PROTO);
+            let (rel, f1) = (r.released(), r.written());
+            let r0 = rel - 100; // the renderer's reads, 100 frames behind the release
+            r.commit(f1, 2, 3, Some(f1), 0);
+            // the renderer reads cut 1 and pads, not yet acknowledged
+            let (took, rd, _) = take_cuts(r.h(), 0, r0).unwrap();
+            assert_eq!(took, vec![(f1, Some((rel - r0) as i64))]);
+            // the core's second cut in that window
+            if second_later {
+                r.write(&vec![0u8; 960 * 4]);
+            }
+            let f2 = r.written();
+            r.commit(f2, 3, 4, Some(f2), 0);
+            // the renderer goes on from what it took (ack still 0 there: it re-reads from 1 only
+            // if it had not taken it; it has, so it reads from its own last, 1)
+            let (took2, rd2, last) = take_cuts(r.h(), 1, rd).unwrap();
+            assert_eq!(took2, vec![(f2, Some(0))], "second_later {second_later}: the pad at the second cut is the release's move at it less what it read");
+            assert_eq!((rd2, last), (f2, 2));
+            assert_eq!(r.released(), f2);
+            // the whole sequence read at once (neither taken before the second) says the same
+            let (all, _, _) = take_cuts(r.h(), 0, r0).unwrap();
+            assert_eq!(all, vec![(f1, Some((rel - r0) as i64)), (f2, Some(0))]);
+        }
+    }
+
+    /// Proto 6: more cuts untaken than records: the core keeps no latency across the one past
+    /// reach, and a renderer finding its next record overwritten takes the newest, not kept
+    #[test]
+    fn cuts_past_the_records_reach_are_not_kept() {
+        let mut r = kept_cut_ro(PROTO);
+        for i in 0..crate::shm::CUTS as u64 {
+            let f = r.written() + i;
+            r.commit(f, 2, 3, Some(f), 0);
+            assert_ne!(r.h().cut[(i as usize + 1) % crate::shm::CUTS].skip, 0, "cut {} in reach: kept", i + 1);
+        }
+        let f = r.written() + 100;
+        r.commit(f, 2, 3, Some(f), 0);
+        assert_eq!(r.h().cut_skip.load(Ordering::Relaxed), 0, "past reach: not kept");
+        assert!(r.fit.is_none(), "the core starts over with it");
+        let (took, rd, last) = take_cuts(r.h(), 0, 0).unwrap();
+        assert_eq!((took, rd, last), (vec![(f, None)], f, crate::shm::CUTS as u32 + 1));
+    }
+
+    /// Proto 6: a record read while the core writes it (seq 0) is no record: read again
+    #[test]
+    fn a_cut_record_being_written_is_not_read() {
+        let mut r = kept_cut_ro(PROTO);
+        let f = r.written();
+        r.commit(f, 2, 3, Some(f), 0);
+        r.h().cut[1].seq.store(0, Ordering::Relaxed);
+        assert!(take_cuts(r.h(), 0, 0).is_none());
+        r.h().cut[1].seq.store(1, Ordering::Release);
+        assert!(take_cuts(r.h(), 0, 0).is_some());
     }
 
     /// A pause hold's release moves the release clock past now (the
@@ -2847,39 +3002,6 @@ mod tests {
     /// stop is heard `shift` later); the renderer's mappings are read again
     /// only once the gate opens, and then only one published after it, which
     /// the moved fit agrees with
-    /// A renderer whose output is on its own device goes on where it does, not always where
-    /// the release asked: its first running mapping after the release says where, and the told
-    /// delay moves by it at once, under FIT_JUMP_NS too (0.8 ms early here), not over the
-    /// fit's window. Where the engine measured the release itself (`open_mapping(false)`), the
-    /// mapping is one more sample of the line
-    #[test]
-    fn a_release_placed_by_the_renderer_moves_the_told_delay_at_its_first_mapping() {
-        for unmeasured in [true, false] {
-            let mut r = ro();
-            r.write(&vec![0u8; 48000 * 4]);
-            for i in 0..40u64 {
-                let t = 2_000_000_000 + i * 1_000_000;
-                r.release(t);
-                map_at(&mut r, (i * 48) as i64, t + 20_000_000, true, t);
-            }
-            let t_stop = 2_040_000_000u64;
-            r.pause(t_stop, t_stop + 1_000_000, 0);
-            let shift = 600_000_000.0;
-            r.unpause(shift);
-            r.open_mapping(unmeasured);
-            // frame 40 ms in, heard 0.8 ms sooner than the moved line says
-            let t = 2_040_000_000 + 600_000_000;
-            let early = 800_000;
-            map_at(&mut r, 40 * 48, t + 20_000_000 - early, true, t);
-            let at = r.heard_at(t + 20_000_000 - early).unwrap();
-            if unmeasured {
-                assert!((at - 40.0 * 48.0).abs() < 0.01, "the told delay moved by the 0.8 ms at once: frame {at}");
-            } else {
-                assert!((at - 40.0 * 48.0).abs() > 30.0, "one sample of the line: frame {at}");
-            }
-        }
-    }
-
     #[test]
     fn a_pause_holds_the_release_and_moves_the_timing_by_the_time_it_stood() {
         let mut r = ro();
@@ -2910,7 +3032,7 @@ mod tests {
         // the gate: still blocked, then open, the stale mapping (published while held) never read
         r.read_mapping(t_stop + 700_000_000);
         assert_eq!(r.samples.len(), n_samples);
-        r.open_mapping(true);
+        r.open_mapping();
         r.read_mapping(t_stop + 701_000_000);
         assert_eq!(r.samples.len(), n_samples, "the mapping published while held is not read");
         // the renderer's next mapping, its timing moved by the pause: the fit agrees (not restarted)
@@ -2918,6 +3040,118 @@ mod tests {
         map_at(&mut r, 40 * 48, t + 20_000_000, true, t);
         assert_eq!(r.samples.len(), n_samples + 1, "taken into the fit, not a new latency");
         assert!((r.heard_at(t + 20_000_000).unwrap() - 40.0 * 48.0).abs() < 0.01);
+    }
+
+    /// a measured ring paused at 2.04 s and released 600 ms later, its mappings open again
+    fn released_ro(before_pause: impl FnOnce(&mut RenderOut)) -> (RenderOut, u64) {
+        let mut r = ro();
+        r.write(&vec![0u8; 48000 * 4]);
+        for i in 0..40u64 {
+            let t = 2_000_000_000 + i * 1_000_000;
+            r.release(t);
+            map_at(&mut r, (i * 48) as i64, t + 20_000_000, true, t);
+        }
+        before_pause(&mut r);
+        let t_stop = 2_040_000_000u64;
+        r.pause(t_stop, t_stop + 1_000_000, 0);
+        r.unpause(600_000_000.0);
+        r.open_mapping();
+        (r, 2_040_000_000 + 600_000_000)
+    }
+
+    /// the renderer's word on its resume (proto 6), as it says it before it goes on
+    fn say_resumed(r: &mut RenderOut, d_ns: i64) {
+        let h = r.h();
+        h.resumed_ns.store(d_ns, Ordering::Relaxed);
+        h.resumed_seq.store(h.resumed_seq.load(Ordering::Relaxed).wrapping_add(1), Ordering::Release);
+    }
+
+    /// A renderer on its own device says where its held output went on (proto 6): the ring's
+    /// timing and the told delay move by it at its first mapping after, under FIT_JUMP_NS too
+    /// (0.8 ms early) and over it (3 ms late); what is late is owed back (500 ppm), what is
+    /// early is not. The first mapping's own noise moves nothing: it is one sample of the line
+    #[test]
+    fn a_release_the_renderer_says_moves_the_timing_and_owes_what_is_late() {
+        for d in [-800_000i64, 3_000_000] {
+            let (mut r, t) = released_ro(|_| {});
+            let clock = r.clock.unwrap().0;
+            say_resumed(&mut r, d);
+            // its first mapping, 0.2 ms of noise on top of where it went on
+            let noise = 200_000;
+            map_at(&mut r, 40 * 48, (t as i64 + 20_000_000 + d + noise) as u64, true, t);
+            assert_eq!(r.clock.unwrap().0 as i64, clock as i64 + d, "the release clock moved by what it said, not by the sample");
+            let at = r.heard_at((t as i64 + 20_000_000 + d) as u64).unwrap();
+            assert!((at - 40.0 * 48.0).abs() < 0.5, "{d}: the told delay moved at once: frame {at}");
+            if d > 0 {
+                assert!((r.owed - d as f64).abs() < 1.0, "late: owed back, {}", r.owed);
+            } else {
+                assert_eq!(r.owed, 0.0, "early: nothing owed");
+            }
+            // said once
+            map_at(&mut r, 41 * 48, (t as i64 + 21_000_000 + d) as u64, true, t + 1_000_000);
+            assert_eq!(r.clock.unwrap().0 as i64, clock as i64 + d);
+        }
+    }
+
+    /// A word on the resume written before the renderer took a cut it keeps no latency across
+    /// is of a release that no longer is: never taken (the fit and the release start over at
+    /// the cut, nothing owed). Across a kept cut it still places the release
+    #[test]
+    fn a_word_on_a_resume_before_a_cut_not_kept_is_let_go() {
+        for keep in [false, true] {
+            let (mut r, t) = released_ro(|_| {});
+            r.keeps = keep;
+            let rel = r.released();
+            say_resumed(&mut r, 3_000_000);
+            r.commit(r.written(), 2, 3, Some(rel), 0);
+            assert!(r.cut_pending);
+            map_at(&mut r, 40 * 48, t + 23_000_000, true, t);
+            assert_eq!(r.owed, 0.0, "keep {keep}: not taken while the cut is untaken");
+            r.h().cut_ack.store(1, Ordering::Release);
+            map_at(&mut r, 41 * 48, t + 24_000_000, true, t + 1_000_000);
+            map_at(&mut r, 42 * 48, t + 25_000_000, true, t + 2_000_000);
+            if keep {
+                assert!((r.owed - 3e6).abs() < 1.0, "kept: the word places the release, {}", r.owed);
+            } else {
+                assert_eq!(r.owed, 0.0, "not kept: let go");
+            }
+        }
+    }
+
+    /// Where nothing says the release's place (the renderer of proto 5, or one whose output is
+    /// the engine's, which the engine measures), the first mapping after it is one more sample
+    /// of the line, its noise (0.8 ms here) moving neither the release clock nor the debt; a
+    /// renderer's word from before the pause is no word on this release
+    #[test]
+    fn a_release_nothing_says_is_no_step_at_its_first_noisy_mapping() {
+        for stale in [false, true] {
+            let (mut r, t) = released_ro(|r| {
+                if stale {
+                    say_resumed(r, 5_000_000);
+                }
+            });
+            let (clock, n) = (r.clock.unwrap().0, r.samples.len());
+            map_at(&mut r, 40 * 48, t + 20_000_000 - 800_000, true, t);
+            assert_eq!(r.clock.unwrap().0, clock, "stale {stale}: the release clock stays");
+            assert_eq!(r.owed, 0.0);
+            assert_eq!(r.samples.len(), n + 1, "stale {stale}: one sample of the line");
+            let at = r.heard_at(t + 20_000_000).unwrap();
+            assert!((at - 40.0 * 48.0).abs() < 40.0, "stale {stale}: averaged in, frame {at}");
+        }
+    }
+
+    /// The renderer's output started over after the release (a new generation: a new latency,
+    /// 20 ms more here), nothing said of the release's place: its latency is measured again
+    /// (the fit restarts), the release clock and the debt are not moved by it (the box's pc-502
+    /// walk-back: a new latency taken for the release's place)
+    #[test]
+    fn a_new_latency_after_a_release_restarts_the_fit_and_moves_no_release() {
+        let (mut r, t) = released_ro(|_| {});
+        let (clock, epoch) = (r.clock.unwrap().0, r.fit_epoch);
+        map_at(&mut r, 40 * 48, t + 40_000_000, true, t);
+        assert_eq!(r.clock.unwrap().0, clock);
+        assert_eq!(r.owed, 0.0);
+        assert!(r.fit_epoch > epoch, "the fit restarted on the new latency");
     }
 
     #[test]

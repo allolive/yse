@@ -246,33 +246,35 @@ fn with_a_picture_delta_each_output_lands_its_own() {
 /// either output
 #[test]
 fn a_seek_and_a_pause_keep_the_hdmi_on_its_instant() {
-    seek_and_pause("beside_seek_pause", &[]);
+    seek_and_pause("beside_seek_pause", &[], None);
 }
 
 /// The same with the renderer going on 6 ms after the instant the release asked (not scheduled
-/// then, as a loaded box's renderer): the told delay steps by it with the renderer's first
-/// mapping after the release, and the HDMI copy, placed before that from the timeline before
-/// the step, is placed again on it before its first frame plays
+/// then, as a loaded box's renderer): it says so before it goes on (proto 6,
+/// `yse_render.resumed_ns`), the told delay steps by it and the step is owed back at 500 ppm,
+/// and the HDMI copy, placed before that from the timeline before the step, is placed again on
+/// it before its first frame plays
 #[test]
 fn a_renderer_resuming_late_keeps_the_hdmi_on_its_instant() {
-    seek_and_pause("beside_resume_late", &["--resume-late-ms", "6"]);
+    seek_and_pause("beside_resume_late", &["--resume-late-ms", "6"], Some(true));
 }
 
-/// The same with the renderer going on before the instant the release asked (6 ms before it
-/// asked of the stand-in: the RESUME comes after that, so it goes on as it reads it, up to
-/// about 0.8 ms before its own instant, under the fit's FIT_JUMP_NS): the told delay steps by
-/// it at the renderer's first mapping, as it does for a late one, and the HDMI copy is placed
-/// again at most once on it, not cut and placed over and over. The told delay walked the step
-/// over the fit's window before (render.rs `place_by_map`): the copy, on its instant, read up
-/// to 22 frames off the walking told delay, then its speed followed the walk and its resampled
-/// frames were no longer the player's (read thousands of frames off, and "twice"), 6 runs of
-/// 7 failing
+/// The same with the stand-in going on before the instant the release asked (6 ms before it,
+/// a fault: the RESUME comes after that, so it goes on as it reads it, up to about 0.8 ms
+/// before its own instant, under the fit's FIT_JUMP_NS; binaurald never goes on early, it
+/// waits on its output's clock for the instant): it says so, the told delay steps by it at
+/// once, nothing owed, and the HDMI copy is placed again at most once on it, not cut and
+/// placed over and over. The told delay walked the step over the fit's window when nothing
+/// said it: the copy, on its instant, read up to 22 frames off the walking told delay, then
+/// its speed followed the walk and its resampled frames were no longer the player's (read
+/// thousands of frames off, and "twice"), 6 runs of 7 failing
 #[test]
 fn a_renderer_resuming_early_keeps_the_hdmi_on_its_instant() {
-    seek_and_pause("beside_resume_early", &["--resume-late-ms", "-6"]);
+    seek_and_pause("beside_resume_early", &["--resume-late-ms", "-6"], Some(false));
 }
 
-fn seek_and_pause(name: &str, extra: &[&str]) {
+/// `late`: the stand-in goes on off the instant asked, late or early, and says it
+fn seek_and_pause(name: &str, extra: &[&str], late: Option<bool>) {
     let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
     let page = rig.page.display().to_string();
     let mut stub = rig.stub_spawn("r", &[&["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"], extra].concat());
@@ -301,6 +303,12 @@ fn seek_and_pause(name: &str, extra: &[&str]) {
     let (sn, _, smax) = time_errors(&hdmi, &log, after_stop);
     eprintln!("seek+pause: HDMI {hn} samples max {hmax:.2} (after the seek {fn_} max {fmax:.2}, after the pause {sn} max {smax:.2}), twice {hd}; renderer {vn} samples max {vmax:.2}, twice {vd}");
     assert!(core.contains("HDMI alongside placed"), "{core}");
+    let said: Vec<&str> = core.lines().filter(|l| l.contains("from where the release asked, it says")).collect();
+    match late {
+        // one release, said once: what is late owed back, what is early not
+        Some(late) => assert!(said.len() == 1 && said[0].contains("owed back at 500 ppm") == late, "{said:?}"),
+        None => assert!(said.len() <= 1, "{said:?}"),
+    }
     // a step of the timeline before the copy's first frame plays places it again once: the
     // placement is on the stepped timeline, so it does not step again (one release here)
     let again = core.matches("placed again").count();
