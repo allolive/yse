@@ -263,7 +263,7 @@ impl Engine {
             return self.service_left(r);
         }
         let be = self.streams[&r].shadow.as_ref().unwrap().be;
-        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         let tl_owned = self.slot(r).core_tl.load(Ordering::Acquire) == super::vs::CORE_TL_OWNED;
         let m = dma_heard(be, now);
         let c = self.streams.get_mut(&r).unwrap();
@@ -420,7 +420,7 @@ impl Engine {
             // next frame goes where the holder writes next, at its pointer a tick on
             let be = self.streams[&s].out.as_ref().unwrap().be;
             let (hw, ns) = hw_pair(be);
-            let ahead = (now.saturating_sub(ns) + HOLDER_TICK_NS + self.cfg.holder_late_ns) as u128 * rate as u128 / 1_000_000_000;
+            let ahead = (now.saturating_sub(ns) + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as u128 * rate as u128 / 1_000_000_000;
             let appl = unsafe { (*be).hw_appl.load(Ordering::Acquire) };
             dma_p = dma_p.max(appl).max(hw + ahead as u64);
         }

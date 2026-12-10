@@ -48,7 +48,7 @@ int main(void)
 	OF(yse_session, be); OF(yse_session, card_hdmi); OF(yse_session, card_surround71); OF(yse_session, soc_family); OF(yse_session, card_ready); OF(yse_session, delta_seq); OF(yse_session, delta_prev); OF(yse_session, card_caps);
 	OF(yse_session, holder_late); OF(yse_session, holder_run); OF(yse_session, core_late); OF(yse_session, core_run);
 	OF(yse_session, dry_events); OF(yse_session, dry_frames); OF(yse_session, cover_frames);
-	OF(yse_session, holder_late_play_ns); OF(yse_session, late_play_reset); OF(yse_session, core_late_play_ns);
+	OF(yse_session, holder_late_play_ns); OF(yse_session, late_play_reset); OF(yse_session, core_late_play_ns); OF(yse_session, holder_tick_ns);
 	SZ(yse_msg); OF(yse_msg, a); OF(yse_msg, b); OF(yse_msg, caps);
 	SZ(yse_render); OF(yse_render, floor_us); OF(yse_render, ring_frames); OF(yse_render, ring_off); OF(yse_render, map_len); OF(yse_render, w);
 	OF(yse_render, rel); OF(yse_render, cut_seq); OF(yse_render, closed); OF(yse_render, cut_to); OF(yse_render, r);

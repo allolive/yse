@@ -230,6 +230,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_session", Session, holder_late_play_ns);
     of!(r, "yse_session", Session, late_play_reset);
     of!(r, "yse_session", Session, core_late_play_ns);
+    of!(r, "yse_session", Session, holder_tick_ns);
     of!(r, "yse_msg", Msg, a);
     of!(r, "yse_msg", Msg, b);
     of!(r, "yse_msg", Msg, caps);

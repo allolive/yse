@@ -70,6 +70,12 @@
  * holder rewinds (yse_holder.c cut_dma_to). The core keeps its promises and a re-placement
  * that far ahead too, beyond the holder's tick */
 #define YSE_CUT_MARGIN_NS 1000000u
+/* how far ahead of the driver point a promise (a carrier's pads a player's next frame cuts
+ * back to) still lies so the holder can cut to it: a holder tick and the cut margin, frames
+ * rounded up. The holder pads to it (past its start fill), the core keeps it
+ * (yse_stream.promise_keep): one formula, the core's mirror shm.rs promise_frames */
+#define YSE_PROMISE_FRAMES(tick_ns, rate) \
+	((((uint64_t)(tick_ns) + YSE_CUT_MARGIN_NS) * (uint64_t)(rate) + 999999999u) / 1000000000u)
 
 /* IEC958_mode_codec as Kodi's AESinkALSA.h numbers it (the "Audio Codec" items) */
 enum yse_codec {
@@ -587,6 +593,10 @@ struct yse_session {
 	 * holder_late_play_ns, what a pause hold's release is sized from (the holder's
 	 * hold_margin), never a tick at the boot or with nothing playing */
 	YSE_ATOMIC(uint64_t) core_late_play_ns;
+	/* holder-written before the session is handed out: its tick (--tick-us), ns. The core
+	 * sizes from it what lands within a holder tick (its targets, the DMA's low mark, the
+	 * promise a carrier keeps: YSE_PROMISE_FRAMES), never from a tick of its own */
+	uint64_t holder_tick_ns;
 	/* core rings and pad patterns follow at be[i].ring_off / pad_off */
 };
 

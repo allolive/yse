@@ -50,7 +50,7 @@
 
 #define MAX_CONN 16
 #define HW_UB 1024
-#define FIT_N 200 /* 200 status samples: 200 ms at the 1 ms tick */
+#define FIT_N 200 /* 200 status samples, one a tick: 200 ms at the 1 ms tick (the core reads its line over as many ticks: vshold.rs HOLDER_FIT_TICKS) */
 
 static int verbose;
 static uint64_t late_max_ns, late_n, late_over_1ms; /* the tick's lateness against its armed instant */
@@ -473,6 +473,7 @@ static void session_create(void)
 	memset(S, 0, sizeof(*S));
 	S->proto = YSE_PROTO;
 	S->map_len = total;
+	S->holder_tick_ns = (uint64_t)tick_us * 1000u;
 	for (int i = 0; i < YSE_MAX_BACKENDS; i++) {
 		S->be[i].ring_off = off + i * (ring_bytes + pad_bytes);
 		S->be[i].pad_off = S->be[i].ring_off + ring_bytes;
@@ -2664,9 +2665,10 @@ static void be_service(int i)
 			 * goes at a promise, and the pads past it are cut when it
 			 * arrives. The promise lies at least the pipeline target, a
 			 * holder tick and the cut margin ahead, so the frame is in with
-			 * the cut margin to spare (the core keeps its promise a tick and
-			 * the margin ahead too: engine.rs promise_keep). */
-			uint64_t c_low = start_fill + ((uint64_t)tick_us * 1000u * b->rate + 999999999u) / 1000000000u + cut_margin_frames(b->rate);
+			 * the cut margin to spare: YSE_PROMISE_FRAMES of the tick the
+			 * session says, the one the core keeps its promise by
+			 * (yse_stream.promise_keep). */
+			uint64_t c_low = start_fill + YSE_PROMISE_FRAMES(S->holder_tick_ns, b->rate);
 			uint64_t buf = b->buffer_frames;
 			if (c_low > buf - b->period_frames)
 				c_low = buf - b->period_frames;

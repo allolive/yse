@@ -116,13 +116,13 @@ pub(crate) struct KStop {
     generation: u32,
 }
 
-/// the span of the holder's pointer fit (holder FIT_N samples, one a tick): its line's slope is
-/// read over this
-const HOLDER_FIT_NS: u64 = 200 * HOLDER_TICK_NS;
+/// the holder's pointer fit's samples (holder FIT_N, one a tick): its line's slope is read
+/// over this many of its ticks
+const HOLDER_FIT_TICKS: u64 = 200;
 
 /// The instant (ns after `t_stop`) the stop's output frame plays at, on the output stream's
 /// timeline as its holder last published it: its line run on to the frame. The line's own rate
-/// is the slope of the holder's fit through the pointer's last HOLDER_FIT_NS of samples, and
+/// is the slope of the holder's fit through the pointer's last HOLDER_FIT_TICKS samples, and
 /// the pointer's integer steps beat with the holder's tick: on the rig that slope ran from
 /// -20 to +24 ppm of the fake's clock within one lead-in, the stop's frame placed up to 0.6
 /// frame off over its 24400 frames. Through the line's point at the stop and its point now, the
@@ -138,11 +138,11 @@ const HOLDER_FIT_NS: u64 = 200 * HOLDER_TICK_NS;
 /// silence fill under the empty output moved it a frame later, the ring's timing with it
 /// (`vs_place_tick`), and the release clock waited on it at every tick, so the renderer was fed
 /// nothing for good (the rig under load 12-06: +801.65 ms, the player's stream never read again)
-fn placed(st: *mut Stream, k: KStop, t_stop: u64) -> Option<f64> {
+fn placed(st: *mut Stream, k: KStop, t_stop: u64, holder_tick_ns: u64) -> Option<f64> {
     let t = crate::timeline::Snapshot::read(unsafe { &*st }).filter(|t| t.running && t.ns_per_frame > 0.0 && t.generation == k.generation)?;
     let rate = rd!(st, rate) as f64;
     let span = t.t0_ns.saturating_sub(k.t0);
-    let npf = if span > HOLDER_FIT_NS && t.x0 > k.x0 {
+    let npf = if span > HOLDER_FIT_TICKS * holder_tick_ns && t.x0 > k.x0 {
         let npf = span as f64 / (t.x0 - k.x0) as f64;
         if (npf * rate / 1e9 - 1.0).abs() < 1e-3 { npf } else { t.ns_per_frame }
     } else {
@@ -275,7 +275,7 @@ impl Engine {
         if outs.is_empty() {
             log!("the clock stopped: the renderer's output is on its own device: the renderer holds it");
         }
-        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         // the output frame at the driver point at the stop: its timeline, running,
         // before the hold (published up to a holder tick after the stop: its line
         // taken back to it, which `x_at` does not do)
@@ -557,7 +557,7 @@ impl Engine {
                 return None;
             }
         }
-        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         // the renderer's deepening: everything N later, the renderer fed meanwhile
         let deeper = self.vs_deepen_ns();
         // the release later by less than a refresh so the clock's stop lands
@@ -692,6 +692,7 @@ impl Engine {
 
     /// the release waiting to take effect (VsGate)
     fn vs_gate_tick(&mut self, now: u64) {
+        let tick = self.cfg.holder_tick_ns;
         let g = self.vs_gate.as_mut().unwrap();
         let mut done = true;
         let mut published = true;
@@ -731,7 +732,7 @@ impl Engine {
                 k.generation
             );
         }
-        let measured = g.k_stop.zip(out.as_ref()).and_then(|(k, (_, _, c))| placed(c.st, k, g.t_stop));
+        let measured = g.k_stop.zip(out.as_ref()).and_then(|(k, (_, _, c))| placed(c.st, k, g.t_stop, tick));
         let corr = if late { None } else { measured.map(|m| m - g.shift) };
         if let Some(c) = corr
             && c.abs() > 100_000.0
@@ -758,13 +759,14 @@ impl Engine {
     /// the release's place measured again (`VsPlace`): the ring's timing moves by what the
     /// measure moved since, so the told delay follows it; done once the stop's frame plays
     fn vs_place_tick(&mut self, now: u64) {
+        let tick = self.cfg.holder_tick_ns;
         let r = self.vs_place.as_ref().unwrap();
         let (s, id) = r.out;
         let measured = self
             .streams
             .get(&s)
             .filter(|c| c.id == id && c.pump.as_ref().is_some_and(|p| p.stats.cuts == r.cuts))
-            .and_then(|c| placed(c.st, r.k_stop, r.t_stop));
+            .and_then(|c| placed(c.st, r.k_stop, r.t_stop, tick));
         let Some(m) = measured else {
             if let Some(g) = self.streams.get(&s).filter(|c| c.id == id).and_then(|c| started_over(c.st, r.k_stop)) {
                 log!("renderer route: the renderer's output started over before the stop's frame played (its generation {g}, {} at the stop): its place is measured no more", r.k_stop.generation);

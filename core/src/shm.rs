@@ -38,6 +38,13 @@ pub const YSE_PAD_HALF: u32 = 61440;
 /// a cut of the DMA tail keeps this much past the DMA pointer (yse_shm.h YSE_CUT_MARGIN_NS)
 pub const CUT_MARGIN_NS: u64 = 1_000_000;
 
+/// How far ahead of the driver point a promise still lies so the holder can cut to it: a holder
+/// tick and the cut margin, frames rounded up (yse_shm.h YSE_PROMISE_FRAMES, which the holder
+/// pads a carrier to, past its start fill)
+pub fn promise_frames(holder_tick_ns: u64, rate: u32) -> u32 {
+    ((holder_tick_ns + CUT_MARGIN_NS) * rate as u64).div_ceil(1_000_000_000) as u32
+}
+
 pub const STREAM_MAGIC: u32 = 0x3153_5359;
 pub const KPAGE_MAGIC: u32 = 0x3147_5059;
 pub const SESSION_MAGIC: u32 = 0x5345_5359;
@@ -454,6 +461,8 @@ pub struct Session {
     /// core-written: its worst wake lateness while a stream plays, back to 0 with
     /// `late_play_reset` (yse_shm.h)
     pub core_late_play_ns: AtomicU64,
+    /// holder-written before the session is handed out: its tick, ns (yse_shm.h)
+    pub holder_tick_ns: u64,
 }
 
 /// `yse_lat_edge_us`: bin k counts the ticks at or under edge k (the last: over the one before)

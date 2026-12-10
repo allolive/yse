@@ -44,6 +44,9 @@ pub struct Config {
     /// at 1 ms each streams ran into silence fill. To be measured on the box.
     pub core_late_ns: u64,
     pub holder_late_ns: u64,
+    /// the holder's tick, as its session says it (`attach`): what lands within one is sized
+    /// from it (the default: yse-holder's --tick-us default, until attached)
+    pub holder_tick_ns: u64,
     /// test only: move every stream to the other role's PCM at random intervals (ms)
     pub switch_every_ms: Option<(u64, u64)>,
     pub seed: u64,
@@ -88,6 +91,7 @@ impl Default for Config {
             verbose: false,
             core_late_ns: 4_000_000,
             holder_late_ns: 4_000_000,
+            holder_tick_ns: 1_000_000,
             switch_every_ms: None,
             seed: 1,
             render_sock: None,
@@ -110,8 +114,6 @@ const FILL_WAIT_DEFECT_NS: u64 = 2_000_000_000;
 /// a stream on a backend nothing is taken of this long, its frames waiting, is said with its
 /// state (`Ctx::idle_since`): a second before the plugin's stall bound (2 s and more) fires
 const IDLE_SAY_NS: u64 = 1_000_000_000;
-/// the holder's tick (yse-holder --tick-us default)
-const HOLDER_TICK_NS: u64 = 1_000_000;
 
 /// SIGTERM: the loop ends at its next tick, the log written out (main)
 pub static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -924,6 +926,7 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "session magic/proto"));
         }
         let mut cfg = cfg;
+        cfg.holder_tick_ns = rd!(sess, holder_tick_ns);
         // no PCMs given: the AML card's, as the holder resolved them through
         // the card's alsa configuration (and the SoC family it read)
         if cfg.pcms.hdmi.is_none() && cfg.pcms.surround71.is_none() {
@@ -1184,7 +1187,7 @@ impl Engine {
     /// intervals. A bitstream moves whole bursts, so it sits between this and
     /// one burst more.
     fn target_frames(cfg: &Config, rate: u32) -> u64 {
-        let ns = cfg.tick_ns + cfg.core_late_ns + HOLDER_TICK_NS + cfg.holder_late_ns;
+        let ns = cfg.tick_ns + cfg.core_late_ns + cfg.holder_tick_ns + cfg.holder_late_ns;
         (ns * rate as u64).div_ceil(1_000_000_000)
     }
 
@@ -1549,7 +1552,7 @@ impl Engine {
         // the core ring (a start fill past it would never be reached)
         let dma = (period * self.cfg.periods) as u64;
         wr!(be, Self::target_frames(&self.cfg, rate).min(dma) as u32, start_frames);
-        wr!(be, ((HOLDER_TICK_NS + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
+        wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
         wr!(be, class.codec, codec);
         wr!(be, class.iec as u32, iec);
         self.set_stream_slot(i, s);
@@ -1970,7 +1973,7 @@ impl Engine {
         let kick_fd = self.sock.as_raw_fd();
         // what a release takes to land at the most: a core and a holder tick
         // and the lateness each is allowed (the floor's pipeline target)
-        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         let start_req = self.start_req.filter(|r| r.1 == crate::shm::start::UNPAUSE);
         let start_blank = self.start_blank(start_req.map_or(0, |r| r.0));
         let grid = self.grid();
@@ -2101,7 +2104,7 @@ impl Engine {
         // a promise the holder can still cut back to: a holder tick and its
         // cut margin ahead of the driver point, else the plugin makes
         // a new one from the timeline it reads
-        wr!(stp, ((HOLDER_TICK_NS + crate::shm::CUT_MARGIN_NS) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
+        wr!(stp, crate::shm::promise_frames(self.cfg.holder_tick_ns, rate), promise_keep);
         let before_applied = pump.latch_applied;
         let traced = (trace_n > 0).then(|| (pump.rd, inp.wpos(), out.fill(), out.core_w - unsafe { (*out.be).core_r.load(Ordering::Acquire) }));
         let rd_before = pump.rd;
@@ -2215,7 +2218,7 @@ impl Engine {
                     c.cut_seen_ns != 0,
                     crate::cutlog::said(be as *const u8, now_raw_ns())
                 );
-                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
                 pump.finish_fill(((FLOOR_MARGIN_NS + target_ns) * rate as u64).div_ceil(1_000_000_000), out);
                 c.cut_seen_ns = 0;
                 c.fill_wait_ns = 0;
@@ -2240,7 +2243,7 @@ impl Engine {
                 // holder tick and their lateness, and the promise told at this
                 // fill must still be ahead of the driver point then, by the
                 // holder's cut margin (the carrier holds the same)
-                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
                 let ns = FLOOR_MARGIN_NS + if tl.running { target_ns } else { 0 };
                 let need = (ns as f64 * rate as f64 / 1e9 - ahead).ceil().max(0.0) as u64;
                 pump.finish_fill(need, out);
@@ -2455,7 +2458,7 @@ impl Engine {
             let rate = rd!(be, rate);
             let dma = rd!(be, buffer_frames) as u64;
             wr!(be, Self::target_frames(&self.cfg, rate).min(dma) as u32, start_frames);
-            wr!(be, ((HOLDER_TICK_NS + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
+            wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
         }
     }
 
@@ -2469,7 +2472,7 @@ impl Engine {
         let rate = rd!(be, rate).max(1) as f64;
         let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
         let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
-        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         let floor_us = (fifo * 1e6 / rate + target_ns as f64 / 1e3).ceil() as u32;
         for c in self.streams.values() {
             if let Some(ro) = c.rout.as_ref() {
@@ -2604,8 +2607,8 @@ impl Engine {
             if (self.cfg.core_late_ns, self.cfg.holder_late_ns) != (self.late_allowed0, self.holder_late0) {
                 log!(
                     "the player session ended: the lead back to its configured {:.3} ms (was {:.3})",
-                    (self.cfg.tick_ns + self.late_allowed0 + HOLDER_TICK_NS + self.holder_late0) as f64 / 1e6,
-                    (self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns) as f64 / 1e6
+                    (self.cfg.tick_ns + self.late_allowed0 + self.cfg.holder_tick_ns + self.holder_late0) as f64 / 1e6,
+                    (self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as f64 / 1e6
                 );
                 (self.cfg.core_late_ns, self.cfg.holder_late_ns) = (self.late_allowed0, self.holder_late0);
                 self.relead();
@@ -3114,8 +3117,8 @@ impl Engine {
                 defects += &format!("; backend {i}: ran dry {de} time(s), {df} frames, {cf} frames carried for a gone core");
             }
         }
-        let lead_ms = (self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns) as f64 / 1e6;
-        let base_ms = (self.cfg.tick_ns + self.late_allowed0 + HOLDER_TICK_NS + self.holder_late0) as f64 / 1e6;
+        let lead_ms = (self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as f64 / 1e6;
+        let base_ms = (self.cfg.tick_ns + self.late_allowed0 + self.cfg.holder_tick_ns + self.holder_late0) as f64 / 1e6;
         log!("lead {lead_ms:.3} ms ({:+.3} ms over the configured {base_ms:.3}); {}{}", lead_ms - base_ms, lines.join("; "), if defects.is_empty() { "; no defects".to_string() } else { defects.clone() });
         if let Some(dir) = self.cfg.renderer_file.as_ref().and_then(|f| f.parent()) {
             let body = format!(
@@ -3239,7 +3242,7 @@ impl Engine {
                     "a tick {:.3} ms late (the slowest tick's own work so far {:.3} ms): the pipeline target now allows for it, {:.3} ms",
                     late as f64 / 1e6,
                     self.tick_run_max_ns as f64 / 1e6,
-                    (self.cfg.tick_ns + late + HOLDER_TICK_NS + self.cfg.holder_late_ns) as f64 / 1e6
+                    (self.cfg.tick_ns + late + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as f64 / 1e6
                 );
                 self.cfg.core_late_ns = late;
                 self.relead();
@@ -3251,7 +3254,7 @@ impl Engine {
                 log!(
                     "the holder ticked {:.3} ms late: the pipeline target now allows for it, {:.3} ms",
                     holder_late as f64 / 1e6,
-                    (self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + holder_late) as f64 / 1e6
+                    (self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + holder_late) as f64 / 1e6
                 );
                 self.cfg.holder_late_ns = holder_late;
                 self.relead();
