@@ -258,6 +258,20 @@ fn a_renderer_resuming_late_keeps_the_hdmi_on_its_instant() {
     seek_and_pause("beside_resume_late", &["--resume-late-ms", "6"]);
 }
 
+/// The same with the renderer going on before the instant the release asked (6 ms before it
+/// asked of the stand-in: the RESUME comes after that, so it goes on as it reads it, up to
+/// about 0.8 ms before its own instant, under the fit's FIT_JUMP_NS): the told delay steps by
+/// it at the renderer's first mapping, as it does for a late one, and the HDMI copy is placed
+/// again at most once on it, not cut and placed over and over. The told delay walked the step
+/// over the fit's window before (render.rs `place_by_map`): the copy, on its instant, read up
+/// to 22 frames off the walking told delay, then its speed followed the walk and its resampled
+/// frames were no longer the player's (read thousands of frames off, and "twice"), 6 runs of
+/// 7 failing
+#[test]
+fn a_renderer_resuming_early_keeps_the_hdmi_on_its_instant() {
+    seek_and_pause("beside_resume_early", &["--resume-late-ms", "-6"]);
+}
+
 fn seek_and_pause(name: &str, extra: &[&str]) {
     let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
     let page = rig.page.display().to_string();
@@ -287,6 +301,10 @@ fn seek_and_pause(name: &str, extra: &[&str]) {
     let (sn, _, smax) = time_errors(&hdmi, &log, after_stop);
     eprintln!("seek+pause: HDMI {hn} samples max {hmax:.2} (after the seek {fn_} max {fmax:.2}, after the pause {sn} max {smax:.2}), twice {hd}; renderer {vn} samples max {vmax:.2}, twice {vd}");
     assert!(core.contains("HDMI alongside placed"), "{core}");
+    // a step of the timeline before the copy's first frame plays places it again once: the
+    // placement is on the stepped timeline, so it does not step again (one release here)
+    let again = core.matches("placed again").count();
+    assert!(again <= 1, "the copy placed again {again} times");
     assert_eq!((hd, vd), (0, 0), "content played twice");
     assert!(fn_ >= 10 && fmax < HDMI_EXACT_FRAMES, "after the seek: {fn_} {fmax}");
     assert!(sn >= 10 && smax < HDMI_EXACT_FRAMES, "after the pause: {sn} {smax}");

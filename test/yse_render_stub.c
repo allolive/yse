@@ -133,7 +133,8 @@ static int pointer_at_pause;
  * ("output started over at resume") */
 static int restart_at_resume;
 /* --resume-late-ms N: its output goes on N ms after the RESUME's instant (a renderer not
- * scheduled then: its held output plays that much later than the release asked) */
+ * scheduled then: its held output plays that much later than the release asked); N < 0:
+ * that much before it (a renderer going on early) */
 static double resume_late_ms;
 /* --paced: a cut seen, its first block not written yet: the delays read
  * till then are logged ("after the cut"), with what the write found */
@@ -495,7 +496,7 @@ static void take(int sock)
 			uint64_t now = now_raw(), at = (uint64_t)m.t_ns;
 			if (g->paused_at > g->stop_ns)
 				at += g->paused_at - g->stop_ns;
-			at += (uint64_t)(resume_late_ms * 1e6);
+			at = (uint64_t)((int64_t)at + (int64_t)(resume_late_ms * 1e6));
 			if (at > now) {
 				struct timespec ts = { (time_t)((at - now) / 1000000000ull), (long)((at - now) % 1000000000ull) };
 				nanosleep(&ts, NULL);

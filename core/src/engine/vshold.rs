@@ -753,7 +753,7 @@ impl Engine {
                         ro.owe(c, now);
                     }
                 }
-                ro.open_mapping();
+                ro.open_mapping(corr.is_none());
             }
         }
     }

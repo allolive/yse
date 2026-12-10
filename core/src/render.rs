@@ -636,6 +636,9 @@ pub struct RenderOut {
     /// publishes after the mapping sequence it had then (`open_mapping`).
     pub map_blocked: bool,
     map_after_seq: Option<u32>,
+    /// The release's place, where nothing of the engine's measured it (`open_mapping`): read
+    /// from the renderer's first running mapping after it
+    place_by_map: bool,
     /// the last running mapping sample's offset, and the latest that agreed
     /// with the one before it (a just-started output's first reading can be
     /// a tick off what it settles to): what a held switch lands on
@@ -908,6 +911,7 @@ impl RenderOut {
             stood: None,
             map_blocked: false,
             map_after_seq: None,
+            place_by_map: false,
             last_running_off: None,
             last_running_t: 0.0,
             settled_off: None,
@@ -1240,6 +1244,22 @@ impl RenderOut {
         }
         if self.take_out_gap(off, t_k, running != 0) {
             return;
+        }
+        // The first running mapping after a release nothing else measured: where the renderer
+        // went on. Its timing moves by how far that is from where the release asked, whatever
+        // it is, as a measured release moves it (vshold.rs `vs_gate_tick`), the told delay with
+        // it at once. Under FIT_JUMP_NS it was averaged into the window instead: a renderer
+        // going on 0.8 ms before the asked instant (the RESUME read after it) had the told delay
+        // walk the 38 frames over 2.3 s, and the HDMI copy, placed on its instant at the
+        // release, followed that walk by its speed (beside.rs: 22 frames off, then its
+        // resampled frames no longer the player's)
+        if running != 0
+            && std::mem::take(&mut self.place_by_map)
+            && let Some(f) = self.fit
+        {
+            let d = off - f.off_at(t_k as f64);
+            crate::yse_log!("renderer route: its output went on {:+.3} ms from where the release asked: its timing moves with it", d / 1e6);
+            self.shift_timing(d);
         }
         if running != 0 {
             let agrees = self.last_running_off.is_some_and(|p| (off - p).abs() < SETTLED_NS);
@@ -1733,10 +1753,15 @@ impl RenderOut {
 
     /// the pause hold's release has taken effect (the renderer's held output
     /// placed, its timeline published since): its mappings are read again,
-    /// from the next one it publishes
-    pub fn open_mapping(&mut self) {
+    /// from the next one it publishes. `unmeasured`: nothing of the engine's
+    /// saw where the release took effect (the renderer's output on its own
+    /// device, which goes on when the renderer does; or the release not seen
+    /// placed in time): the renderer's first running mapping says it, and the
+    /// timing moves by what it shows (`read_fit`)
+    pub fn open_mapping(&mut self, unmeasured: bool) {
         self.map_blocked = false;
         self.map_after_seq = Some(self.h().mseq.load(Ordering::Acquire));
+        self.place_by_map = unmeasured;
     }
 
     /// The pause hold released: the renderer's held output plays again
@@ -2824,6 +2849,39 @@ mod tests {
     /// stop is heard `shift` later); the renderer's mappings are read again
     /// only once the gate opens, and then only one published after it, which
     /// the moved fit agrees with
+    /// A renderer whose output is on its own device goes on where it does, not always where
+    /// the release asked: its first running mapping after the release says where, and the told
+    /// delay moves by it at once, under FIT_JUMP_NS too (0.8 ms early here), not over the
+    /// fit's window. Where the engine measured the release itself (`open_mapping(false)`), the
+    /// mapping is one more sample of the line
+    #[test]
+    fn a_release_placed_by_the_renderer_moves_the_told_delay_at_its_first_mapping() {
+        for unmeasured in [true, false] {
+            let mut r = ro();
+            r.write(&vec![0u8; 48000 * 4]);
+            for i in 0..40u64 {
+                let t = 2_000_000_000 + i * 1_000_000;
+                r.release(t);
+                map_at(&mut r, (i * 48) as i64, t + 20_000_000, true, t);
+            }
+            let t_stop = 2_040_000_000u64;
+            r.pause(t_stop, t_stop + 1_000_000, 0);
+            let shift = 600_000_000.0;
+            r.unpause(shift);
+            r.open_mapping(unmeasured);
+            // frame 40 ms in, heard 0.8 ms sooner than the moved line says
+            let t = 2_040_000_000 + 600_000_000;
+            let early = 800_000;
+            map_at(&mut r, 40 * 48, t + 20_000_000 - early, true, t);
+            let at = r.heard_at(t + 20_000_000 - early).unwrap();
+            if unmeasured {
+                assert!((at - 40.0 * 48.0).abs() < 0.01, "the told delay moved by the 0.8 ms at once: frame {at}");
+            } else {
+                assert!((at - 40.0 * 48.0).abs() > 30.0, "one sample of the line: frame {at}");
+            }
+        }
+    }
+
     #[test]
     fn a_pause_holds_the_release_and_moves_the_timing_by_the_time_it_stood() {
         let mut r = ro();
@@ -2854,7 +2912,7 @@ mod tests {
         // the gate: still blocked, then open, the stale mapping (published while held) never read
         r.read_mapping(t_stop + 700_000_000);
         assert_eq!(r.samples.len(), n_samples);
-        r.open_mapping();
+        r.open_mapping(true);
         r.read_mapping(t_stop + 701_000_000);
         assert_eq!(r.samples.len(), n_samples, "the mapping published while held is not read");
         // the renderer's next mapping, its timing moved by the pause: the fit agrees (not restarted)
