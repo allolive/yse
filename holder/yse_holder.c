@@ -60,10 +60,13 @@ static FILE *trace; /* YSE_HOLDER_TRACE=file: every published timeline */
 static int trace_fit; /* the driver line's outcome, for the trace: 0 stamp, 1 mean phase, 2 fit */
 /* A published timeline's trace line, its values: taken as data while a backend starts and
  * written after its snd_pcm_start (`trace_tl`), so no trace work lies between the start's
- * stamp and the DMA's start. The timeline published there says running from the stamp; a
- * line written between (an fprintf into a page of the buffer not touched yet faulted it in,
- * 5 to 166 us) ran the published line ahead of the DMA by that much (switching.rs: the told
- * delay up to 15 frames short in a route change's gap, each time such a line crossed a page) */
+ * stamp and the DMA's start. The timeline published there says running from the stamp, and
+ * anything run between moves the DMA's start later than it says: a line written there (an
+ * fprintf into a page of the buffer not touched yet faulted it in, 5 to 166 us) ran the line
+ * ahead of the DMA by that much (switching.rs: the told delay up to 15 frames short in a route
+ * change's gap). The buffer's pages are touched at its open now; a line still costs its
+ * formatting, 0.27 us mean and up to 20 us measured off the box with the thread preempted,
+ * which the window has no use for. Only that window's lines wait, nothing else */
 struct tl_line {
 	int s, running, fit, d;
 	uint32_t gen, be, fit_n;
@@ -3909,12 +3912,18 @@ int main(int argc, char **argv)
 	if (getenv("YSE_HOLDER_TRACE")) {
 		/* tests only. Written by the tick: a buffer bigger than a run's trace
 		 * (10 MB over the 100 s gate run), so the tick never writes it out
-		 * itself (a write can block, see the log); written at exit. Nothing of
-		 * it is written while a backend starts (`struct tl_line`) */
+		 * itself (a write can block, see the log); written at exit. Its pages
+		 * touched here, before the first tick: a page the tick touched first
+		 * was faulted in by that line's fprintf (5 to 166 us). Resident from
+		 * here, and locked once the memory is (`lock_memory`, after this),
+		 * with no limit of their own to fail on (no mlock of the buffer).
+		 * Nothing of it is written while a backend starts (`struct tl_line`) */
 		trace = fopen(getenv("YSE_HOLDER_TRACE"), "w");
 		char *tb = trace ? malloc(64u << 20) : NULL; /* glibc ignores a size without a buffer */
-		if (tb)
+		if (tb) {
+			memset(tb, 0, 64u << 20);
 			setvbuf(trace, tb, _IOFBF, 64u << 20);
+		}
 		/* (the held lines' pages touched now, not at the first start) */
 		for (int k = 0; k < YSE_MAX_STREAMS; k++)
 			tl_held[k].s = -1;
