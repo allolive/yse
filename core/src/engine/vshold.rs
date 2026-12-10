@@ -751,7 +751,7 @@ impl Engine {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()) {
                 // (a renderer's output on its own device: the renderer says it, `take_resumed`)
                 if let Some(c) = corr {
-                    ro.release_placed(c, now);
+                    ro.release_placed(c, now, "the release placed where its stop frame was measured to play");
                 }
                 ro.open_mapping();
             }
@@ -780,7 +780,7 @@ impl Engine {
         let (players, done) = (r.players.clone(), r.t_stop as f64 + m <= now as f64);
         for (s, id) in players {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).filter(|ro| ro.vs.is_none()) {
-                ro.shift_timing(d);
+                ro.shift_timing(d, "the release placed again where its stop frame plays");
             }
         }
         let r = self.vs_place.as_mut().unwrap();

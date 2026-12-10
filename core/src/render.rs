@@ -656,8 +656,13 @@ pub struct RenderOut {
     pub c_e: u64,
     pub generation: u32,
     pub applied: u32,
-    /// the fit started over (a cut, a new latency): bumped each time
+    /// the fit started over (a cut, a new latency): bumped each time, and why the last time
+    /// (`line`)
     fit_epoch: u64,
+    fit_cause: &'static str,
+    /// the timing moved as a whole (`shift_timing`): each time, and why the last time (`line`)
+    shifts: u64,
+    shift_cause: &'static str,
     /// the audio's displacement since the landing, from the mapping (ns,
     /// positive: heard later): what the fit's offset moved by within each
     /// fit, a fit's start (a jump: a new latency, the renderer's output
@@ -825,6 +830,15 @@ pub const HELD_SETTLE_NS: u64 = 2_000_000_000;
 /// the release clock walks a holding error out over this long, within this rate
 pub const HELD_TAU_S: f64 = 10.0;
 pub const HELD_PPM: f64 = 500.0;
+/// What the renderer's line stands on (`RenderOut::line`)
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub struct RLine {
+    /// its mapping's fit: its epoch and why it last started over; None: its declared latency
+    pub fit: Option<(u64, &'static str)>,
+    /// its timing's moves as a whole, and why the last one
+    pub shifts: (u64, &'static str),
+}
+
 /// a mapping this far off the fit is a new latency (a route change in the renderer): the fit restarts
 pub const FIT_JUMP_NS: f64 = 1_000_000.0;
 /// two running mapping samples this close: the renderer's latency, settled
@@ -926,6 +940,9 @@ impl RenderOut {
             generation: 0,
             applied: 0,
             fit_epoch: 0,
+            fit_cause: "",
+            shifts: 0,
+            shift_cause: "",
             meter: None,
             disp_ns: 0.0,
             owed: 0.0,
@@ -1048,6 +1065,14 @@ impl RenderOut {
     pub fn heard_at(&self, t: u64) -> Option<f64> {
         let f = self.fit?;
         Some((t as f64 - f.off_at(t as f64) + self.repaid_at(t as f64)) / self.npf)
+    }
+
+    /// What the renderer's line (`told_at`) stands on: its mapping's fit (its epoch, and why it
+    /// last started over), or its declared latency (None); and its timing's moves as a whole
+    /// (`shift_timing`). A line that moved between two looks moved for these or, under one
+    /// epoch with no move, as the fit took its samples
+    pub fn line(&self) -> RLine {
+        RLine { fit: (self.fit.is_some() && !self.cut_blocks()).then_some((self.fit_epoch, self.fit_cause)), shifts: (self.shifts, self.shift_cause) }
     }
 
     /// The content frame at the renderer's driver point at t (fractional):
@@ -1202,7 +1227,7 @@ impl RenderOut {
             }
             self.samples.clear();
             self.merged = 0;
-            self.fit_epoch += 1;
+            (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a cut not kept");
             self.fit = None;
             self.last_t_k = t_k;
             return;
@@ -1267,7 +1292,7 @@ impl RenderOut {
                 // output starting) is not its latency
                 self.samples.clear();
                 self.merged = 0;
-                self.fit_epoch += 1;
+                (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "its output settled (the fit from the settled pair)");
                 self.samples.push_back((self.last_running_t, self.last_running_off.unwrap(), true));
             }
             if agrees {
@@ -1282,7 +1307,7 @@ impl RenderOut {
         {
             self.samples.clear();
             self.merged = 0;
-            self.fit_epoch += 1;
+            (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a new latency (a mapping off the fit)");
             // the new line starts at the new latency, any gap told before it in it
             self.out_gap_ns = 0.0;
             self.out_gap_since = None;
@@ -1763,8 +1788,8 @@ impl RenderOut {
     /// output is on a device of its own (`take_resumed`). The ring's timing moves by it, so the
     /// renderer is fed as before the stop relative to what it plays and the told delay follows
     /// it at once; what is late is owed back (`owe`: played faster, never left)
-    pub fn release_placed(&mut self, d: f64, now: u64) {
-        self.shift_timing(d);
+    pub fn release_placed(&mut self, d: f64, now: u64, why: &'static str) {
+        self.shift_timing(d, why);
         if d > 0.0 {
             self.owe(d, now);
         }
@@ -1796,7 +1821,7 @@ impl RenderOut {
         }
         self.resume_t = None;
         let d = d as f64;
-        self.release_placed(d, now);
+        self.release_placed(d, now, "the release placed where the renderer says its output went on");
         Some(d)
     }
 
@@ -1810,7 +1835,7 @@ impl RenderOut {
     /// renderer's own mappings after the release agree with it.
     pub fn unpause(&mut self, shift: f64) {
         self.vs = None;
-        self.shift_timing(shift);
+        self.shift_timing(shift, "the clock's restart");
     }
 
     /// The renderer's content `n` frames on from where its mapping placed it, heard where it
@@ -1851,7 +1876,8 @@ impl RenderOut {
     /// mapping's samples and fit, what a held switch lands on, what it holds
     /// as measured (`unpause`; and the release's placement measured after
     /// it, when it took effect elsewhere than asked)
-    pub fn shift_timing(&mut self, shift: f64) {
+    pub fn shift_timing(&mut self, shift: f64, why: &'static str) {
+        (self.shifts, self.shift_cause) = (self.shifts + 1, why);
         if let Some((t, f)) = self.clock {
             self.clock = Some(((t as f64 + shift).max(0.0) as u64, f));
         }
@@ -1933,7 +1959,7 @@ impl RenderOut {
         self.forget_declared();
         self.samples.clear();
         self.merged = 0;
-        self.fit_epoch += 1;
+        (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a renderer back after one was lost");
         self.clock = None;
         self.ran_out = false;
         self.lead_to = None;
@@ -2142,7 +2168,7 @@ impl crate::pump::Output for RenderOut {
             self.samples.clear();
             self.merged = 0;
             self.forget_declared();
-            self.fit_epoch += 1;
+            (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a cut");
             self.last_running_off = None;
             self.settled_off = None;
             self.rel = self.rel.max(f).min(self.core_w.max(f));

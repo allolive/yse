@@ -310,13 +310,24 @@ fn seek_and_pause(name: &str, extra: &[&str], late: Option<bool>) {
         None => assert!(said.len() <= 1, "{said:?}"),
     }
     // a step of the timeline before the copy's first frame plays places it again once: the
-    // placement is on the stepped timeline, so it does not step again. Counted per placement:
-    // the stream's start (the renderer's line settling under the copy's first frame: -0.989 ms
-    // at frame 486 in 1 run of 10, placed again once there) and the release, each at most once
-    let release = core.find("released (the clock restarted)").expect("the hold released");
-    let (start, after) = core.split_at(release);
-    let again = (start.matches("placed again").count(), after.matches("placed again").count());
-    assert!(again.0 <= 1 && again.1 <= 1, "the copy placed again {again:?} times (start, release)");
+    // placement is on the stepped timeline, so it does not step again. Each re-placement
+    // ("its instant moved ... placed again") follows a placement of its own ("HDMI alongside
+    // placed") and is followed by one; that one is never placed again: no chain of them
+    assert!(!core.contains("DEFECT"), "{core}");
+    let events: Vec<&str> = core.lines().filter(|l| l.contains("HDMI alongside placed: ") || l.contains("HDMI alongside: its instant moved ")).collect();
+    let moved: Vec<&str> = events.iter().copied().filter(|l| l.contains("its instant moved ")).collect();
+    for w in events.windows(3) {
+        assert!(!(w[0].contains("instant moved") && w[2].contains("instant moved")), "a re-placement placed again: {events:#?}");
+    }
+    eprintln!("re-placements: {moved:#?}");
+    // and each for the one cause seen: the release placed where the renderer says it went on
+    // (6 ms late; up to 0.8 ms early, `a_renderer_resuming_early_...`). c060bf0 saw the stream's
+    // start placed again once in 10 late runs (-0.989 ms at frame 486, cause not logged then); it
+    // did not come back in 100 runs of the three cases with the cause logged. Should it, this
+    // names its cause instead of passing it
+    for m in &moved {
+        assert!(m.contains("(the renderer's timing moved: the release placed where the renderer says its output went on)"), "placed again for a cause not known: {m}");
+    }
     assert_eq!((hd, vd), (0, 0), "content played twice");
     assert!(fn_ >= 10 && fmax < HDMI_EXACT_FRAMES, "after the seek: {fn_} {fmax}");
     assert!(sn >= 10 && smax < HDMI_EXACT_FRAMES, "after the pause: {sn} {smax}");

@@ -107,12 +107,60 @@ pub(super) struct Beside {
 }
 
 /// A placement's first frame not played yet: its slot in the backend's DMA, its client frame,
-/// and the fade-in left at the placement (a join's)
+/// and the fade-in left at the placement (a join's); and what its instant stood on then (`Cause`)
 #[derive(Clone, Copy)]
 struct Unheard {
     slot: u64,
     w: u64,
     fade_in_left: u64,
+    on: Cause,
+}
+
+/// What a placement's instant stands on: the player's timeline (its line, its hide), the
+/// landing's delta, and on the renderer route the renderer's line (`RenderOut::line`: its fit's
+/// epoch and why it last started over; None: its declared latency)
+#[derive(Clone, Copy, PartialEq)]
+struct Cause {
+    line: (i64, u64, u64),
+    hide: i64,
+    delta: f64,
+    renderer: Option<crate::render::RLine>,
+}
+
+impl Cause {
+    fn of(tl: &crate::timeline::Snapshot, hide: i64, delta: f64, ro: Option<&crate::render::RenderOut>) -> Cause {
+        Cause { line: (tl.x0, tl.t0_ns, tl.ns_per_frame.to_bits()), hide, delta, renderer: ro.map(|r| r.line()) }
+    }
+
+    /// why the instant moved from `was` to this, said
+    fn since(&self, was: &Cause) -> String {
+        let mut why = Vec::new();
+        match (was.renderer, self.renderer) {
+            (Some(a), Some(b)) => {
+                match (a.fit, b.fit) {
+                    (None, Some(_)) => why.push("the renderer's line from its declared latency to its measured one".to_string()),
+                    (Some((e0, _)), Some((e1, c))) if e1 != e0 => why.push(format!("the renderer's fit started over: {c}")),
+                    (Some(_), None) => why.push("the renderer's line back on its declared latency".to_string()),
+                    _ => {}
+                }
+                if b.shifts.0 != a.shifts.0 {
+                    why.push(format!("the renderer's timing moved: {}", b.shifts.1));
+                }
+                if why.is_empty() && self.line != was.line {
+                    why.push("the renderer's fit took its samples".to_string());
+                }
+            }
+            _ if self.line != was.line => why.push("the player's timeline".to_string()),
+            _ => {}
+        }
+        if self.hide != was.hide {
+            why.push(format!("the hide {:+} frames", self.hide - was.hide));
+        }
+        if self.delta != was.delta {
+            why.push(format!("the landing's delta {:+.1} frames", self.delta - was.delta));
+        }
+        why.join(", ")
+    }
 }
 
 /// the HDMI's displacement against its instant, ns: positive, the frame is heard later than it
@@ -498,7 +546,8 @@ impl Engine {
                 if (u.slot as f64) < x_now + reach {
                     b.unheard = None;
                 } else if d.abs() > crate::trim::DEADBAND_S * 1e9 {
-                    log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played: placed again", -d / 1e6, u.w);
+                    let why = Cause::of(&tl, h_total, delta, c.rout.as_ref()).since(&u.on);
+                    log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played ({why}): placed again", -d / 1e6, u.w);
                     b.unheard = None;
                     let w = out.written();
                     crate::pump::Output::commit(out, b.end, b.generation, 0, Some(w), 0);
@@ -558,7 +607,7 @@ impl Engine {
                 self.trim.reanchor();
             }
             b.follow.reanchor();
-            b.unheard = Some(Unheard { slot: next_at + lead as u64, w, fade_in_left: b.fade_in_left });
+            b.unheard = Some(Unheard { slot: next_at + lead as u64, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, h_total, delta, c.rout.as_ref()) });
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_next - now as f64) / 1e6);
         }
         let Some(n) = b.next else { return };
