@@ -536,3 +536,50 @@ fn with_no_trim_a_bitstream_leads_and_the_renderer_follows_it() {
     let deadband = yse_core::trim::DEADBAND_S * 48000.0;
     assert!(vs.len() > 400 && worst(&vs, 0) < deadband + RENDER_EXACT_FRAMES, "the renderer off told + its delay: {} frames", worst(&vs, 0));
 }
+
+/// Off with HDMI alongside while a backend its copy let go is held at the clock's stop (the
+/// holder holds it: it never plays out, stays open, carries nothing): the move to the HDMI
+/// waits for nothing that cannot come. (go_ms: when the renderer comes after the player's
+/// start; script: the player's pause; bye: its Off after it came.) Each case: the stream goes
+/// to a backend at the Off, the player's writes never fail, no "Off not followed"
+#[test]
+fn off_with_hdmi_alongside_never_waits_for_a_held_backend() {
+    for (tag, go_ms, script, bye) in [
+        // On in a pause (the direct backend write-closed while held), Off after the resume
+        ("beside_on_paused_off", 1700u64, "1.0:stop:1500", "1500"),
+        // the renderer there first (go_ms 0), the copy on the HDMI from the start; a pause
+        // holds it; Off in the pause, then the resume
+        ("beside_off_in_pause", 0, "3.0:stop:1500", "3200"),
+        // the same, Off after the resume
+        ("beside_off_after_pause", 0, "3.0:stop:800", "4200"),
+    ] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        let mut stub = rig.stub_spawn_gated("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--bye-after-ms", bye]);
+        if go_ms == 0 {
+            rig.go("r");
+            wait_for(&rig, "core.log", "renderer attached", 1, 5);
+        }
+        let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "6", "--page", &page, "--start-file", &start, "--script", script]].concat());
+        if go_ms > 0 {
+            std::thread::sleep(Duration::from_millis(go_ms));
+            rig.go("r");
+        }
+        let _ = stub.wait();
+        let ok = c.wait().unwrap().success();
+        let core = rig.read("core.log");
+        let err = rig.read("c.stderr");
+        let text = rig.read("c.client");
+        rig.stop();
+        eprintln!("{tag}: {}", core.lines().filter(|l| l.contains("HDMI") || l.contains("to backend") || l.contains("to the renderer") || l.contains("detached") || l.contains("Off not followed") || l.contains("let go")).collect::<Vec<_>>().join("\n"));
+        assert!(ok, "{tag}: {err}");
+        assert!(core.contains("plays alongside"), "{tag}: HDMI alongside: {core}");
+        let det = core.find("renderer detached").unwrap_or_else(|| panic!("{tag}: no Off: {core}"));
+        // the moment asked for: the copy on the HDMI before the Off
+        assert!(core[..det].contains("HDMI alongside Virtual Sound: PCM on the card"), "{tag}: no copy before the Off: {core}");
+        assert!(core[det..].contains("from the renderer"), "{tag}: the stream stayed on the renderer route after the Off: {core}");
+        assert!(!core.contains("Off not followed"), "{tag}: {core}");
+        assert!(text.contains("write_errors 0") && !err.contains("engine took nothing"), "{tag}: the player's writes failed: {err}");
+    }
+}
