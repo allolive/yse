@@ -983,3 +983,26 @@ fn explore_off_after_a_route_step() {
         eprintln!("RESULT {tag}: detached {} moved {moved} write_errors {} stuck {:?}", det.is_some(), log.write_errors, stuck.first());
     }
 }
+
+/// Exploration (box 12-10, 06:42): Kodi's GUI sounds with Virtual Sound On and no player: the
+/// sink writes a click, drains and prepares, then nothing until the next click
+#[test]
+#[ignore]
+fn explore_gui_sounds_on_the_renderer_route() {
+    let script = std::env::var("YSE_GUI_SCRIPT").unwrap();
+    for (tag, renderer) in [("explore_gui_direct", false), ("explore_gui_render", true)] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let mut stub = renderer.then(|| rig.stub_spawn("r", &["--lead-ms", "40", "--declared-ms", "60", "--out", "yfake_b", "--paced", "384", "--paced-floor", "1", "--block", "512", "--keeps", "1"]));
+        if renderer {
+            wait_for(&rig, "core.log", "renderer attached", 1, 5);
+        }
+        let (out, log) = rig.client("c", &[PCM, &["--seconds", "1.3", "--script", &script]].concat());
+        if let Some(s) = stub.as_mut() {
+            let _ = s.kill();
+        }
+        let core = rig.read("core.log");
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        rig.stop();
+        eprintln!("RESULT {tag}: write_errors {} err:\n{err}\nCORE:\n{}", log.write_errors, core.lines().filter(|l| !l.contains("tick lateness") && !l.contains("lead 10.000")).collect::<Vec<_>>().join("\n"));
+    }
+}
