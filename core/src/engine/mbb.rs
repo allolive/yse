@@ -470,7 +470,6 @@ impl Engine {
         crate::pump::Output::write(&mut out, &frames);
         // (the renderer's own output's commit: no live re-land moves its content)
         crate::pump::Output::commit(&mut out, c_e, g, a, None, 0);
-        let be = out.be;
         // the player's stream: the renderer route, its timeline the core's from now
         self.slot(s).core_tl.store(super::vs::CORE_TL_ASKED, Ordering::Release);
         let _ = self.slot(s).backend.compare_exchange(i, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
@@ -499,7 +498,7 @@ impl Engine {
         c.claim_asked = false;
         c.cut_seen_ns = 0;
         // the renderer's output: this backend's stream, its timeline the holder's again
-        wr!(be, r as u32, stream_slot);
+        self.set_stream_slot(i as usize, r);
         let rc = self.streams.get_mut(&r).unwrap();
         rc.shadow = None;
         rc.out = Some(out);

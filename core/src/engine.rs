@@ -580,18 +580,6 @@ fn fault_drop_after_close() -> bool {
     *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "drop-after-close"))
 }
 
-/// YSE_CORE_FAULT=late-takeover:MS (tests): a player's stream takes the backend of the
-/// renderer's output it follows over (`to_backend`'s ASSIGN, or `fast_takeover`) no sooner than
-/// MS after that output went, as a core that took that long to get there does (the rig under load
-/// 12-07: the output let go, its STREAM_GONE, then the player's ASSIGN). The output's DMA plays
-/// on meanwhile, the holder padding it once it runs low
-pub(crate) fn fault_late_takeover_ns() -> u64 {
-    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-    *NS.get_or_init(|| {
-        std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("late-takeover:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
-    })
-}
-
 /// YSE_CORE_FAULT=late-restart:MS (tests): the core's tick that releases a pause hold (the player's
 /// clock restart seen, or a timed un-pause answered) runs MS late from there (preempted after it
 /// read the clock), as the rig's under load 12-07: a tick 4.157 ms late at a restart, the release
@@ -602,9 +590,6 @@ pub(crate) fn fault_late_restart_ns() -> u64 {
         std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("late-restart:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
     })
 }
-
-/// when the renderer's output last went (`fault_late_takeover_ns`)
-pub(crate) static FAULT_OUT_WENT_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// YSE_CORE_SWITCH=claim,ack,data (tests): a route change posted at a
 /// defined point of each stream's life, once: in the tick its pump starts
@@ -1261,6 +1246,14 @@ impl Engine {
     }
 
     /// close backend i when nothing is pending on it, else once it is answered
+    /// Backend `i` given to stream slot `s` (opened, reused, taken over): the one place its
+    /// stream_slot is written, so no record of an HDMI copy's let-go backend outlives the
+    /// backend's next owner (`beside_let_go`)
+    fn set_stream_slot(&mut self, i: usize, s: usize) {
+        wr!(self.be(i), s as u32, stream_slot);
+        self.beside_let_go[i] = None;
+    }
+
     fn close_later(&mut self, i: usize) {
         if self.busy(i) {
             if !self.reap.contains(&i) {
@@ -1545,8 +1538,6 @@ impl Engine {
             return None;
         }
         let i = (0..MAX_BACKENDS).find(|&i| !self.busy(i) && !matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING))?;
-        // closed: no copy's any more
-        self.beside_let_go[i] = None;
         let be = self.be(i);
         let rate = class.rate;
         let period = (rate * self.cfg.period_ms / 1000).max(64);
@@ -1564,7 +1555,7 @@ impl Engine {
         wr!(be, ((HOLDER_TICK_NS + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
         wr!(be, class.codec, codec);
         wr!(be, class.iec as u32, iec);
-        wr!(be, s as u32, stream_slot);
+        self.set_stream_slot(i, s);
         wr!(be, prev.map(|p| p as u32).unwrap_or(u32::MAX), prev_backend);
         let fifo = self.cfg.fifo_by_role.iter().find(|(r, _)| *r == class.role).map(|x| x.1).unwrap_or(self.cfg.fifo_frames);
         wr!(be, fifo, fifo_frames_cfg);
@@ -1694,7 +1685,7 @@ impl Engine {
         let pump = Pump::new(fb, class.iec, class.format, class.channels as usize, class.rate, class.codec);
         let i = match reuse {
             Some(i) => {
-                wr!(self.be(i), s as u32, stream_slot);
+                self.set_stream_slot(i, s);
                 wr!(self.be(i), u32::MAX, prev_backend);
                 self.post(i, op::ASSIGN);
                 if self.cfg.verbose {

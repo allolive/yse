@@ -14,7 +14,8 @@
  *                   [--linger-ms N] [--quit-after-ms N]
  *                   [--no-pause] [--follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
- *                   [--pointer-at-pause] [--keeps]
+ *                   [--pointer-at-pause] [--keeps] [--resume-late-ms N]
+ *                   [--close-before-bye-ms N]
  *
  * --keeps: it keeps its latency across a cut, PCM or bitstream (its HELLO says
  * YSE_RFLAG_KEEPS): at a cut the core says (cut_skip) its output plays on, the
@@ -131,6 +132,9 @@ static int pointer_at_pause;
  * pointer said there does (the rig under load 12-06, the plugin's stall bound): logged
  * ("output started over at resume") */
 static int restart_at_resume;
+/* --resume-late-ms N: its output goes on N ms after the RESUME's instant (a renderer not
+ * scheduled then: its held output plays that much later than the release asked) */
+static double resume_late_ms;
 /* --paced: a cut seen, its first block not written yet: the delays read
  * till then are logged ("after the cut"), with what the write found */
 static int after_cut;
@@ -485,17 +489,21 @@ static void take(int sock)
 			uint64_t now = now_raw(), at = (uint64_t)m.t_ns;
 			if (g->paused_at > g->stop_ns)
 				at += g->paused_at - g->stop_ns;
+			at += (uint64_t)(resume_late_ms * 1e6);
 			if (at > now) {
 				struct timespec ts = { (time_t)((at - now) / 1000000000ull), (long)((at - now) % 1000000000ull) };
 				nanosleep(&ts, NULL);
 			}
 		}
-		if (g->out && on != g->paused)
-			err = snd_pcm_pause(g->out, on);
+		/* (its pause instant read before the call: read after it, a call preempted for 6.3 ms
+		 * on a loaded rig said its output stopped that much later than it did, and the resume
+		 * went on that much late) */
 		if (on) {
 			g->paused_at = now_raw();
 			g->stop_ns = (uint64_t)m.t_ns;
 		}
+		if (g->out && on != g->paused)
+			err = snd_pcm_pause(g->out, on);
 		g->paused = on;
 		LOG("%s at %llu (t %lld, shift %lld, flags %u): pause %d", on ? "paused" : "resumed", (unsigned long long)now_raw(),
 		    (long long)m.t_ns, (long long)m.shift_ns, m.flags, err);
@@ -1147,8 +1155,15 @@ static void pass(struct ring *g)
 	 * an instant it cannot name: no mapping from it, as the renderer's own */
 	if (err == 0 && d >= 0 && (unbracketed || (t2 - t1) * h->rate <= 1000000000ull)) {
 		snd_pcm_state_t s = snd_pcm_state(g->out);
-		/* the continuation after the last write is taken back before the next: not ahead of it */
-		uint64_t t = (t1 + t2) / 2 + (uint64_t)((double)(d - tail_in) * 1e9 / h->rate);
+		/* the continuation after the last write is taken back before the next: not ahead of it.
+		 * A fake card's pointer is the whole frames it consumed (floored): its delay is half a
+		 * frame long on average, its next frame due that much sooner. The engine's own device
+		 * (yse) says its delay rounded: none to take off (taken off there, the told position at
+		 * an Off's takeover sat half a frame off the grid and its rounding lost or doubled a
+		 * frame, 5 runs in 6) */
+		double half = strncmp(out_name, "yse", 3) ? 0.5 : 0.0;
+		int64_t ahead = (int64_t)(((double)(d - tail_in) - half) * 1e9 / h->rate);
+		uint64_t t = (uint64_t)((int64_t)((t1 + t2) / 2) + ahead);
 		publish(g, 1, s == SND_PCM_STATE_RUNNING, (int64_t)g->r, t);
 	}
 }
@@ -1172,7 +1187,7 @@ int main(int argc, char **argv)
 	trace_writes = getenv("YSE_STUB_TRACE") != NULL;
 	const char *sock_path = NULL, *log_path = NULL;
 	double lead_ms = 10, declared_ms = 20, offset_ms = 0;
-	long linger_ms = 0, quit_after = -1;
+	long linger_ms = 0, quit_after = -1, close_before_bye = -1;
 	int beside = 0, beside_n = 0, beside_k = 0;
 	long beside_at[8];
 	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0, offset_after = -1;
@@ -1225,11 +1240,13 @@ int main(int argc, char **argv)
 			out_float = !strcmp(v, "float");
 		}
 		else if (!strcmp(a, "--lead-ms")) lead_ms = atof(v);
+		else if (!strcmp(a, "--resume-late-ms")) resume_late_ms = atof(v);
 		else if (!strcmp(a, "--declared-ms")) declared_ms = atof(v);
 		else if (!strcmp(a, "--offset-ms")) offset_ms = atof(v);
 		else if (!strcmp(a, "--codecs")) codecs = strtoul(v, NULL, 0);
 		else if (!strcmp(a, "--bye-after-ms")) bye_after = atol(v);
 		else if (!strcmp(a, "--linger-ms")) linger_ms = atol(v);
+		else if (!strcmp(a, "--close-before-bye-ms")) close_before_bye = atol(v);
 		else if (!strcmp(a, "--quit-after-ms")) quit_after = atol(v);
 		else if (!strcmp(a, "--die-after-ms")) die_after = atol(v);
 		else if (!strcmp(a, "--freeze-after-ms")) freeze_after = atol(v);
@@ -1384,6 +1401,18 @@ int main(int argc, char **argv)
 			_exit(0);
 		}
 		if (bye_after >= 0 && (long)ms >= bye_after) {
+			/* --close-before-bye-ms N: its output closed first and its BYE N ms after (a
+			 * renderer whose player is torn down before it says goodbye, or one preempted
+			 * between the two): the output's stream goes before the renderer does */
+			if (close_before_bye >= 0) {
+				for (int s = 0; s < YSE_MAX_STREAMS; s++)
+					if (rings[s].out) {
+						snd_pcm_close(rings[s].out);
+						rings[s].out = NULL;
+					}
+				LOG("output closed at %llu", (unsigned long long)now_raw());
+				usleep((useconds_t)close_before_bye * 1000);
+			}
 			struct yse_rmsg b = { .type = YSE_RMSG_BYE, .proto = proto };
 			send(sock, &b, sizeof(b), MSG_NOSIGNAL);
 			LOG("bye at %llu", (unsigned long long)now_raw());

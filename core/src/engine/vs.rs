@@ -221,9 +221,9 @@ impl Engine {
 
     /// a stream on the renderer goes to a backend: Ok once it is there, else why not yet
     #[allow(clippy::wrong_self_convention)] // a move of the stream, not a conversion
-    pub(super) fn to_backend(&mut self, s: usize, now: u64) -> Result<(), &'static str> {
+    pub(super) fn to_backend(&mut self, s: usize) -> Result<(), &'static str> {
         // its HDMI copy (engine/beside.rs): its backend and place taken over, or let go first
-        match self.beside_handover(s, now) {
+        match self.beside_handover(s) {
             Some(done) => return done,
             None if self.beside_blocks(s) => return Err("its HDMI copy still lets go of the PCM"),
             None => {}
@@ -291,13 +291,6 @@ impl Engine {
         let kept = (0..MAX_BACKENDS).find(|&k| {
             matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) && name_str(&rd!(self.be(k), pcm)) == class.pcm && self.carriers(k).is_none() && self.class_of(k) == (class.pcm.clone(), class.format, class.rate, class.channels, class.codec, class.iec as u32)
         });
-        if kept.is_some() && fault_late_takeover_ns() != 0 {
-            let went = FAULT_OUT_WENT_NS.load(Ordering::Relaxed);
-            if went == 0 || now_raw_ns() < went + fault_late_takeover_ns() {
-                return Err("fault: a late takeover");
-            }
-            log!("stream {s}: fault: the takeover {:.1} ms after the renderer's output went", (now_raw_ns() - went) as f64 / 1e6);
-        }
         let Some(i) = self.place(s) else { return Err("no backend placed") };
         self.trim_route(i);
         let be = self.be(i);
@@ -314,7 +307,6 @@ impl Engine {
         // a re-land not made yet goes with the route (a backend lands no offset)
         c.reland_want = false;
         log!("stream {s}: to backend {i} from the renderer: fed silence until it runs");
-        let _ = now;
         Ok(())
     }
 
@@ -460,11 +452,6 @@ impl Engine {
         if i >= MAX_BACKENDS || !matches!(self.hstate(i), bstate::RUNNING) || self.carriers(i).is_some() || self.busy(i) {
             return;
         }
-        if fault_late_takeover_ns() != 0 {
-            // (the fault: taken over by `to_backend`, late)
-            let _ = FAULT_OUT_WENT_NS.compare_exchange(0, now_raw_ns(), Ordering::Relaxed, Ordering::Relaxed);
-            return;
-        }
         let key = self.class_of(i);
         let mut slots = [usize::MAX; MAX_STREAMS];
         let mut n = 0;
@@ -488,7 +475,7 @@ impl Engine {
             // (appl_core_end), the carrier's pads written since the output went with it, and
             // they played before this stream's first frame (36 frames on the rig, 1 run in 3).
             // Its frames follow the output's last core frame, the pads past it cut
-            wr!(be, s as u32, stream_slot);
+            self.set_stream_slot(i, s);
             wr!(be, u32::MAX, prev_backend);
             self.slot(s).backend.store(i as u32, Ordering::Release);
             self.route_switched = true;
@@ -616,9 +603,6 @@ impl Engine {
             seq_write(unsafe { &(*be).cseq }, || wr!(be, 1u32, write_closed));
         }
         let _ = self.slot(k).backend.compare_exchange(i, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
-        if fault_late_takeover_ns() != 0 {
-            let _ = FAULT_OUT_WENT_NS.compare_exchange(0, now_raw_ns(), Ordering::Relaxed, Ordering::Relaxed);
-        }
         log!("stream {k}: the renderer's output lets go of backend {i}, its renderer gone: {why}");
     }
 
@@ -1204,7 +1188,7 @@ impl Engine {
             }
             Ok(())
         } else if off {
-            self.to_backend(s, now)
+            self.to_backend(s)
         } else {
             Ok(())
         }

@@ -189,20 +189,19 @@ fn on_the_renderer_route_the_delay_is_exact() {
     assert!(e.skipped_unplayed <= 1, "{}", e.skipped_unplayed);
 }
 
-/// An Off whose takeover of the renderer's output backend comes late (YSE_CORE_FAULT=
-/// late-takeover:3: the player's stream posts its ASSIGN 3 ms after the output went), as the
-/// rig under load met (12-07: the output let go, its STREAM_GONE, then the ASSIGN; "a switch
-/// left a hole: [(192148, 84)]"). The output's DMA plays on meanwhile and the holder pads it as
-/// it runs low; those pads are no frame of the renderer's: the player's stream follows the
-/// renderer's last frame, the pads not yet played cut, nothing skipped. Taken for the end of
-/// what was committed (the ASSIGN's), they played before its first frame, which the told
-/// timeline had placed after them: the content skipped as many frames as the pads
+/// An Off whose takeover of the renderer's output backend comes late: the renderer's output
+/// closed 6 ms before its BYE (the stub's --close-before-bye-ms), so the output's stream lets go
+/// of its backend and the player's stream posts its ASSIGN only at the BYE, as the rig under
+/// load met (12-07: the output let go, its STREAM_GONE, then the ASSIGN; "a switch left a hole:
+/// [(192148, 84)]"). The output's DMA plays on meanwhile and the holder pads it as it runs low;
+/// those pads are no frame of the renderer's: the player's stream follows the renderer's last
+/// frame, the pads not yet played cut, nothing skipped. Taken for the end of what was committed
+/// (the ASSIGN's), they played before its first frame, which the told timeline had placed after
+/// them: the content skipped as many frames as the pads
 #[test]
 fn a_late_takeover_at_an_off_skips_no_content() {
     let Some(mut rig) = Rig::new("render_late_takeover", &fakes(), CORE).rt() else { return };
-    rig.reap_core();
-    rig.start_core_env(&[("YSE_CORE_FAULT", "late-takeover:3")]);
-    let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "1500"]);
+    let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "1500", "--close-before-bye-ms", "6"]);
     let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "4"]].concat());
     std::thread::sleep(Duration::from_millis(1000));
     rig.go("r");
@@ -214,9 +213,11 @@ fn a_late_takeover_at_an_off_skips_no_content() {
     rig.stop();
     let played = Played::new(&rig.output());
     let (lost, dup, at) = holes(&played);
-    let fault: Vec<&str> = rig_core.lines().filter(|l| l.contains("fault: the takeover")).collect();
-    eprintln!("late takeover: {fault:?}; content lost {lost} in {at:?}, played twice {dup}");
-    assert!(!fault.is_empty(), "{rig_core}");
+    let holder = rig.read("holder.log");
+    let pads: Vec<&str> = holder.lines().filter(|l| l.contains("pad frames past the last core frame cut at the assign")).collect();
+    eprintln!("late takeover: {pads:?}; content lost {lost} in {at:?}, played twice {dup}");
+    // the output's DMA padded past its last frame before the player's stream took it over
+    assert!(!pads.is_empty(), "{holder}");
     assert!(rig_core.contains("from the renderer: its next frame plays"), "{rig_core}");
     assert_eq!(dup, 0, "no content plays twice");
     // nothing skipped at the splice or the takeover (as the test below)

@@ -430,9 +430,10 @@ fn a_renderer_mapping_the_same_frame_later_and_later_is_no_measurement() {
 /// against where a frame written now plays, both at the one instant the told delay is for and
 /// unrounded. Read a little later, or each rounded, a first frame on the instant to a fraction
 /// of a frame was said 1 frame (0.02 ms) too late, a DEFECT, 1 run in about 23 under a full
-/// suite's load, the frame measured on time. Here the placement is preempted 200 us right after
-/// it reads the told delay (`YSE_PLUGIN_FAULT=spot-preempt:200`): no DEFECT, the first frame on
-/// the instant answered (before: "the first frame came 0.19 ms too late" every run)
+/// suite's load, the frame measured on time. Here every instant the plugin reads comes 200 us
+/// before it goes on (test/late_shim.c `YSE_LATE_PLUGIN_CLOCK_US`), as a player preempted right
+/// after it read the told delay: no DEFECT, the first frame on the instant answered (two reads,
+/// the told delay's and the placement's: "the first frame came 0.19 ms too late" every run)
 #[test]
 fn a_timed_start_preempted_while_placed_is_said_as_it_plays() {
     let tag = "spot_preempt";
@@ -442,7 +443,8 @@ fn a_timed_start_preempted_while_placed_is_said_as_it_plays() {
     let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1"]);
     wait_for(&rig, "core.log", "renderer attached", 5);
     let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", "5"];
-    let (out, log) = rig.client_env("c", &args, &[("YSE_PLUGIN_FAULT", "spot-preempt:200")]);
+    let shim = build_dir().join("late_shim.so").display().to_string();
+    let (out, log) = rig.client_env("c", &args, &[("LD_PRELOAD", shim.as_str()), ("YSE_LATE_PLUGIN_CLOCK_US", "200")]);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let text = rig.read("c.client");
     let _ = stub.kill();

@@ -1101,18 +1101,37 @@ mod tests {
         assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{s:?}");
     }
 
+    /// 9600 PCM frames of 8 bytes, each frame's index in its first word (and its complement)
+    fn tagged_frames() -> Vec<u8> {
+        (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect()
+    }
 
-    /// what a timed start at a content start whose cut drops H puts out, PCM: the plugin's
-    /// latches (the cut, at a prepare's first write the page's LAND, the SPOT at the content
-    /// start), the frames written after them; (latches done, rd, dropped, inserted, out)
-    fn spot_in_drop_pcm(first: u32, land: Option<i64>, spot_at_start: bool) -> (u32, u32, u64, u64, u64, MemOut, u64, u64) {
+    /// What `spot_in_drop_pcm` put out
+    struct SpotInDrop {
+        /// latches applied, and the last one latched
+        done: u32,
+        seq: u32,
+        /// what the pump read, and what the player wrote
+        rd: u64,
+        wpos: u64,
+        dropped: u64,
+        inserted: u64,
+        out: MemOut,
+        /// what was out before the cut's content: the frames before a FLUSH
+        before: u64,
+    }
+
+    /// A timed start at a content start whose cut drops H, PCM: the plugin's latches (the cut
+    /// dropping 300; at a prepare's first write the page's LAND, `land` its insertion; the SPOT
+    /// with 1696 of carrier, at the content start or at wpos 0), then the content after them
+    fn spot_in_drop_pcm(first: u32, land: Option<i64>, spot_at_start: bool) -> SpotInDrop {
         let fb = 8;
         let mut inp = MemIn::new(fb);
         inp.add_latch(latch::GEN, 1, 0, 0, 0);
         let mut out = MemOut::new(fb);
         let mut p = Pump::new(fb, false, fmt::S32_LE, 2, 48000, codec::STEREO_PCM);
         run(&mut p, &inp, &mut out, 1 << 30);
-        let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
+        let data = tagged_frames();
         let (at, g) = if first == latch::FLUSH {
             inp.push(&data[..4800 * fb]);
             run(&mut p, &inp, &mut out, 1 << 30);
@@ -1131,7 +1150,7 @@ mod tests {
         for _ in 0..3 {
             run(&mut p, &inp, &mut out, 1 << 30);
         }
-        (p.latch_done, inp.latch_seq(), p.rd, inp.wpos(), p.stats.dropped_frames, out, p.stats.inserted_frames, before)
+        SpotInDrop { done: p.latch_done, seq: inp.latch_seq(), rd: p.rd, wpos: inp.wpos(), dropped: p.stats.dropped_frames, inserted: p.stats.inserted_frames, out, before }
     }
 
     /// A timed start's SPOT applied inside the drop of its cut's negative H, with or without
@@ -1142,24 +1161,24 @@ mod tests {
     /// taken for 1001 ms ... latches 2/4" (12-10), 183 stalls in a soak (12-09), Kodi's EPIPE
     #[test]
     fn a_timed_start_inside_its_cuts_drop_takes_the_frames() {
+        let fb = 8;
+        let data = tagged_frames();
         for first in [latch::GEN, latch::FLUSH] {
             let lands: &[Option<i64>] = if first == latch::GEN { &[None, Some(0), Some(-100), Some(100)] } else { &[None] };
             for &land in lands {
                 for spot_at_start in [true, false] {
                     let case = format!("cut {first}, LAND {land:?}, SPOT at the start {spot_at_start}");
-                    let (done, seq, rd, wpos, dropped, out, inserted, before) = spot_in_drop_pcm(first, land, spot_at_start);
-                    assert_eq!(done, seq, "{case}: every latch applied");
-                    assert_eq!(rd, wpos, "{case}: everything written taken");
+                    let r = spot_in_drop_pcm(first, land, spot_at_start);
+                    assert_eq!(r.done, r.seq, "{case}: every latch applied");
+                    assert_eq!(r.rd, r.wpos, "{case}: everything written taken");
                     let li = land.unwrap_or(0);
                     let want_dropped = 300 + (-li).max(0) as u64;
                     let want_pad = 1696 + li.max(0) as u64;
-                    assert_eq!(dropped, want_dropped, "{case}: the drops added, once each");
-                    assert_eq!(inserted, want_pad, "{case}: the pads, once each");
+                    assert_eq!(r.dropped, want_dropped, "{case}: the drops added, once each");
+                    assert_eq!(r.inserted, want_pad, "{case}: the pads, once each");
                     let at = if first == latch::FLUSH { 4800usize } else { 0 };
-                    let fb = 8;
-                    let tail = &out.bytes[before as usize * fb..];
+                    let tail = &r.out.bytes[r.before as usize * fb..];
                     assert!(tail[..want_pad as usize * fb].iter().all(|&x| x == 0), "{case}: the pads first");
-                    let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
                     assert_eq!(&tail[want_pad as usize * fb..], &data[(at + want_dropped as usize) * fb..], "{case}: then the frames after the drop, in order");
                 }
             }
@@ -1172,32 +1191,30 @@ mod tests {
     #[test]
     fn a_timed_start_inside_its_cuts_drop_takes_a_bitstream_whole() {
         for land in [false, true] {
-            {
-                let case = format!("LAND {land}");
-                let fb = 4;
-                let mut inp = MemIn::new(fb);
-                inp.add_latch(latch::GEN, 1, 0, 0, 0);
-                let mut out = MemOut::new(fb);
-                let mut p = Pump::new(fb, true, fmt::S16_LE, 2, 48000, codec::DOLBY_DIGITAL);
-                run(&mut p, &inp, &mut out, 1 << 30);
-                inp.add_latch(latch::GEN, 2, 0, -2000, -2000);
-                if land {
-                    inp.add_latch_keep(latch::LAND, 2, 0, -2000, 0, true);
-                }
-                // a prepare's content start: wpos 0
-                inp.add_latch(latch::SPOT, 2, 0, -2000, 1536);
-                for k in 0..6 {
-                    inp.push(&burst(iec::T_AC3, 1536, fb, 1792, k));
-                }
-                for _ in 0..3 {
-                    run(&mut p, &inp, &mut out, 1 << 30);
-                }
-                assert_eq!(p.latch_done, inp.latch_seq(), "{case}: every latch applied");
-                assert_eq!(p.rd, 6 * 1536, "{case}: everything written taken");
-                assert_eq!(p.stats.dropped_frames, 3072, "{case}: two whole bursts");
-                let s = iec::check_structure(&out.bytes, fb, 3);
-                assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{case}: {s:?}");
+            let case = format!("LAND {land}");
+            let fb = 4;
+            let mut inp = MemIn::new(fb);
+            inp.add_latch(latch::GEN, 1, 0, 0, 0);
+            let mut out = MemOut::new(fb);
+            let mut p = Pump::new(fb, true, fmt::S16_LE, 2, 48000, codec::DOLBY_DIGITAL);
+            run(&mut p, &inp, &mut out, 1 << 30);
+            inp.add_latch(latch::GEN, 2, 0, -2000, -2000);
+            if land {
+                inp.add_latch_keep(latch::LAND, 2, 0, -2000, 0, true);
             }
+            // a prepare's content start: wpos 0
+            inp.add_latch(latch::SPOT, 2, 0, -2000, 1536);
+            for k in 0..6 {
+                inp.push(&burst(iec::T_AC3, 1536, fb, 1792, k));
+            }
+            for _ in 0..3 {
+                run(&mut p, &inp, &mut out, 1 << 30);
+            }
+            assert_eq!(p.latch_done, inp.latch_seq(), "{case}: every latch applied");
+            assert_eq!(p.rd, 6 * 1536, "{case}: everything written taken");
+            assert_eq!(p.stats.dropped_frames, 3072, "{case}: two whole bursts");
+            let s = iec::check_structure(&out.bytes, fb, 3);
+            assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{case}: {s:?}");
         }
     }
 

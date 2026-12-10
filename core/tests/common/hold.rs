@@ -202,6 +202,23 @@ pub fn time_errors(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> (
 /// As [`time_errors`], against the H in effect at each sample (frames, `h(t1)`): a landing
 /// with δ_prev tells each frame H earlier than it is heard
 pub fn time_errors_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> (usize, f64, f64) {
+    let v = time_error_samples(p, log, keep, h);
+    let mut a: Vec<f64> = v.iter().map(|x| x.abs()).collect();
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let p99 = a.get((a.len() * 99 / 100).min(a.len().saturating_sub(1))).copied().unwrap_or(0.0);
+    (v.len(), p99, a.last().copied().unwrap_or(0.0))
+}
+
+/// The mean of [`time_errors`]' errors (frames, signed: positive told late): what each sample's
+/// quantisations (the told delay's whole frame, the call's window, the outputs' pointers) leave
+/// is spread around it, a bias moves it. Over the ~90 samples of a few seconds it is known to
+/// a few hundredths of a frame, where the worst sample is not to half a frame
+pub fn time_error_mean(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> f64 {
+    let v = time_error_samples(p, log, keep, |_| 0.0);
+    v.iter().sum::<f64>() / v.len().max(1) as f64
+}
+
+fn time_error_samples(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> Vec<f64> {
     let mut v = Vec::new();
     for s in &log.samples {
         if !keep(s.t1) {
@@ -220,9 +237,6 @@ pub fn time_errors_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h:
         }
         v.push(err);
     }
-    let mut a: Vec<f64> = v.iter().map(|x| x.abs()).collect();
-    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
-    let p99 = a.get((a.len() * 99 / 100).min(a.len().saturating_sub(1))).copied().unwrap_or(0.0);
-    (v.len(), p99, a.last().copied().unwrap_or(0.0))
+    v
 }
 

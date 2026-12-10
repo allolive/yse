@@ -7,7 +7,7 @@
 //! Sound off. Both fakes run on one clock (30 ppm off the player's: no clock trim on the rig,
 //! and the HDMI's drift is the trim's on the box), so what is measured is the placement.
 mod common;
-use common::hold::{time_errors, time_errors_h};
+use common::hold::{time_error_mean, time_errors, time_errors_h};
 use common::*;
 use std::time::{Duration, Instant};
 
@@ -246,9 +246,22 @@ fn with_a_picture_delta_each_output_lands_its_own() {
 /// either output
 #[test]
 fn a_seek_and_a_pause_keep_the_hdmi_on_its_instant() {
-    let Some(mut rig) = Rig::new("beside_seek_pause", &fakes(), CORE).rt() else { return };
+    seek_and_pause("beside_seek_pause", &[]);
+}
+
+/// The same with the renderer going on 6 ms after the instant the release asked (not scheduled
+/// then, as a loaded box's renderer): the told delay steps by it with the renderer's first
+/// mapping after the release, and the HDMI copy, placed before that from the timeline before
+/// the step, is placed again on it before its first frame plays
+#[test]
+fn a_renderer_resuming_late_keeps_the_hdmi_on_its_instant() {
+    seek_and_pause("beside_resume_late", &["--resume-late-ms", "6"]);
+}
+
+fn seek_and_pause(name: &str, extra: &[&str]) {
+    let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
     let page = rig.page.display().to_string();
-    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    let mut stub = rig.stub_spawn("r", &[&["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"], extra].concat());
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let (out, log) = rig.client("c", &[PCM, &["--seconds", "6", "--page", &page, "--script", "1.5:flush,3.5:stop:500"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
@@ -278,6 +291,15 @@ fn a_seek_and_a_pause_keep_the_hdmi_on_its_instant() {
     assert!(fn_ >= 10 && fmax < HDMI_EXACT_FRAMES, "after the seek: {fn_} {fmax}");
     assert!(sn >= 10 && smax < HDMI_EXACT_FRAMES, "after the pause: {sn} {smax}");
     assert!(vn >= 40 && vmax < RENDER_EXACT_FRAMES, "{vn} {vmax}");
+    // and none of it a bias but the card's own: the player counts the told delay at the nominal
+    // rate, the renderer's fake card plays 30 ppm fast, so each sample is its delay times 30 ppm
+    // long (0.32 frames at 220 ms). Beyond that the renderer route's told delay was 0.5 frames
+    // late on average (the stand-in renderer's floored pointer taken for the start of its frame),
+    // its worst sample past 1.5 frames in 3 runs of 12
+    let vmean = time_error_mean(&vs, &log, calm);
+    let told: Vec<f64> = log.samples.iter().filter(|s| calm(s.t1)).map(|s| s.delay as f64).collect();
+    let card = told.iter().sum::<f64>() / told.len().max(1) as f64 * 30e-6;
+    assert!((vmean - card).abs() < 0.2, "the renderer route's told delay biased by {vmean:.3} frames (the card's 30 ppm: {card:.3})");
 }
 
 /// a channel tag of the client's --chtags in channel `c`: the SND_CHMAP position it was written
@@ -586,4 +608,53 @@ fn off_with_hdmi_alongside_never_waits_for_a_held_backend() {
         assert!(!core.contains("Off not followed"), "{tag}: {core}");
         assert!(text.contains("write_errors 0") && !err.contains("engine took nothing"), "{tag}: the player's writes failed: {err}");
     }
+}
+
+/// Two streams, a film and GUI sounds (each a stream of its own): the film's HDMI copy lets go
+/// of its backend at an Off in a pause, and a GUI sound is given that backend while it plays
+/// out (2 s: past the second an Off may wait), short ones after it. The film waits for the
+/// backend its own copy let go only while it is its copy's: once given to the sound it is that
+/// stream's (`set_stream_slot` clears the let-go), and the film waits for the PCM as for any
+/// other stream on it. Kept, the let-go outlived its backend's next owner and the film's Off
+/// was said held by "its HDMI copy still lets go of the PCM" while the sound played. The film
+/// goes to a backend after the Off, every write of either player taken
+#[test]
+fn a_backend_its_copy_let_go_given_to_a_gui_sound_holds_the_film_no_more() {
+    let tag = "beside_gui_sounds";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn_gated("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--bye-after-ms", "3200"]);
+    rig.go("r");
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    let mut film = rig.client_spawn("c", &[PCM, &["--seconds", "6", "--seg", "1", "--page", &page, "--start-file", &start, "--script", "3.0:stop:1500"]].concat());
+    // GUI sounds, 50 ms each, 150 ms apart from just before the Off to after the resume
+    std::thread::sleep(Duration::from_millis(3100));
+    let mut sounds = Vec::new();
+    for k in 0..12u32 {
+        // (the first one long: it holds a backend it is given past the second an Off may wait)
+        let secs = if k == 0 { "2" } else { "0.05" };
+        let (out, _) = rig.client(&format!("g{k}"), &[PCM, &["--seconds", secs, "--seg", &(k + 2).to_string()]].concat());
+        sounds.push(out);
+        std::thread::sleep(Duration::from_millis(150));
+    }
+    let _ = stub.wait();
+    let ok = film.wait().unwrap().success();
+    let core = rig.read("core.log");
+    let err = rig.read("c.stderr");
+    let text = rig.read("c.client");
+    rig.stop();
+    eprintln!("{tag}: {}", core.lines().filter(|l| l.contains("HDMI") || l.contains("to backend") || l.contains("to the renderer") || l.contains("detached") || l.contains("Off not followed") || l.contains("let go") || l.contains("stream 0") && l.contains("backend")).collect::<Vec<_>>().join("\n"));
+    assert!(ok, "{tag}: {err}");
+    for (k, out) in sounds.iter().enumerate() {
+        assert!(out.status.success(), "{tag}: GUI sound {k}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+    let det = core.find("renderer detached").unwrap_or_else(|| panic!("{tag}: no Off: {core}"));
+    assert!(core[..det].contains("HDMI alongside placed"), "{tag}: the copy never played before the Off: {core}");
+    assert!(core[det..].contains("stream 0: to backend"), "{tag}: the film stayed on the renderer route after the Off: {core}");
+    assert!(core.contains("stream 1: to backend 0"), "{tag}: the sound was not given the copy's backend: {core}");
+    assert!(!core.contains("its HDMI copy still lets go of the PCM"), "{tag}: the let-go outlived the backend's next owner: {core}");
+    // (the only wait: the PCM the sound plays on, one stream on it at a time)
+    assert!(core.lines().filter(|l| l.contains("Off not followed")).all(|l| l.contains("its PCM carries another stream")), "{tag}: {core}");
+    assert!(text.contains("write_errors 0") && !err.contains("engine took nothing"), "{tag}: the film's writes failed: {err}");
 }

@@ -101,6 +101,18 @@ pub(super) struct Beside {
     scratch: Vec<u8>,
     /// the last displacement said in the log, and when (so a moving one is said, not every tick)
     said: (f64, u64),
+    /// the last placement's first frame while the HDMI has not played it: a step of the
+    /// timeline seen before then places it again (`beside_write`)
+    unheard: Option<Unheard>,
+}
+
+/// A placement's first frame not played yet: its slot in the backend's DMA, its client frame,
+/// and the fade-in left at the placement (a join's)
+#[derive(Clone, Copy)]
+struct Unheard {
+    slot: u64,
+    w: u64,
+    fade_in_left: u64,
 }
 
 /// the HDMI's displacement against its instant, ns: positive, the frame is heard later than it
@@ -244,6 +256,7 @@ impl Engine {
             trims: false,
             scratch: Vec::new(),
             said: (0.0, 0),
+            unheard: None,
         })
     }
 
@@ -470,6 +483,29 @@ impl Engine {
             // as it does by default, and the renderer is asked to follow that clock, its own
             // delay kept: `hdmi_leads`)
             let d = displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta));
+            // The timeline stepped after the copy was placed and before its first frame played
+            // (a renderer going on later than its release asked: the told delay steps with its
+            // first mapping after it, when the copy was placed already, from the timeline before
+            // the step): placed again on it. What the HDMI holds past its driver point is cut
+            // (silence and frames not heard yet: nothing heard is played again, nothing silenced
+            // in what plays) and the first frame goes where the timeline says now. Once it plays,
+            // a step is followed by the copy's speed (or the clock trim) as any displacement
+            if let Some(u) = b.unheard {
+                // (the DMA pointer now; the cut acts at the holder's next tick, as late as it
+                // may be, and keeps a millisecond past the pointer: yse_holder.c cut_dma_to)
+                let x_now = x_hw + now.saturating_sub(ns) as f64 / npf;
+                let reach = (super::HOLDER_TICK_NS + self.cfg.holder_late_ns + 1_000_000) as f64 / npf;
+                if (u.slot as f64) < x_now + reach {
+                    b.unheard = None;
+                } else if d.abs() > crate::trim::DEADBAND_S * 1e9 {
+                    log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played: placed again", -d / 1e6, u.w);
+                    b.unheard = None;
+                    let w = out.written();
+                    crate::pump::Output::commit(out, b.end, b.generation, 0, Some(w), 0);
+                    (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
+                    return;
+                }
+            }
             if b.trims {
                 self.trim.residual_measured(0.0, d, now);
             } else if !b.iec {
@@ -522,6 +558,7 @@ impl Engine {
                 self.trim.reanchor();
             }
             b.follow.reanchor();
+            b.unheard = Some(Unheard { slot: next_at + lead as u64, w, fade_in_left: b.fade_in_left });
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_next - now as f64) / 1e6);
         }
         let Some(n) = b.next else { return };
@@ -683,13 +720,14 @@ impl Engine {
     /// lets go first, `beside_blocks`). Some(Err(why)): not this tick (a latch, a cut or a
     /// landing still to apply; the copy read between two frames, brought to a whole one first
     /// at the resampler's most speed). Some(Ok(())): handed over
-    pub(super) fn beside_handover(&mut self, s: usize, now: u64) -> Option<Result<(), &'static str>> {
+    pub(super) fn beside_handover(&mut self, s: usize) -> Option<Result<(), &'static str>> {
         let mut b = self.streams.get_mut(&s)?.beside.take()?;
-        let back = |e: &mut Engine, b: Beside| {
+        // the copy kept for a later tick, and why
+        let back = |e: &mut Engine, b: Beside, why: &'static str| {
             if let Some(c) = e.streams.get_mut(&s) {
                 c.beside = Some(b);
             }
-            Some(Err("its HDMI copy hands over at its next whole frame"))
+            Some(Err(why))
         };
         let (Some(i), true, Some(n)) = (b.be, b.opened, b.next) else {
             self.beside_leave(s, b);
@@ -714,24 +752,24 @@ impl Engine {
         if b.cut_owed || b.stop_at.is_some() || pump.skip_to.is_some() || pump.pending_fill.is_some() || inp.latch_seq() != pump.latch_done
             || rd!(be, cut_seq) != unsafe { (*be).cut_done.load(Ordering::Acquire) }
         {
-            return back(self, b);
+            return back(self, b, "its HDMI copy waits for a latch, a cut or a landing to apply");
         }
         // (a join's fade-in finishes on the copy: the direct route writes the stream as it is)
         if b.fade_in_left > 0 {
-            return back(self, b);
+            return back(self, b, "its HDMI copy finishes its fade-in first");
         }
         if b.frac != 0.0 {
             if !b.align {
                 log!("stream {s}: Virtual Sound Off: the HDMI copy brought to a whole frame before the handover");
             }
             b.align = true;
-            return back(self, b);
+            return back(self, b, "its HDMI copy is brought to a whole frame first");
         }
         let rd = pump.rd;
         if n > rd || b.end < rd {
-            return back(self, b);
+            return back(self, b, "its HDMI copy is not at the frames the pump took");
         }
-        let Some(mut out) = b.out.take() else { return back(self, b) };
+        let Some(mut out) = b.out.take() else { return back(self, b, "its HDMI copy has no output") };
         // the client frames the pump took and the copy has not played yet: after its last
         let fade_len = (b.rate as u64 * FADE_NS).div_ceil(1_000_000_000);
         let mut at = n;
@@ -774,7 +812,7 @@ impl Engine {
         c.reland_want = false;
         let ro = c.rout.take();
         let id = c.id;
-        wr!(be, s as u32, stream_slot);
+        self.set_stream_slot(i, s);
         wr!(be, u32::MAX, prev_backend);
         self.slot(s).backend.store(i as u32, Ordering::Release);
         self.route_switched = true;
@@ -789,7 +827,6 @@ impl Engine {
             r.send_gone(s as u32, id);
         }
         self.slot(s).core_tl.store(0, Ordering::Release);
-        let _ = now;
         log!(
             "stream {s}: to backend {i} from the renderer: its HDMI copy's backend and place taken over at client frame {rd} ({} frames of the copy's written first{}), hide_shift {was} -> {shift}: the told delay kept",
             rd - n,
@@ -806,7 +843,8 @@ impl Engine {
             self.beside_leave(s, b);
         }
         // only a backend this stream's own copy let go (by its slot and id: a new stream in
-        // the same slot waits for no copy of its predecessor), until that backend is closed
+        // the same slot waits for no copy of its predecessor), until that backend is closed or
+        // given to another stream (`set_stream_slot` clears it)
         let Some(id) = self.streams.get(&s).map(|c| c.id) else { return false };
         let mut waits = false;
         for k in 0..MAX_BACKENDS {

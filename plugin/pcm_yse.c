@@ -449,21 +449,6 @@ static int64_t told_frames_now(struct yse *y)
 	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
 }
 
-/* YSE_PLUGIN_FAULT=spot-preempt:US (tests): the timed start's placement preempted US
- * microseconds right after it read the told delay, as a loaded box preempts the player */
-static uint64_t fault_spot_preempt_us(void)
-{
-	static int done;
-	static uint64_t us;
-	if (!done) {
-		const char *v = getenv("YSE_PLUGIN_FAULT");
-		if (v && !strncmp(v, "spot-preempt:", 13))
-			us = strtoull(v + 13, NULL, 10);
-		done = 1;
-	}
-	return us;
-}
-
 /* the told delay unrounded, and in *at the instant it is told for */
 static double told_exact(struct yse *y, uint64_t *at)
 {
@@ -910,8 +895,6 @@ static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channe
 		 * (0.02 ms; the rig under a full suite's load, the frame measured on time) */
 		uint64_t now;
 		double told = told_exact(y, &now);
-		if (fault_spot_preempt_us())
-			usleep((useconds_t)fault_spot_preempt_us());
 		double want = ((double)spot_at - (double)now) * (double)st->rate / 1e9;
 		int64_t n = rnd(want - told);
 		/* at the content start it is for (w: 0 after a prepare, the flush mark's

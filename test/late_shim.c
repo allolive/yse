@@ -14,6 +14,10 @@
  *                       only among its first that many polls
  *   YSE_LATE_DISK_FLUSH_US  fflush of a file on a disk (not tmpfs), in the
  *                       test client only (the player and the plugin in it)
+ *   YSE_LATE_PLUGIN_CLOCK_US  every CLOCK_MONOTONIC_RAW read the plugin
+ *                       (pcm_yse) makes, after it is read: the player
+ *                       preempted between the instant it read and what it
+ *                       does with it
  */
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
@@ -77,6 +81,24 @@ snd_pcm_sframes_t snd_pcm_writei(snd_pcm_t *p, const void *buf, snd_pcm_uframes_
 		real = dlsym(RTLD_NEXT, "snd_pcm_writei");
 	late("YSE_LATE_WRITE_US");
 	return real(p, buf, n);
+}
+
+/* YSE_LATE_PLUGIN_CLOCK_US: a CLOCK_MONOTONIC_RAW read the plugin makes (its
+ * caller in libasound_module_pcm_yse.so) returns that much after the instant
+ * it gives: whatever the plugin works out from that instant and another read
+ * after it (a told delay and the instant a placement is for) is that far apart */
+int clock_gettime(clockid_t clk, struct timespec *ts)
+{
+	static int (*real)(clockid_t, struct timespec *);
+	if (!real)
+		real = dlsym(RTLD_NEXT, "clock_gettime");
+	int r = real(clk, ts);
+	if (clk == CLOCK_MONOTONIC_RAW && getenv("YSE_LATE_PLUGIN_CLOCK_US")) {
+		Dl_info i;
+		if (dladdr(__builtin_return_address(0), &i) && i.dli_fname && strstr(i.dli_fname, "pcm_yse"))
+			late("YSE_LATE_PLUGIN_CLOCK_US");
+	}
+	return r;
 }
 
 /* YSE_LATE_TICK_US, YSE_LATE_TICK_EVERY: every EVERY-th absolute sleep of
