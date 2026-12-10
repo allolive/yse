@@ -63,6 +63,12 @@ pub struct Stats {
     pub floor_frames: u64,
 }
 
+/// A latch that marks a position and cuts nothing: it applies once rd is at its wpos, never
+/// stops a bitstream unit short, and composes with a drop running (LAND, SPOT)
+fn positional(kind: u32) -> bool {
+    kind == latch::LAND || kind == latch::SPOT
+}
+
 pub struct Pump {
     /// a SPOT latch (the timed start's carrier ahead of the first frame) applied with no pad:
     /// a renderer route's hold places the first frame on its promise itself (engine/vs.rs)
@@ -230,6 +236,14 @@ impl Pump {
         }
     }
 
+    /// `d` more client frames dropped from rd on, after any drop still running: drops compose,
+    /// so a latch applied while one runs moves the content exactly as it would at its end
+    pub(crate) fn drop_more(&mut self, d: u64) {
+        let to = self.skip_to.unwrap_or(self.rd) + d;
+        self.skip_to = Some(to);
+        self.c_e = to;
+    }
+
     /// the second half of a GEN or FLUSH latch: `fill` real frames (told, not
     /// hidden) that bring the frames ahead of the boundary up to the floor,
     /// then the latch's own insertion (hidden), then the latch is done
@@ -244,9 +258,7 @@ impl Pump {
             self.pad(l.insert as u64, out);
             self.stats.inserted_frames += l.insert as u64;
         } else if l.insert < 0 {
-            let d = (-l.insert) as u64;
-            self.skip_to = Some(self.rd + d);
-            self.c_e = self.rd + d;
+            self.drop_more((-l.insert) as u64);
         }
         self.latch_done = seq;
         self.latch_applied = seq;
@@ -303,27 +315,26 @@ impl Pump {
             // waits for the frames written before it, unless a prepare followed:
             // the plugin zeroes wpos before a GEN latch, so they never come
             latch::FLUSH | latch::DROP if current && wpos < l.wpos && !Self::gen_follows(inp, seq) => return None,
-            // a LAND whose frames a later cut takes does not wait for them
-            latch::LAND if current && self.rd < l.wpos && !cut_after => return None,
+            // a position latch (LAND, SPOT) applies once rd is at its wpos; not one whose
+            // frames a later cut takes
+            k if positional(k) && current && self.rd < l.wpos && !cut_after => return None,
             _ => {}
         }
-        // a drop still running: the next latch waits for it, unless that
-        // latch or one after it cuts what the drop waits for. Not a SPOT: the
-        // plugin latches it at wpos 0, which bounds the drop at rd, so waiting
-        // for the drop waited for ever; its carrier goes ahead of the first
-        // frame heard, which the drop's frames never are (on the box 12-09, a
-        // cut's negative H then a timed start on a backend: nothing taken for
-        // 2.2 s, the plugin's stall bound, Kodi's EPIPE, 183 times in a soak)
+        // No latch waits for a drop still running: a position latch's own move composes with
+        // it (`drop_more`: its drop added to the one running, its pad written ahead of the
+        // frames after the drop, which the dropped ones never are), as when applied at the
+        // drop's end; a cut ends it. Latches waiting for drops deadlocked whenever a latch
+        // behind them bounded the drop short of its end: on the box (12-09, 12-10) a cut's
+        // negative H, then the timed start's SPOT, or the page's LAND and the SPOT: nothing
+        // taken, the plugin's stall bound, Kodi's EPIPE (183 times in a soak)
         let cuts = matches!(l.kind, latch::FLUSH | latch::DROP) || cut_after;
-        if self.skip_to.is_some() && current && !cuts && l.kind != latch::SPOT {
-            return None;
-        }
         if cuts && current {
             self.skip_to = None;
         }
-        // a LAND a cut follows moves nothing: the cut's own landing (FLUSH,
-        // GEN) puts the whole H in again
-        if l.kind == latch::LAND && cut_after {
+        // a position latch a cut follows moves nothing: the cut's own landing (FLUSH, GEN)
+        // puts the whole H in again, and a timed start's carrier ahead of content the cut
+        // takes is no one's
+        if positional(l.kind) && cut_after {
             self.latch_done = seq;
             self.latch_applied = seq;
             out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
@@ -399,9 +410,7 @@ impl Pump {
                 self.pad(insert as u64, out);
                 self.stats.inserted_frames += insert as u64;
             } else if insert < 0 {
-                let d = (-insert) as u64;
-                self.skip_to = Some(self.rd + d);
-                self.c_e = self.rd + d;
+                self.drop_more((-insert) as u64);
             }
         }
         self.latch_done = seq;
@@ -433,35 +442,22 @@ impl Pump {
                 }
             }
             // never past an unapplied latch of this generation. A bitstream's
-            // unit that a LAND latch falls inside (the player's write was cut
-            // in two: the plugin latches at its wpos) is taken whole: a LAND
-            // cuts nothing and applies once rd is at or past it, and a unit
+            // unit that a position latch (LAND, SPOT) falls inside (the player's
+            // write was cut in two: the plugin latches at its wpos) is taken whole:
+            // it cuts nothing and applies once rd is at or past it, and a unit
             // never goes in part, so stopping inside it would wait for ever
-            // (on the box: TrueHD after a seek, Kodi's writes timed out)
-            // A LAND inside a drop still running bounds nothing short of the
-            // drop's end: it waits for the drop (try_latch), and the drop takes
-            // the frames it falls among, which never play. Bounded at its own
-            // boundary the drop never ended and the LAND never applied (on the
-            // box: a film start's GEN dropping H, Kodi's clock start moving the
-            // page's generation before the first write: no frame ever read)
+            // (on the box: TrueHD after a seek, Kodi's writes timed out). A drop
+            // running goes as far as the latch and on after it (`drop_more`)
             let mut limit = wpos;
             let mut hard = wpos;
             let ls = inp.latch_seq();
             let mut s = self.latch_done.wrapping_add(1);
             while (ls.wrapping_sub(s) as i32) >= 0 {
                 let l = inp.latch(s);
-                // nor a SPOT: the plugin latches it at wpos 0, the carrier ahead of the first
-                // frame heard, which a drop's frames never are; bounded at its wpos, a drop with
-                // a latch waiting for it in front (a LAND) never ended (on the box 12-10: "nothing
-                // taken ... latches 2/4", a film's GEN dropping H, the page's LAND, the SPOT)
-                let bound = match self.skip_to {
-                    Some(to) if l.kind == latch::LAND || l.kind == latch::SPOT => l.wpos.max(to),
-                    _ => l.wpos,
-                };
-                if l.generation == self.generation && bound < limit {
-                    limit = bound;
+                if l.generation == self.generation && l.wpos < limit {
+                    limit = l.wpos;
                 }
-                if l.generation == self.generation && l.kind != latch::LAND && l.wpos < hard {
+                if l.generation == self.generation && !positional(l.kind) && l.wpos < hard {
                     hard = l.wpos;
                 }
                 if l.kind == latch::GEN {
@@ -1047,79 +1043,6 @@ mod tests {
     /// waited for the drop: rd stayed 0 with the ring full, Kodi's write never
     /// returned and every later film was silent. The drop runs through the
     /// LAND's boundary, then the LAND applies.
-    /// A timed start's SPOT (the plugin latches it at wpos 0) after a cut whose H is negative
-    /// (a drop): on the box 12-09 (soak7, Virtual Sound off, the picture's delta negative) 183
-    /// timed starts on a backend took nothing for 2.2 s, the plugin's stall bound, Kodi's EPIPE
-    #[test]
-    fn a_timed_start_after_a_dropping_cut_takes_the_frames() {
-        for first in [latch::GEN, latch::FLUSH] {
-            let fb = 8;
-            let mut inp = MemIn::new(fb);
-            inp.add_latch(latch::GEN, 1, 0, 0, 0);
-            let mut out = MemOut::new(fb);
-            let mut p = Pump::new(fb, false, fmt::S32_LE, 2, 48000, codec::STEREO_PCM);
-            run(&mut p, &inp, &mut out, 1 << 30);
-            let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
-            let at = if first == latch::FLUSH {
-                inp.push(&data[..4800 * fb]);
-                run(&mut p, &inp, &mut out, 1 << 30);
-                inp.add_latch(latch::FLUSH, 1, 4800, -300, -300);
-                4800
-            } else {
-                inp.add_latch(latch::GEN, 2, 0, -300, -300);
-                0
-            };
-            let g = if first == latch::GEN { 2 } else { 1 };
-            // the plugin's SPOT: wpos 0, its insertion the carrier ahead of the first frame
-            inp.add_latch(latch::SPOT, g, 0, -300, 1696);
-            inp.push(&data[at as usize * fb..]);
-            for _ in 0..3 {
-                run(&mut p, &inp, &mut out, 1 << 30);
-            }
-            assert_eq!(p.latch_done, inp.latch_seq(), "kind {first}: the SPOT applied");
-            assert_eq!(p.rd, inp.wpos(), "kind {first}: everything written was taken");
-            assert_eq!(p.stats.dropped_frames, 300, "kind {first}: the cut's H dropped, once");
-            assert_eq!(p.stats.inserted_frames, 1696, "kind {first}: the SPOT's carrier, once");
-            let tail = &out.bytes[out.bytes.len() - (9600 - at as usize - 300) * fb..];
-            assert_eq!(tail, &data[(at as usize + 300) * fb..], "kind {first}: the frames after the drop, in order, last");
-        }
-    }
-
-    /// The same with the page's LAND between the cut and the SPOT (the plugin's first transfer
-    /// after a prepare: the page's generation moved, a LAND at wpos 0, then the SPOT at wpos 0).
-    /// On the box (soak 12-10, 05:09:03, a film opened, its display mode changed) the LAND
-    /// waited for the drop, the drop was bounded by the SPOT at 0: "nothing taken for 1001 ms
-    /// ... latches 2/4", the plugin's stall bound, Kodi's EPIPE
-    #[test]
-    fn a_timed_start_after_a_dropping_cut_and_a_land_takes_the_frames() {
-        for land_insert in [0i64, -100, 100] {
-            let fb = 8;
-            let mut inp = MemIn::new(fb);
-            inp.add_latch(latch::GEN, 1, 0, 0, 0);
-            let mut out = MemOut::new(fb);
-            let mut p = Pump::new(fb, false, fmt::S32_LE, 2, 48000, codec::STEREO_PCM);
-            run(&mut p, &inp, &mut out, 1 << 30);
-            let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
-            inp.add_latch(latch::GEN, 2, 0, -300, -300);
-            inp.add_latch_keep(latch::LAND, 2, 0, -300 + land_insert, land_insert, land_insert == 0);
-            inp.add_latch(latch::SPOT, 2, 0, -300 + land_insert, 1696);
-            inp.push(&data);
-            for _ in 0..3 {
-                run(&mut p, &inp, &mut out, 1 << 30);
-            }
-            let case = format!("LAND inserting {land_insert}");
-            assert_eq!(p.latch_done, inp.latch_seq(), "{case}: the LAND and the SPOT applied");
-            assert_eq!(p.rd, inp.wpos(), "{case}: everything written was taken");
-            let dropped = 300 + (-land_insert).max(0) as u64;
-            let padded = 1696 + land_insert.max(0) as u64;
-            assert_eq!(p.stats.dropped_frames, dropped, "{case}: the cut's H and the LAND's move dropped, once");
-            assert_eq!(p.stats.inserted_frames, padded, "{case}: the SPOT's carrier and the LAND's move, once");
-            assert_eq!(out.written(), 9600 - dropped + padded, "{case}");
-            assert!(out.bytes[..padded as usize * fb].iter().all(|&x| x == 0), "{case}: the pads first");
-            assert_eq!(&out.bytes[padded as usize * fb..], &data[dropped as usize * fb..], "{case}: then the frames after the drop, in order");
-        }
-    }
-
     #[test]
     fn a_land_inside_a_generations_drop_lets_the_drop_finish() {
         for (land_at, land_hide) in [(0u64, -460i64), (0, -500), (0, -400), (0, 100), (200, -460), (459, -300)] {
@@ -1176,6 +1099,106 @@ mod tests {
         assert_eq!(out.ahead(), -2000, "exactly H");
         let s = iec::check_structure(&out.bytes, fb, 3);
         assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{s:?}");
+    }
+
+
+    /// what a timed start at a content start whose cut drops H puts out, PCM: the plugin's
+    /// latches (the cut, at a prepare's first write the page's LAND, the SPOT at the content
+    /// start), the frames written after them; (latches done, rd, dropped, inserted, out)
+    fn spot_in_drop_pcm(first: u32, land: Option<i64>, spot_at_start: bool) -> (u32, u32, u64, u64, u64, MemOut, u64, u64) {
+        let fb = 8;
+        let mut inp = MemIn::new(fb);
+        inp.add_latch(latch::GEN, 1, 0, 0, 0);
+        let mut out = MemOut::new(fb);
+        let mut p = Pump::new(fb, false, fmt::S32_LE, 2, 48000, codec::STEREO_PCM);
+        run(&mut p, &inp, &mut out, 1 << 30);
+        let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
+        let (at, g) = if first == latch::FLUSH {
+            inp.push(&data[..4800 * fb]);
+            run(&mut p, &inp, &mut out, 1 << 30);
+            inp.add_latch(latch::FLUSH, 1, 4800, -300, -300);
+            (4800u64, 1)
+        } else {
+            inp.add_latch(latch::GEN, 2, 0, -300, -300);
+            (0, 2)
+        };
+        if let Some(li) = land {
+            inp.add_latch_keep(latch::LAND, g, at, -300 + li, li, li == 0);
+        }
+        inp.add_latch(latch::SPOT, g, if spot_at_start { at } else { 0 }, -300 + land.unwrap_or(0), 1696);
+        let before = out.written();
+        inp.push(&data[at as usize * fb..]);
+        for _ in 0..3 {
+            run(&mut p, &inp, &mut out, 1 << 30);
+        }
+        (p.latch_done, inp.latch_seq(), p.rd, inp.wpos(), p.stats.dropped_frames, out, p.stats.inserted_frames, before)
+    }
+
+    /// A timed start's SPOT applied inside the drop of its cut's negative H, with or without
+    /// the page's LAND between them (a prepare's first write), the SPOT at its content start
+    /// or at wpos 0 (the plugin before it said where): every latch applies, the drops add up
+    /// (the cut's and the LAND's), the pads go ahead of the frames after them, in order. On
+    /// the box the latches waited for the drop the SPOT bounded short of its end: "nothing
+    /// taken for 1001 ms ... latches 2/4" (12-10), 183 stalls in a soak (12-09), Kodi's EPIPE
+    #[test]
+    fn a_timed_start_inside_its_cuts_drop_takes_the_frames() {
+        for first in [latch::GEN, latch::FLUSH] {
+            let lands: &[Option<i64>] = if first == latch::GEN { &[None, Some(0), Some(-100), Some(100)] } else { &[None] };
+            for &land in lands {
+                for spot_at_start in [true, false] {
+                    let case = format!("cut {first}, LAND {land:?}, SPOT at the start {spot_at_start}");
+                    let (done, seq, rd, wpos, dropped, out, inserted, before) = spot_in_drop_pcm(first, land, spot_at_start);
+                    assert_eq!(done, seq, "{case}: every latch applied");
+                    assert_eq!(rd, wpos, "{case}: everything written taken");
+                    let li = land.unwrap_or(0);
+                    let want_dropped = 300 + (-li).max(0) as u64;
+                    let want_pad = 1696 + li.max(0) as u64;
+                    assert_eq!(dropped, want_dropped, "{case}: the drops added, once each");
+                    assert_eq!(inserted, want_pad, "{case}: the pads, once each");
+                    let at = if first == latch::FLUSH { 4800usize } else { 0 };
+                    let fb = 8;
+                    let tail = &out.bytes[before as usize * fb..];
+                    assert!(tail[..want_pad as usize * fb].iter().all(|&x| x == 0), "{case}: the pads first");
+                    let data: Vec<u8> = (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect();
+                    assert_eq!(&tail[want_pad as usize * fb..], &data[(at + want_dropped as usize) * fb..], "{case}: then the frames after the drop, in order");
+                }
+            }
+        }
+    }
+
+    /// The same on a bitstream: the drop ends inside a burst, which goes whole (the remainder a
+    /// pause run), and neither the LAND nor the SPOT stops a burst short. With the SPOT a hard
+    /// boundary at wpos 0, the drop could never take the burst it ends in whole: nothing read
+    #[test]
+    fn a_timed_start_inside_its_cuts_drop_takes_a_bitstream_whole() {
+        for land in [false, true] {
+            {
+                let case = format!("LAND {land}");
+                let fb = 4;
+                let mut inp = MemIn::new(fb);
+                inp.add_latch(latch::GEN, 1, 0, 0, 0);
+                let mut out = MemOut::new(fb);
+                let mut p = Pump::new(fb, true, fmt::S16_LE, 2, 48000, codec::DOLBY_DIGITAL);
+                run(&mut p, &inp, &mut out, 1 << 30);
+                inp.add_latch(latch::GEN, 2, 0, -2000, -2000);
+                if land {
+                    inp.add_latch_keep(latch::LAND, 2, 0, -2000, 0, true);
+                }
+                // a prepare's content start: wpos 0
+                inp.add_latch(latch::SPOT, 2, 0, -2000, 1536);
+                for k in 0..6 {
+                    inp.push(&burst(iec::T_AC3, 1536, fb, 1792, k));
+                }
+                for _ in 0..3 {
+                    run(&mut p, &inp, &mut out, 1 << 30);
+                }
+                assert_eq!(p.latch_done, inp.latch_seq(), "{case}: every latch applied");
+                assert_eq!(p.rd, 6 * 1536, "{case}: everything written taken");
+                assert_eq!(p.stats.dropped_frames, 3072, "{case}: two whole bursts");
+                let s = iec::check_structure(&out.bytes, fb, 3);
+                assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{case}: {s:?}");
+            }
+        }
     }
 
     /// a FLUSH inside a burst still bounds what is read: the frames before it

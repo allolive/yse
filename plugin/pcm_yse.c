@@ -914,8 +914,11 @@ static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channe
 			usleep((useconds_t)fault_spot_preempt_us());
 		double want = ((double)spot_at - (double)now) * (double)st->rate / 1e9;
 		int64_t n = rnd(want - told);
+		/* at the content start it is for (w: 0 after a prepare, the flush mark's
+		 * position after a flush), a position latch as a LAND is: the core applies
+		 * it there and never stops a bitstream unit short for it */
 		if (n > 0)
-			latch_push_spot(y, YSE_LATCH_SPOT, 0, n);
+			latch_push_spot(y, YSE_LATCH_SPOT, w, n);
 		if (n >= 0)
 			SNDERR("yse: timed start %u: the first frame %.2f ms after where it would go, at the instant answered (%.2f ms from now)",
 			       spot_q, (double)n * 1e3 / st->rate, want * 1e3 / st->rate);

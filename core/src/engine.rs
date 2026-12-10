@@ -3365,8 +3365,7 @@ impl Pump {
             self.write_silence(n as usize, out);
             self.stats.inserted_frames += n as u64;
         } else {
-            self.skip_to = Some(self.rd + (-n) as u64);
-            self.c_e = self.rd + (-n) as u64;
+            self.drop_more((-n) as u64);
         }
     }
 }

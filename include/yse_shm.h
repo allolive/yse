@@ -102,7 +102,8 @@ enum yse_latch_kind {
 	YSE_LATCH_LAND = 4,  /* a page generation without a flush: land H, cut nothing */
 	YSE_LATCH_SPOT = 5,  /* the timed start (kind SPOT): `insert` frames of the carrier ahead of
 			      * the generation's first client frame, so it plays at the instant the
-			      * engine answered; H unchanged, nothing cut */
+			      * engine answered; H unchanged, nothing cut. Its wpos: that first
+			      * client frame (a position latch, as LAND) */
 };
 
 enum yse_owner {
