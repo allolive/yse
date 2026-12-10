@@ -723,7 +723,8 @@ struct yse_render {
 	 * waits for that before a live re-land. See PROTO5.md for the reading rules */
 	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
 	/* Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
-	 * frames the cut moved the release on by (cut_to less the release before it), for a
+	 * frames the release moved on by since the last cut the renderer took (cut_to less the
+	 * release at that cut ack: every cut since, untaken, is in it, the record being one), for a
 	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS), PCM or bitstream; 0: the
 	 * core keeps no latency across it (the renderer starts over, its latency measured again).
 	 * Such a renderer plays silence in place of everything it held of before the cut, at the

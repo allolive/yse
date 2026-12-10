@@ -728,8 +728,9 @@ pub struct Render {
     pub rate_applied_ppb: AtomicI64,
     /// proto 5: the newest re-land record (yse_shm.h), written after the record (release)
     pub reland_seq: AtomicU32,
-    /// with each cut, before cut_seq: `CUT_SKIP_SAID` | the frames it moved the release on by,
-    /// for a renderer keeping its latency across it (yse_shm.h); 0: none kept
+    /// with each cut, before cut_seq: `CUT_SKIP_SAID` | the frames the release moved on by
+    /// since the last cut the renderer took (every cut since in it), for a renderer keeping its
+    /// latency across it (yse_shm.h); 0: none kept
     pub cut_skip: AtomicU32,
     pub reland: [Reland; RELANDS],
 }
