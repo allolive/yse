@@ -35,15 +35,6 @@ use super::*;
 /// the join's and the leave's fade (render::fade_gain's shape), as long as a lip-sync cut's
 pub const FADE_NS: u64 = super::reland::FADE_NS;
 
-/// YSE_CORE_FAULT=beside-order0 (the rig): the copy's speed read by whole frames, the nearest
-/// (frames given twice or left out where the phase crosses one), as the stand-in renderer's
-/// --follow-rate does, so the content's tags stay whole and when each frame was heard is read
-/// from what the fake played. Never on the box: there the sinc reads between the frames
-fn fault_beside_order0() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "beside-order0"))
-}
-
 /// YSE_CORE_FAULT=beside-slow-place (the rig): a placement's tick outlasts the holder's next
 /// tick between its read of the DMA and its commit (two holder ticks asleep there), as a tick
 /// whose work (a resampled first write of the pipeline target) or wakeup runs past the holder's
@@ -725,7 +716,6 @@ impl Engine {
         buf.clear();
         let mut made = 0u64;
         let t = crate::resample::table();
-        let order0 = fault_beside_order0();
         while made < want {
             let (i, f) = pos;
             if i + (crate::resample::HALF as u64) >= limit.min(b.end) {
@@ -738,10 +728,6 @@ impl Engine {
                 let Some(c) = *from else { continue };
                 if f == 0.0 {
                     dst.copy_from_slice(&b.frame(i)[c * b.sb..(c + 1) * b.sb]);
-                } else if order0 {
-                    // (the rig: whole frames, the nearest, so the content's tags stay readable)
-                    let k = if f < 0.5 { i } else { i + 1 };
-                    dst.copy_from_slice(&b.frame(k)[c * b.sb..(c + 1) * b.sb]);
                 } else {
                     let first = b.first;
                     let v = t.read(i as i64, f, |k| if k < first as i64 { 0.0 } else { crate::resample::sample(&b.frame(k as u64)[c * b.sb..], b.format) });

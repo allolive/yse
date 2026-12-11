@@ -76,6 +76,11 @@ struct Run {
     dup: u64,
     /// the runs dry under the renderer's output (the fake's silence fill: began at, frames)
     dry: Vec<(f64, u64)>,
+    /// the lead every 100 ms of content (heard at, lead), when the landing's first second was
+    /// heard (t0) and its lead there (l0), ns
+    leads: Vec<(f64, f64)>,
+    t0: f64,
+    l0: f64,
 }
 
 /// The runs dry under the renderer's output, as the fake played them: (began at, frames).
@@ -142,24 +147,57 @@ fn run_holder_env(tag: &str, ppm: f64, follow: bool, fill_out: bool, env: &[(&st
     let t_end = v.last().map_or(0.0, |x| x.0);
     let dry: Vec<(f64, u64)> = dry.into_iter().filter(|d| d.0 < t_end).collect();
     eprintln!("{tag}: run dry under the output while it played {dry:?}");
-    Some(Run { slope, worst_ms, report, lost, dup, dry })
+    Some(Run { slope, worst_ms, report, lost, dup, dry, leads: v, t0, l0 })
 }
 
 /// An output 30 ppm fast and one 40 ppm slow: the renderer's rate holds the
 /// lead within the deadband from the landing on, its slope gone; the rate
 /// asked is the clock's, and what the order-zero stand-in leaves out or
-/// says twice is that rate's frames, nothing else
+/// says twice is that rate's frames, nothing else.
+///
+/// A run dry under the renderer's output (a core or holder tick later than the engine's lead:
+/// a host stall, the fake playing its silence fill) moves every later frame by its length: the
+/// lead within the deadband to it, and from it what Olivier set for a stall (2026-12-10: off by
+/// up to some 10 ms for up to 30 s is fine, as long as it gets back to exact fast and stays
+/// there): back within the deadband, the time that took reported and under 30 s, within it to
+/// the end and with no slope there; the stand-in walks the run dry out by the rate, its frames
+/// said twice or left out on top of the drift's
 #[test]
 fn the_renderers_rate_holds_a_drifting_output_on_the_picture() {
+    const ALLOWED_S: f64 = 30.0;
+    let bound = DEADBAND_MS + HEARD_EXACT_MS;
     for (tag, ppm) in [("vs_drift_fast", 30.0), ("vs_drift_slow", -40.0)] {
         let Some(r) = run(tag, ppm, true, false) else { return };
-        assert!(r.worst_ms <= DEADBAND_MS + HEARD_EXACT_MS, "{tag}: {} ms", r.worst_ms);
-        assert!(r.slope.abs() < 3.0, "{tag}: {} ppm", r.slope);
         assert!(r.report.contains("by the renderer's rate"), "{tag}: {}", r.report);
-        // the frames the rate moves over the minute, a tenth either way
+        // the frames the rate moves over the minute, a tenth either way, and a run dry's
         let frames = ppm.abs() * 1e-6 * 48000.0 * SECONDS;
+        let dried: u64 = r.dry.iter().map(|d| d.1).sum();
         let (moved, other) = if ppm > 0.0 { (r.dup, r.lost) } else { (r.lost, r.dup) };
-        assert!(moved as f64 <= frames * 1.1 + 2.0 && other <= 2, "{tag}: {} left out, {} twice (about {frames:.0})", r.lost, r.dup);
+        let settled = r.t0 + SETTLED_S * 1e9;
+        let off = |x: &(f64, f64)| (x.1 - r.l0).abs() / 1e6;
+        match r.dry.first() {
+            None => {
+                assert!(r.worst_ms <= bound, "{tag}: {} ms", r.worst_ms);
+                assert!(r.slope.abs() < 3.0, "{tag}: {} ppm", r.slope);
+                assert!(moved as f64 <= frames * 1.1 + 2.0 && other <= 2, "{tag}: {} left out, {} twice (about {frames:.0})", r.lost, r.dup);
+            }
+            Some(&(at, n)) => {
+                let before = r.leads.iter().filter(|x| x.0 > settled && x.0 < at).map(off).fold(0.0, f64::max);
+                assert!(before <= bound, "{tag}: the lead {before:.3} ms off before the run dry");
+                let after: Vec<(f64, f64)> = r.leads.iter().copied().filter(|x| x.0 >= at && x.0 > settled).collect();
+                let peak = after.iter().map(off).fold(0.0, f64::max);
+                let back_at = after.iter().rposition(|x| off(x) > bound).map_or(0, |k| k + 1);
+                let tail = &after[back_at.min(after.len())..];
+                let end = r.leads.last().map_or(at, |x| x.0);
+                assert!(tail.len() >= 20, "{tag}: not back within the deadband {:.2} s after a run dry of {n} frames ({peak:.3} ms off at worst; a longer run shows it)", (end - at) / 1e9);
+                let took = (tail[0].0 - at) / 1e9;
+                let slope = slope_ppm(tail);
+                eprintln!("{tag}: a run dry of {n} frames {:.2} s in: {peak:.3} ms off at worst, back within the deadband {took:.2} s after it ({ALLOWED_S} s allowed), within it the last {:.2} s ({} samples), slope {slope:+.2} ppm there; before it {before:.3} ms at worst", (at - r.t0) / 1e9, (end - tail[0].0) / 1e9, tail.len());
+                assert!(took < ALLOWED_S, "{tag}: back within the deadband only {took:.2} s after the run dry");
+                assert!(slope.abs() < 3.0, "{tag}: {slope} ppm after the run dry");
+                assert!(moved as f64 <= frames * 1.1 + 2.0 + dried as f64 && other <= 2, "{tag}: {} left out, {} twice (about {frames:.0}, and {dried} run dry)", r.lost, r.dup);
+            }
+        }
     }
 }
 

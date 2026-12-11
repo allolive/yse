@@ -64,6 +64,80 @@ fn holes(p: &Played) -> (u64, u64, Vec<(u32, u64)>) {
     (lost, dup, at)
 }
 
+/// Host stalls that reached the HDMI copy: silence to the bit inside the stream (content read
+/// before and after it, `Played::zero_runs`) where the run's own events make none (`quiet`: a
+/// seek's or a pause's silence, by the instant it was heard). Each: when it was heard (ns,
+/// CLOCK_MONOTONIC_RAW) and its frames. A core tick later than the lead leaves the holder padding
+/// the DMA (the box's host can stall it too): the copy goes on off its instant by the pads
+fn stalls(p: &Played, quiet: impl Fn(u64) -> bool) -> Vec<(u64, u64)> {
+    let (Some(first), Some(last)) = (p.pos.first().map(|x| x.0), p.pos.last().map(|x| x.0)) else { return Vec::new() };
+    p.zero_runs
+        .iter()
+        .filter(|&&(g, n)| g > first && g + n <= last)
+        .filter_map(|&(g, n)| p.time_of(g).map(|t| (t as u64, n)))
+        .filter(|&(t, _)| !quiet(t))
+        .collect()
+}
+
+/// The HDMI copy over a run that a host stall reached at `at` (heard then; `ahead`: the most the
+/// player's told delay is, so the samples it reaches start that much before it): what Olivier
+/// set for it (2026-12-10: off by up to some 10 ms for up to 30 s is fine, as long as it gets back
+/// to exact fast and stays there). Before it, each sample `keep` takes on its instant. From it,
+/// its content played on, nothing left out or played twice (`Played::content_steps`, but where
+/// `quiet`: a seek's own jump), and back on its instant: from the sample after the last one off
+/// it to the end, the time that took reported and under 30 s, on average centred on it there.
+/// A run that ends less than the 30 s after the stall, the copy not back yet, can only show it on
+/// its way: each half second after its worst no further off than the one before (to the reads'
+/// spread, `RENDER_EXACT_FRAMES`), the last nearer than the worst. The sinc reads the copy
+/// between its frames from the stall on: the client's ramp (`--ramp`) says where. Returns
+/// (samples before, worst before)
+fn stall_contract(hdmi: &Played, log: &ClientLog, at: u64, ahead: u64, keep: impl Fn(u64) -> bool + Copy, quiet: impl Fn(u64) -> bool, what: &str) -> (usize, f64) {
+    const ALLOWED_S: f64 = 30.0;
+    let reach = at.saturating_sub(ahead);
+    let (bn, _, bmax) = time_errors(hdmi, log, |t| keep(t) && t < reach);
+    assert!(bmax < HDMI_EXACT_FRAMES, "{what}: off its instant before the stall: {bmax:.2} frames");
+    let g_at = hdmi.zero_runs.iter().find(|z| hdmi.time_of(z.0).is_some_and(|t| t as u64 == at)).map_or(0, |z| z.0);
+    let steps: Vec<(u64, f64)> = hdmi.content_steps(g_at, u64::MAX).into_iter().filter(|&(g, _)| hdmi.time_of(g).is_none_or(|t| !quiet(t as u64))).collect();
+    assert!(steps.is_empty(), "{what}: the content stepped after the stall (global frame, frames more than read): {steps:?}");
+    let after = time_error_series(hdmi, log, |t| keep(t) && t >= reach);
+    let end = log.samples.last().map_or(0, |s| s.t1);
+    let left = (end as f64 - at as f64) / 1e9;
+    let into = (at as f64 - log.samples[0].t1 as f64) / 1e9;
+    let (t_peak, peak) = after.iter().fold((0u64, 0.0f64), |m, &(t, e)| if e.abs() > m.1.abs() { (t, e) } else { m });
+    // back: from the first sample after which none is off again (the last of the step is walked
+    // out inside the reads' own spread: the first sample inside the bound is not yet back)
+    let back_at = after.iter().rposition(|&(_, e)| e.abs() >= HDMI_EXACT_FRAMES).map_or(0, |k| k + 1);
+    let tail: Vec<f64> = after[back_at.min(after.len())..].iter().map(|&(_, e)| e).collect();
+    if tail.len() >= 20 {
+        let back = after[back_at].0;
+        let took = back.saturating_sub(reach) as f64 / 1e9;
+        let stayed = (end - back) as f64 / 1e9;
+        let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+        eprintln!("{what}: a stall reached the HDMI copy {into:.2} s into the run: {peak:+.2} frames off at worst, back on its instant {took:.2} s after it reached the samples ({ALLOWED_S} s allowed), on it the last {stayed:.2} s ({} samples, {mean:+.2} frames on average); before it {bn} samples, worst {bmax:.2}", tail.len());
+        assert!(took < ALLOWED_S, "{what}: back on its instant only {took:.2} s after the stall");
+        assert!(mean.abs() < HDMI_EXACT_FRAMES - RENDER_EXACT_FRAMES, "{what}: on its instant {mean:+.2} frames off on average after the stall");
+    } else {
+        assert!(left < ALLOWED_S, "{what}: not back on its instant {left:.2} s after the stall ({peak:+.2} frames off at worst): {after:?}");
+        let halves: Vec<f64> = after
+            .iter()
+            .filter(|x| x.0 >= t_peak)
+            .fold(Vec::<(u64, f64, usize)>::new(), |mut v, &(t, e)| {
+                match v.last_mut() {
+                    Some(w) if t < w.0 + 500_000_000 => (w.1, w.2) = (w.1 + e.abs(), w.2 + 1),
+                    _ => v.push((t, e.abs(), 1)),
+                }
+                v
+            })
+            .into_iter()
+            .map(|w| w.1 / w.2 as f64)
+            .collect();
+        eprintln!("{what}: a stall reached the HDMI copy {into:.2} s into the run, {left:.2} s before its end ({ALLOWED_S} s allowed): {peak:+.2} frames off at worst, each half second from there {halves:.2?}; before it {bn} samples, worst {bmax:.2}");
+        assert!(halves.windows(2).all(|w| w[1] <= w[0] + RENDER_EXACT_FRAMES), "{what}: further off again on its way back: {halves:.2?}");
+        assert!(halves.last().is_some_and(|&l| l < peak.abs()), "{what}: no nearer its instant by the end: {halves:.2?}");
+    }
+    (bn, bmax)
+}
+
 /// the raw instant the stub stamped `what` at in its log
 fn stub_at(rig: &Rig, tag: &str, what: &str, n: usize) -> u64 {
     let log = std::fs::read_to_string(rig.writer_file(&format!("{tag}.stub"))).unwrap_or_default();
@@ -294,8 +368,8 @@ fn a_placement_outlasting_the_holders_tick_keeps_the_hdmi_on_its_instant() {
 /// (`resample::MOST`): about the step over 0.2 %, well under the 30 s allowed, and from there
 /// it stays on its instant to the end. The step went into the speed's drift estimate as some
 /// 190 ppm the clock never had: the copy ran 15 frames past its instant and was 11 off still
-/// at the end of the run. The copy's speed by whole frames (YSE_CORE_FAULT=beside-order0), so
-/// what it played is read from the content's tags
+/// at the end of the run. The copy read between its frames (the sinc) from the stall on: the
+/// client's ramp (`--ramp`) says where each frame played was read
 #[test]
 fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     let Some(mut rig) = Rig::new("beside_stall_catch_up", &fakes(), CORE).rt() else { return };
@@ -303,21 +377,30 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     let at_file = rig.run.join("late_tick_at");
     let at_path = at_file.display().to_string();
     rig.reap_core();
-    // (its speed by whole frames: the content's tags stay whole, when each was heard read)
-    rig.start_core_env(&[("LD_PRELOAD", &shim), ("YSE_LATE_TICK_US", "15000"), ("YSE_LATE_TICK_AT_FILE", &at_path), ("YSE_CORE_FAULT", "beside-order0")]);
+    rig.start_core_env(&[("LD_PRELOAD", &shim), ("YSE_LATE_TICK_US", "15000"), ("YSE_LATE_TICK_AT_FILE", &at_path)]);
     let page = rig.page.display().to_string();
     let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    // the stall's instant: the seek (1.5 s into the client's run) and 1 s more, the copy
-    // placed again after the seek and on its instant by then
-    let raw = || {
-        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
-        // SAFETY: a valid timespec to fill
-        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
-        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    // the stall's instant: 1 s after the seek, the copy placed again after it and on its instant
+    // by then; written once the seek is seen in the player's log (an instant set from the
+    // client's spawn moved with its start: under load, rtkit's grant late, the stall came so
+    // soon after the seek that no sample was on its instant before it)
+    let watch = {
+        let (c_log, at_file) = (rig.writer_file("c.client"), at_file.clone());
+        std::thread::spawn(move || {
+            let t0 = Instant::now();
+            while t0.elapsed() < Duration::from_secs(20) {
+                let text = std::fs::read_to_string(&c_log).unwrap_or_default();
+                if let Some(at) = text.lines().find_map(|l| l.strip_prefix("# event flush ")?.split(" at ").nth(1)?.split_whitespace().next()?.parse::<u64>().ok()) {
+                    std::fs::write(&at_file, format!("{}\n", at + 1_000_000_000)).unwrap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
     };
-    std::fs::write(&at_file, format!("{}\n", raw() + 2_500_000_000)).unwrap();
-    let (out, log) = rig.client("c", &[PCM, &["--seconds", "17", "--page", &page, "--script", "1.5:flush"]].concat());
+    let (out, log) = rig.client("c", &[PCM, &["--ramp", "--seconds", "17", "--page", &page, "--script", "1.5:flush"]].concat());
+    watch.join().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
@@ -350,8 +433,12 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     assert!(moved.is_empty(), "placed again: {moved:#?}");
     let after = time_error_series(&hdmi, &log, |t| t >= reach);
     let (_, peak) = after.iter().fold((0u64, 0.0f64), |m, &(t, e)| if e.abs() > m.1.abs() { (t, e) } else { m });
-    // displaced (the stall reached the HDMI), never by more than the stall itself
-    assert!(peak.abs() >= HDMI_EXACT_FRAMES && peak.abs() <= held_us as f64 * rate / 1e6, "after the stall at most {peak:.1} frames off (held {held_us} us)");
+    // displaced (the stall reached the HDMI), never by more than the stall itself: the core's
+    // own measure of its latest tick (the shim's hold, and whatever the host added to it: a
+    // tick measured 30.3 ms late for the shim's 15 ms, the suite 12-11)
+    let late_ms = core.lines().filter_map(|l| l.split("core lateness: ").nth(1)?.split("worst ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).fold(0.0f64, f64::max);
+    let held = (held_us as f64 / 1e3).max(late_ms);
+    assert!(peak.abs() >= HDMI_EXACT_FRAMES && peak.abs() <= held * rate / 1e3, "after the stall at most {peak:.1} frames off (the tick held {held_us} us, measured {late_ms:.3} ms late)");
     // back on its instant: from the first sample after which none is off it again to the end
     // (the speed walks the last of the step out over TAU_S, so the edge of the bound is crossed
     // inside the reads' own spread: the first sample inside it is not yet "back")
@@ -368,16 +455,17 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     // walking it back out (a drift learned from the step: past its instant and slowly back)
     assert!(stayed >= 5.0 && tail.len() >= 100, "on its instant only the last {stayed:.2} s ({} samples)", tail.len());
     assert!(mean.abs() < HDMI_EXACT_FRAMES - RENDER_EXACT_FRAMES, "on its instant {mean:+.2} frames off on average");
-    // the speed by whole frames: catching a late step up leaves out the step's frames, net of
-    // any given twice (the speed's last walk inside the reads' spread may go either way by a
-    // frame; running past the instant would give the overshoot twice on top); the renderer's
-    // output untouched
-    let (lost, twice, _) = holes(&hdmi);
+    // the copy's content played on through the pads and the catch-up, read between its frames:
+    // nothing left out, nothing played twice (the step is the pads, then the speed); the
+    // renderer's output untouched
+    let pads = stalls(&hdmi, |t| t < flush + 200_000_000);
+    assert_eq!(pads.len(), 1, "the holder's pads in the copy: {pads:?}");
+    let g_at = hdmi.zero_runs.iter().find(|z| hdmi.time_of(z.0).is_some_and(|t| t as u64 == pads[0].0)).unwrap().0;
+    let steps = hdmi.content_steps(g_at, u64::MAX);
     let (_, vd, _) = holes(&vs);
-    eprintln!("stall: the copy left out {lost} frames, gave {twice} twice");
+    eprintln!("stall: {} frames of pads in the copy; the content read after them stepped {steps:?}", pads[0].1);
+    assert!(steps.is_empty(), "the copy's content stepped after the stall: {steps:?}");
     assert_eq!(vd, 0, "the renderer's output played twice");
-    let net = lost as f64 - twice as f64;
-    assert!((net - peak.abs()).abs() < HDMI_EXACT_FRAMES, "left out {lost} frames and {twice} twice for a step of {peak:.1}");
 }
 
 /// `late`: the stand-in goes on off the instant asked, late or early, and says it
@@ -395,7 +483,8 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     let page = rig.page.display().to_string();
     let mut stub = rig.stub_spawn("r", &[&["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"], extra].concat());
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    let (out, log) = rig.client("c", &[PCM, &["--seconds", "6", "--page", &page, "--script", "1.5:flush,3.5:stop:500"]].concat());
+    // (the ramp: a host stall's catch-up, read between frames, is still read where it played)
+    let (out, log) = rig.client("c", &[PCM, &["--ramp", "--seconds", "12", "--page", &page, "--script", "1.5:flush,3.5:stop:500"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
@@ -419,6 +508,14 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     let (fn_, _, fmax) = time_errors(&hdmi, &log, after_flush);
     let (sn, _, smax) = time_errors(&hdmi, &log, after_stop);
     eprintln!("seek+pause: HDMI {hn} samples max {hmax:.2} (after the seek {fn_} max {fmax:.2}, after the pause {sn} max {smax:.2}), twice {hd}; renderer {vn} samples max {vmax:.2}, twice {vd}");
+    // a host stall longer than the lead (a core tick that late: the holder pads the copy's DMA);
+    // the run's own silence (a seek's, a pause's) by the instant it is heard: written the told
+    // delay before it (the delay the sample heard nearest to it told: none is written in a
+    // pause, its resume heard between them) inside the seek's or the pause's window
+    let ns = |s: &DelaySample| s.delay * 1_000_000_000 / 48_000;
+    let quiet = |t: u64| log.samples.iter().min_by_key(|s| (s.t1 as i64 + ns(s) - t as i64).unsigned_abs()).is_some_and(|s| !calm((t as i64 - ns(s)) as u64));
+    let stall = stalls(&hdmi, quiet).first().copied();
+    let ahead = log.samples.iter().map(|s| s.delay).max().unwrap_or(0) as u64 * 1_000_000_000 / 48_000;
     assert!(core.contains("HDMI alongside placed"), "{core}");
     let said: Vec<&str> = core.lines().filter(|l| l.contains("from where the release asked, it says")).collect();
     match late {
@@ -457,8 +554,24 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
         assert!(m.contains("(the renderer's timing moved: the release placed where the renderer says its output went on)"), "placed again for a cause not known: {m}");
     }
     assert_eq!((hd, vd), (0, 0), "content played twice");
-    assert!(fn_ >= 10 && fmax < HDMI_EXACT_FRAMES, "after the seek: {fn_} {fmax}");
-    assert!(sn >= 10 && smax < HDMI_EXACT_FRAMES, "after the pause: {sn} {smax}");
+    match stall {
+        None => {
+            assert!(fn_ >= 10 && fmax < HDMI_EXACT_FRAMES, "after the seek: {fn_} {fmax}");
+            assert!(sn >= 10 && smax < HDMI_EXACT_FRAMES, "after the pause: {sn} {smax}");
+        }
+        Some((at, frames)) => {
+            // only a core tick later than its lead less a tick (the frames it wrote a tick
+            // before ran out under the DMA) leaves the holder padding: silence the copy was
+            // given for anything else is the engine's own (two placements after each resume
+            // each gave the copy a frame of silence, or left one out: 12-11)
+            let worst = |what: &str| core.lines().filter_map(|l| l.split(what).nth(1)?.split(" ms").next()?.trim().parse::<f64>().ok()).fold(0.0f64, f64::max);
+            let (late_ms, lead_ms) = (core.lines().filter_map(|l| l.split("core lateness: ").nth(1)?.split("worst ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).fold(0.0f64, f64::max), worst("lead "));
+            const CORE_TICK_MS: f64 = 1.0; // (the core's default tick, engine.rs)
+            eprintln!("seek+pause: {frames} frames of the holder's pads in the HDMI copy; the core's latest tick {late_ms:.3} ms late, its lead {lead_ms:.3} ms");
+            assert!(late_ms > lead_ms - CORE_TICK_MS, "{name}: {frames} frames of silence in the HDMI copy {:.3} s into the run with no tick later than the lead (the latest {late_ms:.3} ms, the lead {lead_ms:.3} ms)", (at as f64 - log.samples[0].t1 as f64) / 1e9);
+            stall_contract(&hdmi, &log, at, ahead, calm, quiet, name);
+        }
+    }
     assert!(vn >= 40 && vmax < RENDER_EXACT_FRAMES, "{vn} {vmax}");
     // and none of it a bias but the card's own: the player counts the told delay at the nominal
     // rate, the renderer's fake card plays 30 ppm fast, so each sample is its delay times 30 ppm
@@ -597,19 +710,16 @@ fn virtual_sound_off_takes_the_hdmi_copy_over_with_no_gap_and_no_step() {
 /// No clock trim (--no-trim; the rig has none either) and the HDMI's clock 200 ppm off the
 /// renderer's output's (its fake at 230 ppm, the renderer's at 30: the HDMI runs fast): the copy
 /// is read slower to follow it, never a frame put in or left out by a placement. It reads frame for frame until it
-/// is the trim's deadband off, then follows the clock, its drift learned. The rig reads the
-/// copy's speed by whole frames (YSE_CORE_FAULT=beside-order0) so the content's tags stay whole;
-/// on the box the sinc reads between them (resample.rs tests its accuracy)
+/// is the trim's deadband off, then follows the clock, its drift learned. The sinc reads it
+/// between its frames from there: the client's ramp (`--ramp`) says where each was read
 #[test]
 fn with_no_trim_the_copy_follows_a_drifting_clock_by_its_speed() {
     let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
     let core: Vec<&str> = [CORE, &["--no-trim"]].concat();
     let Some(mut rig) = Rig::new("beside_drift", &fakes, &core).rt() else { return };
-    rig.reap_core();
-    rig.start_core_env(&[("YSE_CORE_FAULT", "beside-order0")]);
     let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    let (out, log) = rig.client("c", &[PCM, &["--seconds", "45"]].concat());
+    let (out, log) = rig.client("c", &[PCM, &["--ramp", "--seconds", "45"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
@@ -630,16 +740,15 @@ fn with_no_trim_the_copy_follows_a_drifting_clock_by_its_speed() {
         by5.push(at(k * 5, k * 5 + 5).2);
     }
     let (n_late, p99_late, max_late) = at(35, 46);
-    // what order zero does to the content read slower: a frame given twice where the phase
-    // crosses one, never one left out
-    let (lost, dup, _) = holes(&hdmi);
+    // the content read slower, between its frames: one frame of content a frame read, to the
+    // speed, nothing left out or played twice
+    let steps = hdmi.content_steps(0, u64::MAX);
     eprintln!(
-        "drift: the worst off its instant each 5 s (ms): {:?}; from 35 s on {n_late} samples p99 {p99_late:.2} max {max_late:.2} frames; frames given twice by order zero {dup} (200 ppm of the run after the deadband: about {:.0}), left out {lost}",
-        by5.iter().map(|f| (ms(*f) * 1000.0).round() / 1000.0).collect::<Vec<_>>(),
-        42.5 * 48000.0 * 200e-6
+        "drift: the worst off its instant each 5 s (ms): {:?}; from 35 s on {n_late} samples p99 {p99_late:.2} max {max_late:.2} frames; the content stepped {steps:?}",
+        by5.iter().map(|f| (ms(*f) * 1000.0).round() / 1000.0).collect::<Vec<_>>()
     );
     assert!(n_late >= 80 && max_late < HDMI_EXACT_FRAMES + 0.5, "the copy off its instant once its drift is learned: {max_late}");
-    assert_eq!(lost, 0, "a frame left out while read slower");
+    assert!(steps.is_empty(), "the content stepped while read slower: {steps:?}");
 }
 
 /// Every burst start in what a fake played: (its frame in the instance, its seq). The client's

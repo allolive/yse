@@ -1138,49 +1138,101 @@ pub const RAMP_EDGE: f64 = yse_core::resample::HALF as f64 + 1.0;
 /// ramp's half period its most
 pub const RAMP_READ_OFF: f64 = 0.05;
 
-/// Where frames of the client's content were read, one after another as a device played them
-/// (`next`): a frame as written is its index ([`content`]); a ramp frame read between two
-/// (`--ramp`, the HDMI copy's speed) is the place its ramp says, in the period of the place read
-/// before it. Each frame read moves the place by one to the speed's most (`resample::MOST`);
-/// silence to the bit (pads, a placement's silence) by none. The tag of a frame read between two
-/// cannot name the period (`ramp_of`), so a frame as written anchors the reading:
-/// every placement's first frame is one (read from a whole frame)
-#[derive(Default)]
-pub struct RampReader {
-    /// the last place read (seg, place) and the frames read since (silence not counted)
-    last: Option<(u32, f64, u64)>,
+/// What one frame played is, before the frames around it are read (`places`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Read {
+    /// a frame of the content as written (seg, index): its tag's complement in channel 1 (no
+    /// `--ramp`), or its ramp (`ramp_form`)
+    Written(u32, u32, bool),
+    /// a frame read between two, its ramp's phase in its period (frames)
+    Ramp(f64),
+    /// silence to the bit (pads, a placement's silence)
+    Silence,
+    /// anything else (a fade, a frame read across the ramp's wrap, no content)
+    Other,
 }
 
-impl RampReader {
-    pub fn next(&mut self, frame: &[u8]) -> Option<(u32, f64)> {
-        if let Some((s, i)) = content(frame) {
-            self.last = Some((s, i as f64, 0));
-            return Some((s, i as f64));
-        }
-        if frame.iter().all(|&b| b == 0) {
-            return None;
-        }
-        let (seg, at, since) = self.last.as_mut().map(|l| { l.2 += 1; *l })?;
-        if frame.len() < 8 || u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) & 0x8000_0000 == 0 {
-            return None;
-        }
-        let r = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
-        let period = RAMP_PERIOD as f64;
-        let f = (r as f64 + period / 2.0 * RAMP_STEP as f64) / RAMP_STEP as f64;
-        if !(RAMP_EDGE..=period - RAMP_EDGE).contains(&f) {
-            return None;
-        }
-        // where the last place and the frames since say it is, to the speed's most over them
-        let guess = at + since as f64;
-        let mut d = f - guess.rem_euclid(period);
-        d -= (d / period).round() * period;
-        if d.abs() > since as f64 * yse_core::resample::MOST + RAMP_READ_OFF {
-            return None;
-        }
-        let x = guess + d;
-        self.last = Some((seg, x, 0));
-        Some((seg, x))
+pub fn read_of(frame: &[u8]) -> Read {
+    if let Some((s, i)) = content(frame) {
+        let ramp_form = frame.len() >= 8 && u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) != !u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        return Read::Written(s, i, ramp_form);
     }
+    if frame.iter().all(|&b| b == 0) {
+        return Read::Silence;
+    }
+    if frame.len() < 8 || u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) & 0x8000_0000 == 0 {
+        return Read::Other;
+    }
+    let r = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    let period = RAMP_PERIOD as f64;
+    let f = (r as f64 + period / 2.0 * RAMP_STEP as f64) / RAMP_STEP as f64;
+    if (RAMP_EDGE..=period - RAMP_EDGE).contains(&f) { Read::Ramp(f) } else { Read::Other }
+}
+
+/// A ramp phase `f` read `since` frames after the place `at`: the place, where the frames
+/// since moved it by one each to the speed's most (`resample::MOST`)
+fn on_track(at: f64, since: u64, f: f64) -> Option<f64> {
+    let period = RAMP_PERIOD as f64;
+    let guess = at + since as f64;
+    let mut d = f - guess.rem_euclid(period);
+    d -= (d / period).round() * period;
+    (d.abs() <= since as f64 * yse_core::resample::MOST + RAMP_READ_OFF).then_some(guess + d)
+}
+
+/// Where the frames a device played one after another were read (`reads`, in order): each
+/// (seg, place, as written) or None. A frame as written is its index; a ramp frame read between
+/// two (`--ramp`, the HDMI copy's speed) is the place its ramp says, in the period of the place
+/// read before it (a tag read between two cannot name the period: `ramp_of`). Each frame played
+/// moves the place by one to the speed's most, silence by none.
+///
+/// A frame read between two can pass for one as written: its tag is anywhere, and where the
+/// sinc reads across the ramp's wrap its ramp is anything, now and then the very ramp of that
+/// tag (one in some 125 000 frames of a stall's catch-up). So a ramp frame as written that
+/// is not where the place read before says counts only if the frames after it are read on
+/// from it (a placement: the copy's first frame is one as written, the next ones on from it);
+/// one the frames after it do not follow is no place
+pub fn places(reads: &[Read]) -> Vec<Option<(u32, f64, bool)>> {
+    let next_follows = |k: usize, s: u32, i: u32| {
+        let mut since = 0u64;
+        for r in &reads[k + 1..] {
+            match *r {
+                Read::Silence => {}
+                Read::Other => since += 1,
+                Read::Ramp(f) => return on_track(i as f64, since + 1, f).is_some(),
+                Read::Written(s2, i2, _) => return s2 == s && (i2 as f64 - (i as f64 + (since + 1) as f64)).abs() <= (since + 1) as f64 * yse_core::resample::MOST + RAMP_READ_OFF,
+            }
+        }
+        false
+    };
+    let mut out = vec![None; reads.len()];
+    let mut track: Option<(u32, f64, u64)> = None;
+    for (k, r) in reads.iter().enumerate() {
+        if *r == Read::Silence {
+            continue;
+        }
+        if let Some(t) = track.as_mut() {
+            t.2 += 1;
+        }
+        match *r {
+            Read::Ramp(f) => {
+                if let Some(t) = track.as_mut()
+                    && let Some(x) = on_track(t.1, t.2, f)
+                {
+                    *t = (t.0, x, 0);
+                    out[k] = Some((t.0, x, false));
+                }
+            }
+            Read::Written(s, i, ramp_form) => {
+                let agrees = track.is_some_and(|t| t.0 == s && ((i as f64) - (t.1 + t.2 as f64)).abs() <= t.2 as f64 * yse_core::resample::MOST + RAMP_READ_OFF);
+                if !ramp_form || agrees || next_follows(k, s, i) {
+                    track = Some((s, i as f64, 0));
+                    out[k] = Some((s, i as f64, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The output as one sequence of written frames across instances (route
@@ -1214,7 +1266,7 @@ impl Played {
         let mut p = Played { inst: Vec::new(), runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), pos: Vec::new(), zero_runs: Vec::new(), total: 0 };
         let mut cum = 0u64;
         let mut pads = 0u64;
-        let mut reader = RampReader::default();
+        let mut reads: Vec<(u64, Read)> = Vec::new();
         for i in out {
             let d = i.data();
             let n = (d.len() / i.fb) as u64;
@@ -1266,14 +1318,14 @@ impl Played {
                     let f = &d[k as usize * i.fb..(k as usize + 1) * i.fb];
                     let c = content(f);
                     let g = cum + (k - k0);
-                    if let Some((seg, x)) = reader.next(f) {
-                        p.pos.push((g, seg, x));
-                    } else if f.iter().all(|&b| b == 0) {
+                    let r = read_of(f);
+                    if r == Read::Silence {
                         match p.zero_runs.last_mut() {
-                            Some(r) if r.0 + r.1 == g => r.1 += 1,
+                            Some(z) if z.0 + z.1 == g => z.1 += 1,
                             _ => p.zero_runs.push((g, 1)),
                         }
                     }
+                    reads.push((g, r));
                     if c.is_none() {
                         pads += 1;
                         match p.pad_runs.last_mut() {
@@ -1283,14 +1335,22 @@ impl Played {
                     } else {
                         p.pad_frames = pads;
                     }
-                    if let Some((seg, idx)) = c {
-                        match p.runs.last_mut() {
-                            Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
-                            _ => p.runs.push((seg, idx, g, 1)),
-                        }
-                    }
                 }
                 cum += len;
+            }
+        }
+        // the content's places, read over the whole sequence: its frames as written (`runs`),
+        // and every place read (`pos`)
+        let at = places(&reads.iter().map(|x| x.1).collect::<Vec<_>>());
+        for (&(g, _), place) in reads.iter().zip(at) {
+            let Some((seg, x, written)) = place else { continue };
+            p.pos.push((g, seg, x));
+            if written {
+                let idx = x as u32;
+                match p.runs.last_mut() {
+                    Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
+                    _ => p.runs.push((seg, idx, g, 1)),
+                }
             }
         }
         p.total = cum;

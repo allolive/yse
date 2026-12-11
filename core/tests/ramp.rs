@@ -55,11 +55,12 @@ fn apart(a: f64, b: f64) -> f64 {
 
 /// A ramp read between its frames at the speeds the copy reads at (none, ±500 ppm, and its most:
 /// ±2000 ppm, `resample::MOST`), from a whole frame (a placement's) walked out to 0.37 of a
-/// frame past one at its most speed: each frame read says the place it was read at, to `RAMP_READ_OFF`
-/// of a frame, but within `RAMP_EDGE` of the ramp's wrap (the sinc reads across it there), and
-/// over the index's wrap. The tag read between two frames comes out anywhere in the index
-/// (measured here: the sinc's gain at 0 Hz times full scale, into its segment bits), which is why the period comes from the
-/// place read before; and no frame read between two passes for one as written (`content`)
+/// frame past one at its most speed: each frame read says the place it was read at, to
+/// `RAMP_READ_OFF` of a frame, but within `RAMP_EDGE` of the ramp's wrap (the sinc reads across
+/// it there), and over the index's wrap. The tag read between two frames comes out anywhere in
+/// the index (measured here: the sinc's gain at 0 Hz times full scale, into its segment bits),
+/// which is why the period comes from the place read before; and no frame read between two
+/// counts as one as written (`places`)
 #[test]
 fn a_ramp_read_between_its_frames_says_where() {
     let (seg, from, n) = (1, 16_770_000u32 - 200_000, 240_000u32);
@@ -68,25 +69,22 @@ fn a_ramp_read_between_its_frames_says_where() {
     for ppm in [0.0, 500.0, -500.0, 2000.0, -2000.0] {
         let rate = ppm * 1e-6;
         let read = read_at(&frames, HALF + 1, 0.37, rate);
-        let mut r = RampReader::default();
+        let at = places(&read.iter().map(|(o, _)| read_of(o)).collect::<Vec<_>>());
         let (mut worst, mut tag_worst, mut placed) = (0f64, 0f64, 0usize);
-        for (o, at) in &read {
-            let truth = (from as f64 + at) % (1u64 << 24) as f64;
+        for ((o, at_), place) in read.iter().zip(&at) {
+            let truth = (from as f64 + at_) % (1u64 << 24) as f64;
             let tag = (u32::from_le_bytes([o[0], o[1], o[2], o[3]]) & 0xff_ffff) as f64;
             tag_worst = tag_worst.max(apart(tag, truth));
-            if at.fract() != 0.0 {
-                // (one passes for its own index only read within the output's rounding of it)
-                assert!(content(o).is_none_or(|c| apart(c.1 as f64, truth) < 1.0 / RAMP_STEP as f64), "{ppm} ppm: a frame read between two at {at} passes for one as written: {:?}", content(o));
-            }
             let phase = truth % RAMP_PERIOD as f64;
             let inside = phase >= RAMP_EDGE && phase <= RAMP_PERIOD as f64 - RAMP_EDGE;
-            match r.next(o) {
-                Some((s, x)) => {
-                    assert_eq!(s, seg, "{ppm} ppm: the segment at {at}");
-                    worst = worst.max(apart(x, truth));
+            match place {
+                Some((s, x, written)) => {
+                    assert_eq!(*s, seg, "{ppm} ppm: the segment at {at_}");
+                    assert!(!written || at_.fract() == 0.0 || apart(*x, truth) < 1.0 / RAMP_STEP as f64, "{ppm} ppm: a frame read between two at {at_} counts as one as written ({x})");
+                    worst = worst.max(apart(*x, truth));
                     placed += 1;
                 }
-                None => assert!(!inside, "{ppm} ppm: not read as a place at {at} (its phase {phase:.2})"),
+                None => assert!(!inside, "{ppm} ppm: not read as a place at {at_} (its phase {phase:.2})"),
             }
         }
         let share = placed as f64 / read.len() as f64;
@@ -97,58 +95,65 @@ fn a_ramp_read_between_its_frames_says_where() {
     eprintln!("{}", report.join("\n"));
 }
 
-/// The reader's anchor and what moves it: nothing read as a place before a frame as written;
-/// silence to the bit (a pad) moves the place by none, so the frames after a pad read on from
-/// before it; a frame as written anchors it again anywhere (a placement elsewhere); a frame
-/// whose ramp disagrees with the place counted (a fade's) is no place
+/// What the place is read on from: nothing before a frame as written; silence to the bit (a pad)
+/// moves it by none, so the frames after a pad read on from before it; a frame as written that
+/// the frames after it read on from anchors it there (a placement elsewhere); one they do not (a
+/// frame read between two whose ramp happens to be its tag's: the sinc across the ramp's wrap,
+/// seen once in a stall's catch-up) is no place, and the place reads on; a fade is no place
 #[test]
 fn the_ramp_reads_on_from_a_frame_as_written() {
     let frames = written(2, 100_000, 20_000);
     let read = read_at(&frames, HALF + 1, 0.5, 0.0);
+    let truth = |at: f64| 100_000.0 + at;
     // no anchor: frames read between two say nothing
-    let mut r = RampReader::default();
-    assert!(read[1..50].iter().all(|(o, _)| r.next(o).is_none()));
+    let reads: Vec<Read> = read[1..50].iter().map(|(o, _)| read_of(o)).collect();
+    assert!(places(&reads).iter().all(|p| p.is_none()));
     // anchored, through a pad of 100 frames of silence
-    let mut r = RampReader::default();
-    let mut seq: Vec<([u8; 8], Option<f64>)> = read[..1000].iter().map(|(o, at)| (*o, Some(100_000.0 + at))).collect();
-    seq.splice(500..500, std::iter::repeat_n(([0u8; 8], None), 100));
-    for (o, truth) in &seq {
-        let got = r.next(o);
+    let mut seq: Vec<(Read, Option<f64>)> = read[..1000].iter().map(|(o, at)| (read_of(o), Some(truth(*at)))).collect();
+    seq.splice(500..500, std::iter::repeat_n((Read::Silence, None), 100));
+    // a frame played that passes for one as written far off, the frames after it on the place
+    // before (it is played: the place moves by one past it)
+    seq[800] = (Read::Written(2, 300_000, true), None);
+    // and a placement elsewhere: a frame as written, the frames after it read on from it
+    let far = read_at(&written(2, 400_000, 2000), HALF + 1, 0.5, 0.0);
+    seq.extend(far.iter().map(|(o, at)| (read_of(o), Some(400_000.0 + at))));
+    let at = places(&seq.iter().map(|x| x.0).collect::<Vec<_>>());
+    let mut placed = 0;
+    for ((r, truth), place) in seq.iter().zip(&at) {
         match truth {
-            None => assert_eq!(got, None),
-            Some(t) if (t % RAMP_PERIOD as f64) >= RAMP_EDGE && (t % RAMP_PERIOD as f64) <= RAMP_PERIOD as f64 - RAMP_EDGE => {
-                assert!(got.is_some_and(|g| (g.1 - t).abs() < RAMP_READ_OFF), "{t}: {got:?}")
+            None => assert_eq!(*place, None, "{r:?}"),
+            Some(t) => {
+                let phase = t % RAMP_PERIOD as f64;
+                if (RAMP_EDGE..=RAMP_PERIOD as f64 - RAMP_EDGE).contains(&phase) || t.fract() == 0.0 {
+                    assert!(place.is_some_and(|p| (p.1 - t).abs() < RAMP_READ_OFF), "{t}: {place:?}");
+                    placed += 1;
+                }
             }
-            _ => {}
         }
     }
-    // a frame as written elsewhere anchors it there
-    let far = written(2, 300_000, 1)[0];
-    assert_eq!(r.next(&far), Some((2, 300_000.0)));
+    assert!(placed > 2500, "{placed}");
     // a frame scaled (a fade) is no place
     let mut faded = [0u8; 8];
     let o = read[700].0;
     for c in 0..2 {
         put(&mut faded[c * 4..], fmt::S32_LE, sample(&o[c * 4..], fmt::S32_LE) * 0.5);
     }
-    let mut r = RampReader::default();
-    r.next(&written(2, 100_000 + 699, 1)[0]);
-    assert_eq!(r.next(&faded), None);
+    let at = places(&[read_of(&written(2, 100_000 + 699, 1)[0]), read_of(&faded)]);
+    assert_eq!(at[1], None);
 }
 
 /// Silence is no place; a frame as written is its index, the ramp's and the tag's complement's
 /// (the client without `--ramp`) alike
 #[test]
 fn a_frame_as_written_is_its_index() {
-    let mut r = RampReader::default();
-    assert_eq!(r.next(&[0u8; 8]), None);
-    let frames = written(3, 5000, 1);
+    assert_eq!(read_of(&[0u8; 8]), Read::Silence);
+    let frames = written(3, 5000, 2);
     assert_eq!(content(&frames[0]), Some((3, 5000)));
-    assert_eq!(r.next(&frames[0]), Some((3, 5000.0)));
+    assert_eq!(places(&[read_of(&frames[0]), read_of(&frames[1])])[0], Some((3, 5000.0, true)));
     let v = 0x8000_0000u32 | 3 << 24 | 5000;
     let mut f = [0u8; 8];
     f[..4].copy_from_slice(&v.to_le_bytes());
     f[4..].copy_from_slice(&(!v).to_le_bytes());
     assert_eq!(content(&f), Some((3, 5000)));
-    assert_eq!(r.next(&f), Some((3, 5000.0)));
+    assert_eq!(places(&[read_of(&f)])[0], Some((3, 5000.0, true)));
 }
