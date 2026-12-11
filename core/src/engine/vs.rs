@@ -38,8 +38,12 @@ const RENDER_OUT_AWAY_NS: u64 = 2_000_000_000;
 /// The timed start's latches on a renderer route's hold: SPOT (the carrier ahead of the first
 /// frame, counted from the promise the hold tells) moves its promise later by its insertion; on
 /// a timed start's own hold (`Hold::spot`, the core's cut first) the player's GEN, FLUSH and
-/// LAND before its first frame keep it too, the promise going to the client frame they leave
-/// next. The landing puts that frame on the promise. The ms it moved, when it was kept
+/// LAND before its first frame keep it too. A GEN or FLUSH cuts: the promise goes to the client
+/// frame it leaves next. A SPOT or LAND cuts nothing: the promise moves by its insertion, for
+/// the same client frame. Taken from the pump's end for them too, the frame was the one the
+/// hold's paced drops had reached (the frames told played since the promise), and the time
+/// since the promise was counted twice: frames that would be heard were dropped (review F3).
+/// The landing puts that frame on the promise. The ms it moved, when it was kept
 fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::pump::Input) -> Option<f64> {
     let h = ro.hold.as_mut()?;
     if h.applied == pump.latch_applied {
@@ -47,11 +51,12 @@ fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::
     }
     let mut q = h.applied.wrapping_add(1);
     let mut spot = 0i64;
+    let mut cut = false;
     while (pump.latch_applied.wrapping_sub(q) as i32) >= 0 {
         let l = inp.latch(q);
         match l.kind {
             latch::SPOT => spot += l.insert,
-            latch::GEN | latch::FLUSH if h.spot => {}
+            latch::GEN | latch::FLUSH if h.spot => cut = true,
             latch::LAND if h.spot => spot += l.insert,
             _ => return None,
         }
@@ -60,7 +65,7 @@ fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::
     let ns = spot.max(0) as f64 * ro.npf;
     h.t0 = (h.t0 as f64 + ns) as u64;
     h.applied = pump.latch_applied;
-    if h.spot {
+    if cut {
         h.c_sw = pump.c_e;
     }
     Some(ns / 1e6)
@@ -1274,6 +1279,39 @@ impl Engine {
             self.to_backend(s)
         } else {
             Ok(())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pump::mem::MemIn;
+    use crate::route::StreamFormat;
+
+    fn held(spot: bool) -> (RenderOut, crate::pump::Pump, MemIn) {
+        let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
+        let mut ro = RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, PROTO, 1_000_000).unwrap();
+        let pump = crate::pump::Pump::new(4, false, fmt::S16_LE, 2, 48000, codec::STEREO_PCM);
+        ro.hold = Some(render::Hold { t0: 1_000_000_000, c_sw: 0, applied: 0, woke: false, spot, since: 0 });
+        (ro, pump, MemIn::new(4))
+    }
+
+    /// An answered timed start's hold whose paced drops began (500 frames told played since its
+    /// promise: the pump's end at 500): the player's LAND, or a SPOT, moves the promise by its
+    /// insertion and keeps the client frame it is for; a GEN or FLUSH, a cut, moves the client
+    /// frame to where the pump goes on. Before (review F3), the LAND took the pump's end too:
+    /// the 500 frames already told played counted again from the same promise
+    #[test]
+    fn a_land_in_a_paced_timed_start_hold_keeps_its_client_frame() {
+        for (kind, insert, c_sw, t0) in [(latch::LAND, 0i64, 0u64, 1_000_000_000u64), (latch::SPOT, 48, 0, 1_001_000_000), (latch::GEN, 0, 500, 1_000_000_000), (latch::FLUSH, 0, 500, 1_000_000_000)] {
+            let (mut ro, mut pump, mut inp) = held(true);
+            pump.drop_more(500);
+            inp.add_latch(kind, 0, 0, 0, insert);
+            pump.latch_applied = 1;
+            assert!(spot_on_hold(&mut ro, &pump, &inp).is_some(), "kind {kind}: kept");
+            let h = ro.hold.unwrap();
+            assert_eq!((h.c_sw, h.t0, h.applied), (c_sw, t0, 1), "kind {kind}");
         }
     }
 }

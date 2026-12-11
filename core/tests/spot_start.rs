@@ -569,3 +569,42 @@ fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
         assert!(!err.contains("took nothing from this stream"), "{tag}: {err}");
     }
 }
+
+/// The first content run of segment `seg` heard: (its first frame's index in the segment, when)
+fn first_run(played: &Played, seg: u32) -> Option<(u32, f64)> {
+    let r = played.runs.iter().filter(|r| r.0 == seg).min_by_key(|r| r.2)?;
+    Some((r.1, played.time_of(r.2)?))
+}
+
+/// A timed start on a renderer keeping its latency whose first write comes well after the
+/// instant answered (the player's path 200 ms, the answer ~58 ms out): the hold takes the
+/// frames told played at that pace once the player runs, and the landing the rest. Together
+/// they drop what the landing alone would: the first frame heard is the one the told line says
+/// for its instant, to two frames (the stand-in's output pointer and the rounding of each)
+#[test]
+fn a_late_first_write_on_a_renderer_keeping_its_latency_is_heard_where_told() {
+    let tag = "spot_keeps_late_kodi";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1"]);
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    let args = [PCM, &["--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", "200"]].concat();
+    let (out, _log) = rig.client("c", &args);
+    let text = rig.read("c.client");
+    let _ = stub.kill();
+    rig.stop();
+    assert!(out.status.success());
+    let core = rig.read("core.log");
+    let (_, at, offset) = spot_log(&text).unwrap_or_else(|| panic!("{tag}: no answer\n{core}"));
+    let played = Played::new(&rig.output());
+    let (idx, t) = first_run(&played, 1).unwrap_or_else(|| panic!("{tag}: segment 1 never heard\n{core}"));
+    let told = (t - (at + offset)) * 48000.0 / 1e9;
+    eprintln!(
+        "{tag}: the first frame heard {idx} at {:+.3} ms from the instant answered: the told line says frame {told:.1}; {}",
+        (t - (at + offset)) / 1e6,
+        core.lines().filter(|l| l.contains("timed start") || l.contains("on the renderer,") || l.contains("later on the hold")).collect::<Vec<_>>().join(" | ")
+    );
+    assert!(core.contains("on the renderer, a timed start: the renderer keeps its latency"), "{tag}: {core}");
+    assert!((idx as f64 - told).abs() <= 2.0, "{tag}: the first frame heard {idx}, the told line's {told:.1}\n{core}");
+}
