@@ -844,7 +844,13 @@ impl Engine {
             // landed on its promise: the audio's displacement counts from here
             ro.reanchor();
             self.trim.reanchor();
-            log!("stream {s}: on the renderer, its latency measured: content from client frame {}, {} frames {}", j.round(), n.abs(), if n >= 0 { "told for the gap dropped" } else { "of silence first" });
+            log!(
+                "stream {s}: on the renderer, its latency measured: content from client frame {}, {} frames {}; held {:.0} ms",
+                j.round(),
+                n.abs(),
+                if n >= 0 { "told for the gap dropped" } else { "of silence first" },
+                now.saturating_sub(h.since) as f64 / 1e6
+            );
         }
         if let Some(mut p) = ro.vs {
             // the pause hold (engine/vshold.rs): nothing is released, the
@@ -891,6 +897,29 @@ impl Engine {
             if let Some(why) = ro.hold_report(now) {
                 log!("stream {s}: the renderer's latency still not measured: {why}");
             }
+            // The player is told its frames play from t0 on (publish_held): client frame c_sw at
+            // t0, one more each frame's time. Those told played by now are taken at that pace,
+            // dropped as the landing would drop them (it puts the content on the frame told for
+            // the instant its first frame is heard, never earlier than now): the player's
+            // pointer moves as the timeline it is told says, as a device's does, and its write
+            // waits for nothing the renderer has to say. Taken only at the landing, the player
+            // was held for as long as the measurement took: its ring full, its write waiting
+            // for room (3.5 s at a Virtual Sound On, 6 s in a hold whose renderer said nothing,
+            // the box soak15 12-11: Kodi's AddPackets timing out, its flushes failing at 2 s).
+            // A timed start's hold before its answer tells a promise only (its player's clock
+            // stands, its first frame placed by the answer): nothing taken before then
+            if let Some(h) = ro.hold
+                && (!h.spot || pump.spot_answered)
+                && now > h.t0
+                && matches!(inp.state(), state::RUNNING | state::DRAINING)
+                && !render::fault_hold_unbounded()
+            {
+                let told = h.c_sw + ((now - h.t0) as f64 / ro.npf) as u64;
+                let taken = pump.skip_to.unwrap_or(pump.rd).max(pump.rd);
+                if told > taken {
+                    pump.drop_more(told - taken);
+                }
+            }
             pump.spot_placed_by_hold = true;
             pump.step(&inp, ro, 0);
             pump.spot_placed_by_hold = false;
@@ -903,13 +932,8 @@ impl Engine {
             if f < target {
                 pump.write_silence((target - f) as usize, ro);
             }
-            // The player is told its frames play from t0 on (publish_held),
-            // and none is taken until the latency is measured: once every
-            // frame it wrote is told played, its ring full, it waits for
-            // room that comes only with the measurement (3.5 s on the box at
-            // a Virtual Sound On: Kodi's audio player timed out and
-            // resynchronised). Woken then, once: its plugin says the
-            // underrun the timeline says, as hardware's would
+            // Once every frame the player wrote is told played (it wrote no more meanwhile),
+            // woken once: its plugin says the underrun the timeline says, as hardware's would
             if let Some(h) = ro.hold.as_mut()
                 && !h.woke
                 && h.c_sw as f64 + (now as f64 - h.t0 as f64) / ro.npf >= inp.wpos() as f64

@@ -448,27 +448,36 @@ pub struct Hold {
 }
 
 /// A hold for the renderer's latency (`Hold`) whose renderer's mapping stopped: no sample for
-/// this long after one came in the hold ends it, the content going on unmeasured, said as a
-/// DEFECT. The core's own net for a renderer that does not answer (a cut it leaves untaken,
-/// FILL_WAIT_DEFECT_NS; the plugin's CORE_CUT_NET_NS). Held, the player's stream is taken
-/// nothing and its write waits for room, the plugin's stall bound off for that wait on purpose
-/// (core_waits): on the box (12-09) a hold whose renderer published 3 to 5 samples and then none
-/// (binaurald's told latency running away after a kept cut on a bitstream) held Kodi's write
-/// 22 to 113 s, every Kodi action swallowed meanwhile, the last time until Kodi crashed. A
-/// renderer measuring publishes a sample every 10 ms (99 a second on the box)
+/// this long after one came in the hold (or in the hold it took the place of, `hold_since`)
+/// ends it, the content going on unmeasured, said as a DEFECT. The core's own net for a
+/// renderer that does not answer (a cut it leaves untaken, FILL_WAIT_DEFECT_NS; the plugin's
+/// CORE_CUT_NET_NS).
+///
+/// What the hold's bounds are for. The hold waits for when the renderer plays, to land the
+/// content on it; it never holds the player: the frames it is told played are taken at that
+/// pace all the hold long (`service_render`), its write waiting no longer than on a device. So
+/// no bound here stands between the player and its own deadlines (Kodi: a flush given up after
+/// 2 s, AddPackets after its delay and 2 s); before that pace (yse b8184c1) the player's write
+/// waited the whole hold (the box 12-09: Kodi's write held 22 to 113 s, every Kodi action
+/// swallowed meanwhile; soak15 12-11: 77 holds of 6 s, Kodi's AddPackets timing out and its
+/// flushes failing in every one). What a hold that does not land costs is the content told
+/// played meanwhile, unheard: the bounds end it once the renderer has shown it will not say.
+/// Once it has said something its output runs and publishes a sample every period (10 ms; 99 a
+/// second on the box): this is two hundred of them missed
 pub const HOLD_MAP_GAP_NS: u64 = 2_000_000_000;
 
-/// YSE_CORE_FAULT=hold-unbounded (tests): the hold's bounds off, the core's word that it waits
-/// (core_waits) kept for as long as the hold: the plugin's own bound on that word
+/// YSE_CORE_FAULT=hold-unbounded (tests): the hold's bounds off and nothing of the player's
+/// taken in it (`service_render`: its frames told played taken at that pace), the core's word
+/// that it waits (core_waits) kept for as long as the hold: the plugin's own bound on that word
 /// (YSE_CORE_WAIT_MOST_NS) is what ends the player's wait
-fn fault_hold_unbounded() -> bool {
+pub(crate) fn fault_hold_unbounded() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| crate::engine::core_fault() == Some("hold-unbounded"))
 }
 
-/// A hold whose renderer has published no mapping at all since it began ends after this, as
-/// `HOLD_MAP_GAP_NS`. A renderer's first mapping comes once its output plays, after its
-/// decoder's start: on the box 12-09, of 573 holds measured, p99 1.29 s, the longest two with no
+/// A hold whose renderer has published no mapping at all since it began (or since the hold it
+/// took the place of began) ends after this, as `HOLD_MAP_GAP_NS`. A renderer's first mapping
+/// comes once its output plays, after its decoder's start: on the box 12-09, of 573 holds measured, p99 1.29 s, the longest two with no
 /// sample before the measurement 2.96 s (a timed start's restart) and 4.87 s (a Virtual Sound
 /// On); 3.0 s at an On earlier (stall_bound.rs). Past the longest seen with a second's margin
 pub const HOLD_FIRST_MAP_NS: u64 = 6_000_000_000;

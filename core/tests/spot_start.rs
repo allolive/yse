@@ -382,10 +382,12 @@ fn bad_bursts_after(rig: &Rig, fb: usize, rep: u64, from: f64) -> usize {
 }
 
 /// A hold for the renderer's latency never holds the player on a measurement that does not
-/// come. On the box (12-09) Kodi's write waited 22 to 113 s in such holds, the plugin's stall
-/// bound off for the core's wait on purpose, every Kodi action swallowed meanwhile, the last
-/// time until Kodi crashed. Each case is a bitstream at Virtual Sound On mid-stream (no make
-/// before break: held on the renderer from the On) or a timed start:
+/// come: the frames it is told played are taken at that pace (`service_render`). On the box
+/// (12-09) Kodi's write waited 22 to 113 s in such holds, the plugin's stall bound off for the
+/// core's wait on purpose, every Kodi action swallowed meanwhile, the last time until Kodi
+/// crashed; with the hold's bounds, still as long as the bound (6 s: soak15 12-11, Kodi's
+/// AddPackets and flushes timing out). Each case is a bitstream at Virtual Sound On mid-stream
+/// (no make before break: held on the renderer from the On) or a timed start:
 /// - `hold_map_stops`: the renderer publishes 4 samples and then none (`--maps`;
 ///   the box: 3 to 5 samples, binaurald's told latency running away after a kept cut). Ended
 ///   2 s after the last sample (`HOLD_MAP_GAP_NS`), a DEFECT, the content goes on.
@@ -395,14 +397,16 @@ fn bad_bursts_after(rig: &Rig, fb: usize, rep: u64, from: f64) -> usize {
 ///   box 01:07, 2 s): the timed start goes unanswered at 461 ms, the player starting as it
 ///   would; the hold made at the cut then is no timed start's and lands once measured. Before,
 ///   it waited for an answer given up already: held 22 s with its latency measured.
-/// The player's writes never wait longer than the bound (and a period), no write fails, the
-/// plugin never calls the stream stalled
+///
+/// The player's writes never wait as long as Kodi's deadline on its sink (this accepted the
+/// bound and a period, 6.3 s, before), no write fails, the plugin never calls the stream
+/// stalled
 #[test]
 fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
-    for (tag, stubx, script, said, most_ms) in [
-        ("hold_map_stops", vec!["--maps", "4"], "", "its mapping stopped", 2300.0),
-        ("hold_map_never", vec!["--map-after-ms", "60000"], "", "no mapping from the renderer in", 6300.0),
-        ("hold_cut_late", vec!["--cut-late-ms", "1000:1000"], "3.0:spotx:300", "", 2000.0),
+    for (tag, stubx, script, said) in [
+        ("hold_map_stops", vec!["--maps", "4"], "", "its mapping stopped"),
+        ("hold_map_never", vec!["--map-after-ms", "60000"], "", "no mapping from the renderer in"),
+        ("hold_cut_late", vec!["--cut-late-ms", "1000:1000"], "3.0:spotx:300", ""),
     ] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
         let page = rig.page.display().to_string();
@@ -423,8 +427,10 @@ fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
         let log = rig.client_log("c");
         rig.stop();
         let core = rig.read("core.log");
-        // the longest the player went between two looks at the delay (one after each write)
-        let gap = log.samples.windows(2).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
+        // the longest the player went between two looks at the delay (one after each write), none
+        // of its own events (a seek's caching, its wait for an answer) between them
+        let ev: Vec<u64> = log.events.iter().map(|e| e.2).collect();
+        let gap = log.samples.windows(2).filter(|w| !ev.iter().any(|&t| t > w[0].t2 && t <= w[1].t1)).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
         eprintln!(
             "{tag}: the longest wait between the player's writes {gap:.1} ms; write errors {}, xruns {:?}; {}",
             log.write_errors,
@@ -440,7 +446,7 @@ fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
         }
         assert!(!err.contains("took nothing from this stream"), "{tag}: {err}");
         assert_eq!((log.write_errors, log.xruns.len()), (0, 0), "{tag}: {err}");
-        assert!(gap < most_ms, "{tag}: the player waited {gap:.1} ms for a write");
+        assert!(gap < KODI_SINK_DEADLINE_MS, "{tag}: the player waited {gap:.1} ms for a write");
     }
 }
 
@@ -503,4 +509,66 @@ fn a_timed_start_preempted_while_placed_is_said_as_it_plays() {
     assert!(s.err.contains("timed start 1: the first frame"), "{tag}: {}", s.err);
     assert!(off.abs() < 0.02, "{tag}: the first frame {off:+.4} ms from the instant answered");
     assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
+}
+
+/// Kodi's deadlines on its sink while its write waits: a flush (CActiveAE::FlushEngine) is
+/// given up after 2 s, and AddPackets after the stream's delay plus 2 s (AudioSinkAE.cpp
+/// SAFETY_MARGIN_SECS). A write of the player's held as long fails the one or the other
+const KODI_SINK_DEADLINE_MS: f64 = 2000.0;
+
+/// A renderer keeping its latency whose latency moves at a timed start's kept cut, after which
+/// its mapping stops (`--kept-cut-remap`; the box, soak15 12-11: binaurald's told latency 161.0
+/// -> 162.7 ms after the cut, 2 samples, then none): the fit starts over on one sample, the
+/// timed start goes unanswered, and the player goes on 40 ms later as Kodi does: writing
+/// (`spot_unanswered`), with a prepare first (`spot_unanswered_gen`, Kodi's resume), or with
+/// another timed start (`spot_unanswered_seek`). Before, the latch made a hold "kept" on the
+/// settled pair alone, which could land only on a fit of 16 samples that never came; held 6 s,
+/// nothing taken from the player, Kodi's write waited the whole time (77 such holds in soak15,
+/// every AddPackets timeout and failed flush inside one). Asserted:
+/// - the player's longest wait in a write (two writes with no event of its own between them)
+///   under Kodi's deadline;
+/// - no hold kept on a fit not measured: none made after the renderer's latency moved;
+/// - with no new cut the renderer starts over at (resume, gen), no hold waiting for its first
+///   mapping ("no mapping from the renderer in"): its mapping stopped, counted from its last
+///   sample. The second timed start's cut finds the renderer's release run out and starts it
+///   over (`seek`): a renderer starting over is waited for up to its first mapping's bound
+///   (HOLD_FIRST_MAP_NS), the player's frames taken meanwhile as they are told played
+#[test]
+fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
+    for (tag, script) in [("spot_unanswered", "2.0:spot:40"), ("spot_unanswered_gen", "2.0:spot:40,2.0:gen"), ("spot_unanswered_seek", "2.0:spot:40,2.0:spot:40")] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let page = rig.page.display().to_string();
+        let start = rig.start_file().display().to_string();
+        // its latency 2 ms later at the first kept cut 1.2 s in (the timed start's: the player
+        // writes 2 s of content first), then no mapping
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1", "--kept-cut-remap", "1200:2"]);
+        wait_for(&rig, "core.log", "renderer attached", 5);
+        let args = [PCM, &["--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "5", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--spot-kodi-ms", "40"]].concat();
+        let (out, log) = rig.client("c", &args);
+        let err = String::from_utf8_lossy(&out.stderr).to_string();
+        let _ = stub.kill();
+        rig.stop();
+        let core = rig.read("core.log");
+        let stub_log = rig.read("r.stub");
+        // the longest the player waited in its writes: two looks at the delay (one after each
+        // write) with none of its own events (a seek's caching, its wait for an answer) between
+        let ev: Vec<u64> = log.events.iter().map(|e| e.2).collect();
+        let gap = log.samples.windows(2).filter(|w| !ev.iter().any(|&t| t > w[0].t2 && t <= w[1].t1)).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
+        let after_unanswered = core.split("DEFECT timed start").skip(1).collect::<Vec<_>>().join("DEFECT timed start");
+        eprintln!(
+            "{tag}: the longest wait in a write {gap:.1} ms; write errors {}, xruns {}; {}",
+            log.write_errors,
+            log.xruns.len(),
+            core.lines().filter(|l| l.contains("DEFECT") || l.contains("on the renderer,") || l.contains("latch while") || l.contains("no kept hold") || l.contains("timed start")).collect::<Vec<_>>().join("\n  ")
+        );
+        assert!(out.status.success(), "{tag}: {err}");
+        assert!(stub_log.contains("remapped"), "{tag}: the stand-in's latency never moved: {stub_log}");
+        assert!(core.contains("DEFECT timed start 1: the renderer's latency not measured again"), "{tag}: the timed start was answered\n{core}");
+        assert!(gap < KODI_SINK_DEADLINE_MS, "{tag}: the player waited {gap:.1} ms in a write\n{core}");
+        if !tag.ends_with("_seek") {
+            assert!(!core.contains("no mapping from the renderer in"), "{tag}: {core}");
+        }
+        assert!(!after_unanswered.contains("the renderer keeps its latency, fed silence"), "{tag}: a hold kept on a fit not measured\n{core}");
+        assert!(!err.contains("took nothing from this stream"), "{tag}: {err}");
+    }
 }

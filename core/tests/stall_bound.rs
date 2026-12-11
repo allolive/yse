@@ -87,12 +87,11 @@ fn pauses_and_seeks_held_past_the_bound_are_never_bounded() {
 
 /// A wait the core makes on purpose, longer than the bound: Virtual Sound On under a bitstream
 /// (its renderer decodes it; no make-before-break for a bitstream), the renderer 4 s from its
-/// first read to saying when it plays (the box: 3.0 s). The stream is held until then and the
-/// core takes none of it (`core_waits`: the renderer's latency); the player here takes no
-/// underrun (its stop threshold past its buffer), so its write waits the whole hold (4.07 s
-/// on the rig). No DEFECT, no xrun. (The hold's told timeline also runs on past what the
-/// player wrote all the hold long, which the bound already took for playing: this passes
-/// with the core's word left out too, measured)
+/// first read to saying when it plays (the box: 3.0 s). The stream is held until then
+/// (`core_waits`: the renderer's latency), the player's frames told played taken at that pace
+/// and dropped, as the landing would: its write never waits as long as the bound (it waited the
+/// whole hold before, 4.07 s on the rig, the player here taking no underrun, its stop threshold
+/// past its buffer). No DEFECT, no xrun
 #[test]
 fn a_renderer_latency_measured_past_the_bound_is_not_a_stall() {
     let Some(mut rig) = Rig::new("stall_render_latency", &fakes(), CORE).rt() else { return };
@@ -110,15 +109,18 @@ fn a_renderer_latency_measured_past_the_bound_is_not_a_stall() {
     rig.stop();
     let log = rig.client_log("c");
     eprintln!("renderer latency: {}", core.lines().filter(|l| l.contains("renderer")).collect::<Vec<_>>().join("\n"));
-    // the hold reached, and the player's write waiting past the bound (plugin/pcm_yse.c
-    // stall_ns: the core's 2 s net for a cut, and the holder's hang bound, half the ring less
-    // a period): the longest time between two of its delay reads, one after each write
+    // the hold reached, and outlasting the bound (plugin/pcm_yse.c stall_ns: the core's 2 s net
+    // for a cut, and the holder's hang bound, half the ring less a period); the player's write
+    // never waiting that long: the longest time between two of its delay reads, one after each
+    // write
     assert!(core.contains("to the renderer") && core.contains("its latency measured"), "{core}");
     let (rate, _, _, period, buffer) = log.opens[0];
     let bound = 2e9 + (buffer - period) as f64 * 1e9 / rate as f64 / 2.0;
+    let held = core.lines().filter(|l| l.contains("its latency measured: content")).find_map(|l| l.split("; held ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).unwrap_or(0.0) * 1e6;
     let gap = log.samples.windows(2).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64;
-    eprintln!("renderer latency: the player's write waited {:.1} ms, the bound {:.1} ms", gap / 1e6, bound / 1e6);
-    assert!(gap > bound, "the hold did not outlast the bound: {:.1} ms", gap / 1e6);
+    eprintln!("renderer latency: held {:.1} ms, the player's write waited {:.1} ms at most, the bound {:.1} ms", held / 1e6, gap / 1e6, bound / 1e6);
+    assert!(held > bound, "the hold did not outlast the bound: {:.1} ms", held / 1e6);
+    assert!(gap < bound, "the player's write waited {:.1} ms in the hold", gap / 1e6);
     assert!(!err.contains(FIRED), "the bound fired on the core's wait: {err}");
     assert!(log.xruns.is_empty(), "{:?}: {err}", log.xruns);
 }

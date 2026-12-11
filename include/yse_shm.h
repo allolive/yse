@@ -668,8 +668,9 @@ struct yse_msg {
 /* yse_stream.core_waits */
 enum yse_core_wait {
 	/* the renderer route held until the renderer says when it plays (its latency
-	 * measured): its silence goes, none of the player's content (the core's
-	 * render::Hold: a Virtual Sound On under a bitstream, a seek on the renderer
+	 * measured): its silence goes, none of the player's content; the player's frames
+	 * told played are taken at that pace and dropped, as the landing drops them (the
+	 * core's render::Hold: a Virtual Sound On under a bitstream, a seek on the renderer
 	 * route, a take-over of an idle player); on the box 3.0 s at an On */
 	YSE_WAIT_RENDER_LATENCY = 1u << 0,
 };

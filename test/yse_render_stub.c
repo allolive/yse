@@ -15,6 +15,7 @@
  *                   [--no-pause] [--no-follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
  *                   [--pointer-at-pause] [--keeps] [--resume-late-ms N]
+ *                   [--kept-cut-remap A:J]
  *                   [--close-before-bye-ms N] [--bye-file FILE]
  *
  * --bye-file FILE: its BYE once FILE exists (checked each pass of its loop), as --bye-after-ms
@@ -186,6 +187,13 @@ static uint64_t stale_t, stale_at;
 static long maps_most;
 static long maps_n;
 static uint64_t maps_last_t;
+/* --kept-cut-remap A:J: at its first cut kept (--keeps) A ms or more after the first ring came
+ * its output's latency moves J ms later, two mappings say so, and it publishes none again (it reads
+ * and plays on): the core's fit starts over on the second and is never measured again. The
+ * box (soak15 12-11): binaurald's told latency moved 161.0 -> 162.7 ms after a kept cut, 2 samples
+ * came in the hold after it, then none for 6 s */
+static long remap_after_ms = -1, remap_ms;
+static int remap_on, remap_sent;
 /* --cut-late-ms A:N: its first cut seen A ms or more after the first ring came is taken N ms
  * after it is seen, nothing read meanwhile (the box 12-09 01:07: a timed start's cut left
  * untaken 2 s, past the timed start's wait) */
@@ -532,6 +540,16 @@ static void publish(struct ring *g, int valid, int running, int64_t k, uint64_t 
 	} else if (valid && running) {
 		stale_k = k;
 		stale_t = t_k;
+	}
+	if (remap_on) {
+		/* two mappings, as on the box: the core takes the first after the cut as the cut's
+		 * (its fit kept), the second is the new latency */
+		if (remap_sent >= 2 || !(valid && running))
+			return;
+		t_k += (uint64_t)remap_ms * 1000000ull;
+		remap_sent++;
+		LOG("remapped %ld ms later at %llu: frame %lld at %llu%s", remap_ms, (unsigned long long)now_raw(), (long long)k,
+		    (unsigned long long)t_k, remap_sent == 2 ? ", then no mapping" : "");
 	}
 	if (maps_most > 0) {
 		if (maps_n >= maps_most)
@@ -1150,6 +1168,8 @@ static void pass(struct ring *g)
 			}
 			LOG("cut to %llu kept at %llu rel %llu: %llu frames unread as silence", (unsigned long long)to, (unsigned long long)now_raw(),
 			    (unsigned long long)atomic_load_explicit(&h->rel, memory_order_acquire), (unsigned long long)(before > g->r ? before - g->r : 0));
+			if (remap_after_ms >= 0 && !remap_on && first_ring_at && now_raw() - first_ring_at >= (uint64_t)remap_after_ms * 1000000ull)
+				remap_on = 1;
 			if (to > g->r)
 				g->r = to;
 			g->acc = 0.0; /* the resampler starts over with the content */
@@ -1527,6 +1547,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--maps")) maps_most = atol(v);
 		else if (!strcmp(a, "--stale-map-ms")) stale_after_ms = atol(v);
 		else if (!strcmp(a, "--cut-late-ms")) sscanf(v, "%ld:%ld", &cut_late_after, &cut_late_ms);
+		else if (!strcmp(a, "--kept-cut-remap")) sscanf(v, "%ld:%ld", &remap_after_ms, &remap_ms);
 		else if (!strcmp(a, "--declare-after-ms")) {
 			declare_after = atol(v);
 			const char *c = strchr(v, ':');
