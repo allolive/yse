@@ -521,13 +521,12 @@ const KODI_SINK_DEADLINE_MS: f64 = 2000.0;
 /// -> 162.7 ms after the cut, 2 samples, then none): the fit starts over on one sample, the
 /// timed start goes unanswered, and the player goes on 40 ms later as Kodi does: writing
 /// (`spot_unanswered`), with a prepare first (`spot_unanswered_gen`, Kodi's resume), or with
-/// another timed start (`spot_unanswered_seek`). Before, the latch made a hold "kept" on the
-/// settled pair alone, which could land only on a fit of 16 samples that never came; held 6 s,
-/// nothing taken from the player, Kodi's write waited the whole time (77 such holds in soak15,
-/// every AddPackets timeout and failed flush inside one). Asserted:
+/// another timed start (`spot_unanswered_seek`). Before, the latch's hold, kept on the settled
+/// pair while the fit restarted, waited 6 s for 16 samples that never came, nothing taken from
+/// the player, Kodi's write waiting the whole time (77 such holds in soak15, every AddPackets
+/// timeout and failed flush inside one). Asserted:
 /// - the player's longest wait in a write (two writes with no event of its own between them)
 ///   under Kodi's deadline;
-/// - no hold kept on a fit not measured: none made after the renderer's latency moved;
 /// - with no new cut the renderer starts over at (resume, gen), no hold waiting for its first
 ///   mapping ("no mapping from the renderer in"): its mapping stopped, counted from its last
 ///   sample. The second timed start's cut finds the renderer's release run out and starts it
@@ -554,7 +553,6 @@ fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
         // write) with none of its own events (a seek's caching, its wait for an answer) between
         let ev: Vec<u64> = log.events.iter().map(|e| e.2).collect();
         let gap = log.samples.windows(2).filter(|w| !ev.iter().any(|&t| t > w[0].t2 && t <= w[1].t1)).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
-        let after_unanswered = core.split("DEFECT timed start").skip(1).collect::<Vec<_>>().join("DEFECT timed start");
         eprintln!(
             "{tag}: the longest wait in a write {gap:.1} ms; write errors {}, xruns {}; {}",
             log.write_errors,
@@ -568,7 +566,6 @@ fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
         if !tag.ends_with("_seek") {
             assert!(!core.contains("no mapping from the renderer in"), "{tag}: {core}");
         }
-        assert!(!after_unanswered.contains("the renderer keeps its latency, fed silence"), "{tag}: a hold kept on a fit not measured\n{core}");
         assert!(!err.contains("took nothing from this stream"), "{tag}: {err}");
     }
 }

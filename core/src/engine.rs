@@ -2904,8 +2904,7 @@ impl Engine {
             // nothing more (`Pump::precut`)
             if Self::spot_precut(s, c) {
                 on_renderer += 1;
-                // (kept with a fit to land on: the cut's hold is a kept one, `service_render`)
-                kept += c.rout.as_ref().is_some_and(|r| r.kept_cut && r.landing_off().is_some()) as usize;
+                kept += c.rout.as_ref().is_some_and(|r| r.kept_cut) as usize;
                 continue;
             }
             // where a frame written now goes: the timeline (e less the driver point), the
