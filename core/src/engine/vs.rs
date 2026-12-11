@@ -1065,6 +1065,17 @@ impl Engine {
             // dry and starts over while Kodi caches; it lands at once on the fit kept)
             // (Kodi's flush is a prepare, a GEN: for such a renderer its cut is the seek's too)
             let kept = ro.keeps && ro.settled_off.is_some();
+            // A hold whose latch this one replaced is gone here, in the tick that applied it, as
+            // the tick after says (its promise was for the frames this cut dropped): the seek's
+            // own hold takes its place. Left to the next tick, the seek had none: the release
+            // ran on over the empty ring past the cut, the renderer read all of it and the clock
+            // stopped as for a stream run dry, and the next cut found no clock to keep: the
+            // next timed start started the renderer over (the box, soak14 12-10: a seek 2 ms
+            // after a timed start's answer, before its first frame)
+            if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
+                ro.hold = None;
+                log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
+            }
             if (seek || kept) && !renderer_gone && ro.hold.is_none() && (ro.settled_off.is_none() || pump.precut || kept) && pump.pending_fill.is_none() {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
                 ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since: now });

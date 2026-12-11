@@ -380,6 +380,12 @@ impl Pump {
         }
         if cut_from.is_some() {
             self.stats.cuts += 1;
+            // a cut of the player's own after the timed start's (a seek again before its first
+            // frame: Kodi's DROP): the timed start is over, its carrier cut with the rest. Its
+            // precut kept, the seek's FLUSH after it was taken for the start's own and made no
+            // hold, and the next timed start's cut was not made at all (the box, soak14 12-10:
+            // that start waited for a latency measured again, a DEFECT at 461 ms)
+            (self.precut, self.spot_answered) = (false, false);
         }
         // GEN and FLUSH: the cut goes out now; the fill to the floor and the
         // insertion wait for the holder to have cut (finish_fill). What the live re-lands

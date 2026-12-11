@@ -270,6 +270,51 @@ fn a_timed_start_on_a_renderer_keeping_its_latency_is_answered_at_once() {
     }
 }
 
+/// A seek right after a timed start's answer, before its first frame (Kodi's seek again, the
+/// box's soak14 12-10: 2 ms after), then another timed start: the seek's latch ends the first
+/// start's hold, and the seek's own hold takes its place in the same tick, the renderer fed
+/// silence at the release clock while Kodi caches. So the second start's cut is kept too and
+/// answered at once. Before, the seek had no hold (the old one still there when the seek's was
+/// made, dropped only the tick after): the release ran on over the empty ring, the renderer read
+/// all of it, the release clock stopped as for a stream run dry, and the second start's cut found
+/// no clock to keep: the renderer started over, the answer waited for its latency measured again
+#[test]
+fn a_seek_before_a_timed_starts_first_frame_keeps_the_renderers_latency_for_the_next() {
+    let tag = "spot_keeps_seek_in_hold";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let start = rig.start_file().display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1"]);
+    wait_for(&rig, "core.log", "renderer attached", 5);
+    // the second start's event at the same instant of the stream: it comes before the first's
+    // first frame is written (Kodi's 5 ms after its answer)
+    let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300,1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", "5"];
+    let (out, _log) = rig.client("c", &args);
+    let err = String::from_utf8_lossy(&out.stderr).to_string();
+    let text = rig.read("c.client");
+    let _ = stub.kill();
+    rig.stop();
+    assert!(out.status.success(), "{tag}: {err}");
+    let core = rig.read("core.log");
+    eprintln!("{}", core.lines().filter(|l| l.contains("timed start") || l.contains("held") || l.contains("kept by") || l.contains("latch while") || l.contains("on the renderer,") || l.contains("released")).collect::<Vec<_>>().join("\n"));
+    let cuts: Vec<&str> = core.lines().filter(|l| l.contains("the timed start's cut at client frame")).collect();
+    assert_eq!(cuts.len(), 2, "{tag}: two timed starts: {cuts:#?}");
+    assert!(core.contains("a latch while the renderer's latency was measured: no landing"), "{tag}: the seek did not come in the first start's hold\n{core}");
+    assert!(cuts.iter().all(|l| l.contains("the renderer keeps its latency")), "{tag}: {cuts:#?}");
+    assert!(!core.contains("answered once the renderer's latency is measured again"), "{tag}: {core}");
+    assert!(!err.contains("DEFECT") && !core.contains("DEFECT"), "{tag}: {err}\n{core}");
+    // both answered at once
+    let took: Vec<f64> = text
+        .lines()
+        .filter(|l| l.starts_with("# spotstart seq"))
+        .filter_map(|l| {
+            let num = |k: &str| l.split_whitespace().skip_while(|w| *w != k).nth(1)?.parse::<f64>().ok();
+            Some((num("answered")? - num("asked")?) / 1e6)
+        })
+        .collect();
+    assert!(took.len() == 2 && took.iter().all(|&t| t < 3.0), "{tag}: answered after {took:?} ms");
+}
+
 /// Bitstreams on the renderer route with a renderer keeping its latency across a cut (E-AC-3 and
 /// MAT, the renderer decoding both: --codecs 0x1bc): the timed start answered at once (two core
 /// ticks, as for PCM), the new content's first burst out of the renderer at the instant answered
