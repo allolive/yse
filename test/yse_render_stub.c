@@ -214,6 +214,8 @@ struct ring {
 	/* when the ring came, and its first mapping published (--map-after-ms) */
 	uint64_t t_came;
 	int mapped;
+	/* yse_render.stood as last said (-1: not read yet) */
+	int stood;
 	/* --capture: the engine's input pending and what it computed not played yet */
 	uint8_t *cin, *cout;
 	uint64_t cin_n, cout_n;
@@ -468,6 +470,7 @@ static void take(int sock)
 		g->id = m.id;
 		g->fb = g->h->frame_bytes;
 		g->t_came = now_raw();
+		g->stood = -1;
 		if (!first_ring_at)
 			first_ring_at = g->t_came;
 		/* where the ring is read up to (a renderer taking a stream over reads
@@ -958,6 +961,13 @@ static int cut_next(struct ring *g, uint32_t cs, uint32_t *q, uint64_t *to, uint
 static void pass(struct ring *g)
 {
 	struct yse_render *h = g->h;
+	/* the player's clock standing with its session open, as the engine says it: each change */
+	int stood = (int)atomic_load_explicit(&h->stood, memory_order_acquire);
+	if (stood != g->stood) {
+		g->stood = stood;
+		LOG("ring %u: stood %d at %llu w %llu", g->id, stood, (unsigned long long)now_raw(),
+		    (unsigned long long)atomic_load_explicit(&h->w, memory_order_acquire));
+	}
 	relands(g);
 	/* frozen: nothing written, no mapping (its output is paused); a
 	 * deepening's frames read into its queue */

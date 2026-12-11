@@ -1474,6 +1474,10 @@ impl RenderOut {
     }
 
     /// the floor the renderer's output keeps (us), as the ring carries it (`yse_render.floor_us`)
+    pub fn set_stood(&self, stood: bool) {
+        self.h().stood.store(stood as u32, Ordering::Release);
+    }
+
     pub fn set_floor_us(&self, us: u32) {
         self.h().floor_us.store(us, Ordering::Release);
     }

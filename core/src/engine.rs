@@ -2490,6 +2490,22 @@ impl Engine {
         }
     }
 
+    /// The player's session open and its clock standing (`yse_render.stood`), on every render
+    /// ring, from the page as it is now: a ring the player opens while paused has nothing
+    /// written, as a sink kept open after a stop does, and only this tells the renderer which
+    /// (the box 12-10, soak14: 13 rings opened inside Kodi's pauses handed the output to the
+    /// TV's input). The page itself, not the clock's stop the core tracks (`clock_track`, which
+    /// needs the clock to have run in the session): opened paused and not started yet, the
+    /// player's stream waits for its clock all the same
+    fn publish_stood(&self) {
+        let stood = self.last_page.is_some_and(|p| p.session_active && p.picture.clock_speed == 0.0);
+        for c in self.streams.values() {
+            if let Some(ro) = c.rout.as_ref() {
+                ro.set_stood(stood);
+            }
+        }
+    }
+
     /// The floor the renderer's output keeps (`yse_render.floor_us`), on every render ring:
     /// past its driver point at a write it holds the FIFO of the backend it plays on and the
     /// pipeline target (a core and a holder tick and the worst lateness of each measured), so
@@ -3335,6 +3351,7 @@ impl Engine {
             self.report(now);
             self.reprobe_maps(now);
             self.publish_floor();
+            self.publish_stood();
             let ran = now_mono_ns().saturating_sub(woke);
             unsafe { (*self.sess).core_run.add(ran) };
             self.tick_run_max_ns = self.tick_run_max_ns.max(ran);

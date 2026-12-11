@@ -1052,6 +1052,49 @@ fn a_stream_opened_while_the_clock_stands_is_held_until_it_runs() {
     assert!(first > t_restart, "heard {:.2} ms before the clock ran", (t_restart - first) / 1e6);
 }
 
+/// The renderer is told the player's clock stands on a ring the player opens while it does
+/// (`yse_render.stood`): from that ring's first read until the clock runs, then not. A ring
+/// opened paused has nothing written at first, as a sink Kodi keeps open after a stop does,
+/// and binaurald took the two alike, handing the output to the TV's input inside Kodi's pauses
+/// (the box 12-10, soak14: 13 times); only the engine knows which it is. And the ring before,
+/// playing, says the clock runs
+#[test]
+fn a_ring_opened_while_the_clock_stands_says_so_until_it_runs() {
+    let Some((rig, _log, text)) = run_vs("vs_open_stopped_said", "5", "1.5:stopreopen:1000", &[], &[]) else { return };
+    let stub = rig.read("r.stub");
+    let clock = Clock::from_log(&text);
+    let (t_stop, t_restart) = *clock.stops.last().unwrap();
+    // each ring's changes in order: (ring, stood, at)
+    let said: Vec<(u32, u32, f64)> = stub
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let i = w.iter().position(|x| *x == "stood")?;
+            Some((w[i - 1].trim_end_matches(':').parse().ok()?, w[i + 1].parse().ok()?, w[i + 3].parse().ok()?))
+        })
+        .collect();
+    eprintln!("stood: {said:?}; the clock stopped {t_stop:.0}, ran again {t_restart:.0}");
+    let rings: Vec<u32> = said.iter().fold(Vec::new(), |mut v, &(r, _, _)| {
+        if !v.contains(&r) {
+            v.push(r);
+        }
+        v
+    });
+    assert!(rings.len() >= 2, "a ring before the reopen and one after: {said:?}");
+    let first = rings[rings.len() - 2];
+    let reopened = *rings.last().unwrap();
+    // the ring that played says the clock runs, up to the stop
+    assert!(said.iter().any(|&(r, v, t)| r == first && v == 0 && t < t_stop), "{said:?}");
+    // the reopened one: standing from its first read, running once the clock does, and not
+    // before (a core tick and a stand-in's pass after the restart at most)
+    let mine: Vec<(u32, f64)> = said.iter().filter(|s| s.0 == reopened).map(|s| (s.1, s.2)).collect();
+    assert_eq!(mine.first().map(|m| m.0), Some(1), "the reopened ring's first word: {mine:?}");
+    assert!(mine[0].1 < t_restart, "{mine:?}");
+    let ran = mine.iter().find(|m| m.0 == 0).unwrap_or_else(|| panic!("never said the clock runs: {mine:?}"));
+    assert!(ran.1 >= t_restart && ran.1 - t_restart < 20e6, "said the clock runs {:.2} ms from its restart", (ran.1 - t_restart) / 1e6);
+    assert_eq!(mine.iter().filter(|m| m.0 == 1).count(), 1, "said standing again: {mine:?}");
+}
+
 /// The same with the sink writing content for 4 s with the clock stopped, longer than the ring
 /// holds (3 s): the wait overflows, said loudly, and it is released from the hold point, nothing
 /// dropped. The fill it ended at is kept, as the pause hold's overflow keeps it: the player's

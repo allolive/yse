@@ -758,7 +758,8 @@ pub struct Render {
     /// proto 6, renderer-written, a seqlock (odd while written): its held output went on
     /// `resumed_ns` after the instant the RESUME of instant `resumed_t_ns` asked (+ late)
     pub resumed_seq: AtomicU32,
-    pub _r6: u32,
+    /// core-written, every tick: the player's session open and its clock standing (yse_shm.h)
+    pub stood: AtomicU32,
     pub resumed_t_ns: i64,
     pub resumed_ns: i64,
 }

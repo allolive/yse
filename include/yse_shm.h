@@ -794,7 +794,13 @@ struct yse_render {
 	 * another release is not this one's), moves the ring's timing by it (the told delay with
 	 * it), and owes back what is late, as for a release it measured itself */
 	YSE_ATOMIC(uint32_t) resumed_seq;
-	uint32_t _r6;
+	/* Core-written, every tick: 1 while the player's session is open and its clock stands
+	 * (paused, or opened and not started yet; the player's page: session_active, its clock's
+	 * speed 0), 0 while it runs or no session is open (an older core: always 0). A ring with
+	 * nothing written while it says 1 is the player's stream waiting for its clock, not a sink
+	 * kept open with nothing to play (after a stop: no session): a ring the player opens while
+	 * paused (a seek, an audio stream change, Virtual Sound on) reads as both otherwise */
+	YSE_ATOMIC(uint32_t) stood;
 	int64_t resumed_t_ns;
 	int64_t resumed_ns;
 };
