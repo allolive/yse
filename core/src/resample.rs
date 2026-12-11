@@ -32,7 +32,11 @@
 //! - A step of the instant the caller knows (`known_step`: the renderer's timing moved as a
 //!   whole, as it says) is no noise of the reads: it is walked out at once at the speed's limit
 //!   (`MOST`, less what the rest of the speed takes), whatever its size, inside the deadband too,
-//!   and kept out of what the loop sees (its displacement, its drift) until it is.
+//!   and kept out of what the loop sees (its displacement, its drift) until it is. Once through,
+//!   it is checked (`walk_check`, `walk_missed`): the displacement the loop sees in the first
+//!   window after it stands where the window before it and the loop's own speed since put it
+//!   when the told instant stepped by the step and the walk moved the copy by it; off by about
+//!   the step when either did not.
 //!
 //! Nothing here allocates once made.
 
@@ -155,6 +159,14 @@ pub fn put(b: &mut [u8], format: i32, v: f64) {
     }
 }
 
+/// A known step's walk, checked (`Follow::walk_check`: its size and how far it left the copy,
+/// ns), missed: the copy left nearer the step's size than none, and by half a frame or more
+/// (`npf` ns), what a placement itself puts a frame to. The told instant did not step with the
+/// renderer's timing, or the walk was not played
+pub fn walk_missed(size: f64, off: f64, npf: f64) -> bool {
+    off.abs() > (size.abs() / 2.0).max(npf / 2.0)
+}
+
 /// The speed's loop: the copy's displacement in, the speed off 1 out (positive: the stream read
 /// faster, heard sooner)
 #[derive(Clone, Copy, Debug, Default)]
@@ -177,6 +189,28 @@ pub struct Follow {
     walk_rate: f64,
     at: Option<u64>,
     dt: u64,
+    /// what the loop's own speed and the drift it cancels have moved the copy by (ns, as `step`'s
+    /// displacement), run on at each step, and its mean over the window filling and the last
+    own: f64,
+    own_rate: f64,
+    sum_own: f64,
+    last_own: f64,
+    /// a known step's walk under way, to be checked once it is through (`walk_check`)
+    check: Option<WalkCheck>,
+    /// a walk checked: its size, and how far the displacement it left stands from where the
+    /// one before it and the loop's own speed put it (ns, as `step`'s displacement)
+    walked: Option<(f64, f64)>,
+}
+
+/// A known step's walk (`Follow::known_step`) as it goes: its size (ns), the displacement the
+/// loop saw in the window before it and what its own speed had moved it by then, and when the
+/// walk was through
+#[derive(Clone, Copy, Debug)]
+struct WalkCheck {
+    size: f64,
+    before: f64,
+    own_before: f64,
+    through: Option<u64>,
 }
 
 impl Follow {
@@ -189,21 +223,42 @@ impl Follow {
             self.dt = now.saturating_sub(t0);
             let left = self.walk - self.walk_rate * self.dt as f64;
             self.walk = if left * self.walk > 0.0 { left } else { 0.0 };
+            // (the clock's drift moves the copy later, the loop's own speed sooner)
+            self.own += (self.drift - self.own_rate) * self.dt as f64;
         }
         self.at = Some(now);
+        if let Some(c) = self.check.as_mut()
+            && c.through.is_none()
+            && self.walk == 0.0
+        {
+            c.through = Some(now);
+        }
         // (the loop sees what is not the known step)
         let d_ns = d_ns - self.walk;
         if self.n == 0 {
             self.since = now;
         }
         self.sum += d_ns;
+        self.sum_own += self.own;
         self.n += 1;
         if now.saturating_sub(self.since) < WINDOW_NS {
             return self.speed(ff);
         }
         let d = self.sum / self.n as f64 / 1e9;
+        let own = self.sum_own / self.n as f64;
         let t = (self.since + now) / 2;
-        (self.sum, self.n) = (0.0, 0);
+        // the first window wholly after a known step's walk: the displacement the loop sees
+        // stands where the window before the step and the loop's own speed since put it, when
+        // the told instant stepped by the step and the walk moved the copy by it. Off by about
+        // the step: one of the two did not happen
+        if let Some(c) = self.check
+            && c.through.is_some_and(|e| self.since >= e)
+        {
+            self.walked = Some((c.size, d * 1e9 - c.before - (own - c.own_before)));
+            self.check = None;
+        }
+        (self.sum, self.sum_own, self.n) = (0.0, 0.0, 0);
+        self.last_own = own;
         if let Some((d0, t0)) = self.last {
             let dt = (t - t0) as f64 / 1e9;
             if dt > 0.0 {
@@ -226,13 +281,16 @@ impl Follow {
         let room = if self.walk > 0.0 { MOST - base } else { -MOST - base };
         let want = if self.dt > 0 { self.walk / self.dt as f64 } else { room };
         self.walk_rate = if self.walk > 0.0 { want.min(room) } else if self.walk < 0.0 { want.max(room) } else { 0.0 };
+        self.own_rate = base - ff;
         self.rate = base + self.walk_rate;
         self.rate
     }
 
     /// a placement (a seek, a resume): the displacement counts from here, the drift is the clock's
     pub fn reanchor(&mut self) {
-        (self.sum, self.n, self.last) = (0.0, 0, None);
+        (self.sum, self.sum_own, self.n, self.last) = (0.0, 0.0, 0, None);
+        // (nothing before it to check a walk against)
+        self.check = None;
     }
 
     /// a placement: on the instant as it is now, nothing known left to walk; the displacement
@@ -246,6 +304,27 @@ impl Follow {
     /// walked out at the speed's limit from the next step on, kept out of the loop meanwhile
     pub fn known_step(&mut self, d_ns: f64) {
         self.walk += d_ns;
+        // (checked once through against the window before it, or what there is of the one
+        // filling where none was full since a placement: nothing yet, nothing to check by)
+        let before = match self.last {
+            Some((d, _)) => Some((d * 1e9, self.last_own)),
+            None if self.n > 0 => Some((self.sum / self.n as f64, self.sum_own / self.n as f64)),
+            None => None,
+        };
+        match (self.check.as_mut(), before) {
+            (Some(c), _) => (c.size, c.through) = (c.size + d_ns, None),
+            (None, Some((before, own_before))) => self.check = Some(WalkCheck { size: d_ns, before, own_before, through: None }),
+            (None, None) => {}
+        }
+    }
+
+    /// A known step's walk checked once it is through (`known_step`): its size (ns) and how far
+    /// the displacement after it stands from where the displacement before it and the loop's
+    /// own speed put it. About nothing when the told instant stepped by the step and the walk
+    /// moved the copy by it; about the step's size when either did not (the instant told
+    /// without the step, the walk walking the copy off it; the walk not played)
+    pub fn walk_check(&mut self) -> Option<(f64, f64)> {
+        self.walked.take()
     }
 }
 
@@ -372,6 +451,62 @@ mod tests {
                 assert!(after < 0.01 && f.drift.abs() < 1e-9, "{after} {}", f.drift);
             } else {
                 assert!((after - frames).abs() < 1e-6, "{after}");
+            }
+        }
+    }
+
+    /// A known step's walk checked once through: the told instant stepping by it and the copy
+    /// walked out (the copy's clock 30 ppm off, the loop engaged on it) leaves the displacement
+    /// where it was, within a hundredth of the step; the instant told without the step (the walk
+    /// walks the copy off it) or the walk not played (the speed not applied) leaves it off by
+    /// more than half the step, a missed walk, each under the deadband (14 frames) and over it
+    /// (288); and each with the step 5 ms after a placement (a resume's renderer going on early),
+    /// checked against what the loop had seen since
+    #[test]
+    fn a_known_steps_walk_is_checked_against_the_told_instant() {
+        let npf = 1e9 / 48000.0;
+        for (frames, placed) in [(14.0, false), (288.0, false), (14.0, true), (288.0, true)] {
+            for (told, played) in [(true, true), (false, true), (true, false)] {
+                let mut f = Follow::default();
+                let (mut d, dt) = (0.0f64, 1_000_000u64);
+                let step = frames * npf / 1e9;
+                let at = 20_000u64;
+                let mut got = None;
+                for k in 0..(at + 10_000) {
+                    let now = k * dt;
+                    if placed && k == at - 5 {
+                        f.placed();
+                    }
+                    if k == at {
+                        if told {
+                            d += step;
+                        }
+                        f.known_step(step * 1e9);
+                    }
+                    let r = f.step(d * 1e9, now, 0.0);
+                    // (the copy's clock 30 ppm slow; the speed moves it as played: the walk's part
+                    // not, when the walk is not played)
+                    let moved = if played { r } else { r - f.walk_rate };
+                    d += (30e-6 - moved) * dt as f64 / 1e9;
+                    if let Some(w) = f.walk_check() {
+                        got = Some(w);
+                    }
+                }
+                let (size, off) = got.unwrap_or_else(|| panic!("{frames} {told} {played}: never checked"));
+                eprintln!("{frames} frames, placed just before {placed}, told {told}, played {played}: the walk of {:.1} frames left the copy {:+.4} frames off", size / npf, off / npf);
+                assert!(f.engaged && (size - step * 1e9).abs() < 1e-6, "{size}");
+                // (told and played, off by what the drift's estimate is still off over the walk,
+                // which lasts the step over MOST: the loop engaged 3 s before the step, its drift
+                // filtered over TAU_DRIFT_S, a few ppm off, a few thousandths of the step)
+                assert_eq!(walk_missed(size, off, npf), !(told && played), "{}", off / npf);
+                if told && played {
+                    assert!(off.abs() < 0.01 * size, "{}", off / npf);
+                } else {
+                    // (off the way the step was missed: the copy later for a walk not played,
+                    // sooner for an instant told without it; less than the whole step where the
+                    // loop read some of it over a long walk as the clock's drift)
+                    assert!(off * if told { 1.0 } else { -1.0 } > 0.0, "{}", off / npf);
+                }
             }
         }
     }

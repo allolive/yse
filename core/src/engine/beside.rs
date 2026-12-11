@@ -683,6 +683,15 @@ impl Engine {
                 }
                 b.shifted = shifted;
                 b.follow.step(d, now, ff);
+                // (a known step's walk through: the told instant stepped with the renderer's
+                // timing and the walk moved the copy by it, or the copy is left off by the step)
+                if let Some((size, off)) = b.follow.walk_check() {
+                    if crate::resample::walk_missed(size, off, npf) {
+                        log!("DEFECT stream {s}: HDMI alongside: a walk of {:+.3} ms (the renderer's timing moved) left the copy {:+.3} ms off its instant: the told instant did not step with it, or the walk was not played", size / 1e6, off / 1e6);
+                    } else {
+                        log!("stream {s}: HDMI alongside: the walk of {:+.3} ms through, the copy {:+.4} ms from where it stood", size / 1e6, off / 1e6);
+                    }
+                }
             } else if self.render_by_trim != Some(true)
                 && let Some(ro) = c.rout.as_ref()
             {
