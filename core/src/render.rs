@@ -3051,6 +3051,84 @@ mod tests {
         }
     }
 
+    /// The renderer route's rate loop closed through the mapping's fit (`read_mapping`,
+    /// `displacement_ns`) and the rate law (`trim::RenderRate`): a renderer whose output clock
+    /// is `out_ppm` off (positive: fast, its content heard earlier and earlier), which plays the
+    /// rate asked a publish later and says when each frame is heard as it is (its resampler's
+    /// ratio and hold in it: yse_shm.h, `rate_ask_ppb`), its publishes 10 ms apart and 0.3 ms
+    /// jittered as the box's are. A renderer that tells its resampler's hold as its mean says
+    /// the rate's effect only in steps of a pass (binaurald before 12-10: 64 frames, 1.33 ms),
+    /// each taken for a new latency (`FIT_JUMP_NS`): the drift measured is then the clock less
+    /// the rate, the rate asked runs to its budget and stays there. Returns (the rate applied at the end, the drift measured, the audio's displacement
+    /// heard over the last minute: least and most, ms)
+    fn rate_loop(out_ppm: f64, secs: f64) -> (f64, f64, f64, f64) {
+        use crate::landing::Trim;
+        let mut r = ro();
+        let npf = r.npf;
+        let mut law = crate::trim::RenderRate::default();
+        let eps = out_ppm * 1e-6;
+        let (lat, step) = (100e6, 10_000_000u64);
+        let t0 = 2_000_000_000u64;
+        // content heard by the renderer's output at the instant `t` (fractional frames): its
+        // clock and the rate applied, integrated
+        let (mut heard, mut applied, mut asked) = (0.0f64, 0.0f64, 0.0f64);
+        let mut jit = 0x2545F491u64;
+        let (mut lo, mut hi) = (f64::MAX, f64::MIN);
+        let mut t = t0;
+        while ((t - t0) as f64) < secs * 1e9 {
+            t += step;
+            heard += step as f64 * (1.0 + eps) * (1.0 + applied) / npf;
+            // the frame heard `lat` from now, said heard then
+            let k = (heard + lat * (1.0 + eps) * (1.0 + applied) / npf).floor();
+            let exact = t as f64 + lat - (heard + lat * (1.0 + eps) * (1.0 + applied) / npf - k) * npf;
+            jit ^= jit << 13;
+            jit ^= jit >> 7;
+            jit ^= jit << 17;
+            let j = (jit % 600_001) as f64 - 300_000.0;
+            map_at(&mut r, k as i64, (exact + j) as u64, true, t);
+            // the audio's displacement as heard (positive: later), against the nominal content line
+            let d_true = (t - t0) as f64 - heard * npf;
+            if ((t - t0) as f64) > (secs - 60.0) * 1e9 {
+                (lo, hi) = (lo.min(d_true), hi.max(d_true));
+            }
+            if let Some(d) = r.displacement_ns() {
+                law.set_applied(applied);
+                law.residual_measured(0.0, d, t);
+            }
+            // played a publish later
+            applied = asked;
+            asked = law.ask;
+        }
+        (applied, law.drift(), lo / 1e6, hi / 1e6)
+    }
+
+    /// The loop on a renderer that says when it plays as it is: the drift it measures is its
+    /// output's clock and the rate asked cancels it, the audio held inside the deadband, at
+    /// 0, 50 and 100 ppm either way. Past the rate's budget (150 ppm) the rate stands at the
+    /// budget, the drift measured still the clock's (no runaway), the audio walking off at the
+    /// difference alone
+    #[test]
+    fn the_renderers_rate_cancels_its_output_clock_through_the_fit() {
+        let budget = crate::trim::RENDER_BUDGET;
+        for ppm in [0.0, 50.0, -50.0, 100.0, -100.0, 150.0, -150.0] {
+            let (applied, drift, lo, hi) = rate_loop(ppm, 300.0);
+            eprintln!("output {ppm:+.0} ppm: applied {:+.2} ppm, drift measured {:+.2} ppm, the audio over the last minute {lo:+.3}..{hi:+.3} ms", applied * 1e6, drift * 1e6);
+            // the drift measured is the clock's (positive: the audio later, a slow clock)
+            assert!((drift * 1e6 + ppm).abs() < 2.0, "{ppm}: drift {}", drift * 1e6);
+            if ppm.abs() * 1e-6 <= budget {
+                assert!((applied * 1e6 + ppm).abs() < 2.0, "{ppm}: applied {}", applied * 1e6);
+                // (the publishes' jitter leaves the drift measured a ppm or two off; at the
+                // budget's edge, 100 ppm, nothing is left to walk that back: 0.24 ms past it)
+                assert!(lo.abs().max(hi.abs()) < crate::trim::DEADBAND_S * 1e3 + 0.35, "{ppm}: {lo}..{hi}");
+            } else {
+                assert!((applied.abs() - budget).abs() < 1e-9 && applied * ppm < 0.0, "{ppm}: applied {}", applied * 1e6);
+                // over the minute the audio moves by the clock past the budget, and no more
+                let moved = (hi - lo) / 60.0 * 1e3;
+                assert!((moved - (ppm.abs() - budget * 1e6)).abs() < 3.0, "{ppm}: moved {moved} ppm");
+            }
+        }
+    }
+
     #[test]
     fn a_new_renderer_latency_restarts_the_fit() {
         let mut r = ro();
