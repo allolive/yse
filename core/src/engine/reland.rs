@@ -32,7 +32,7 @@ use super::*;
 use crate::render::RenderOut;
 
 /// the fade before the cut: binaurald's stop ramp (audio.rs FADE_10MS = RATE / 100,
-/// continuity.rs GAP_FADE), the user's decision for every lip-sync cut (OPTION2-DESIGN.md)
+/// continuity.rs GAP_FADE), the user's decision for every lip-sync cut (README.md, "The live re-land")
 pub const FADE_NS: u64 = 10_000_000;
 
 /// what a live re-land did this tick

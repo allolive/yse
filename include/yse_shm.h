@@ -763,7 +763,7 @@ struct yse_render {
 	 * released. The renderer reads reland_seq (acquire), then each record it has not seen,
 	 * oldest first, before it reads past the record's mark. A record is overwritten
 	 * YSE_RELANDS later only once the renderer's reads (r) are past its mark: the core
-	 * waits for that before a live re-land. See PROTO5.md for the reading rules */
+	 * waits for that before a live re-land. The reading rules: README.md, "The live re-land" */
 	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
 	/* Proto 4 and 5 (a renderer reading the newest cut alone; one of 6 reads `cut`, and the
 	 * core writes no cut_skip on its ring).

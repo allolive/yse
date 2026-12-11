@@ -83,6 +83,39 @@ starts the holder and the core as systemd services.
 - The core says `READY=1` to systemd once it advertises what the backends
   offer, so a player ordered after it names its device from the engine.
 
+## The live re-land (proto 5)
+
+A SET that moves the Virtual Sound offset while a stream plays on the renderer
+route moves the stream's content at once (`core/src/engine/reland.rs`): the H
+the stream should have against the H in force, dH, goes in right after the
+render ring's newest frame, as silence (later) or the player's next frames
+dropped (sooner). An offset that moves H by no whole frame does nothing.
+
+- **Olivier's decision.** A delay change is applied at once; this is the
+  only place silence is put in or frames left out. It does not wait for a
+  quiet moment and is not walked in by the rate.
+
+- **The fade.** Every lip-sync cut fades the ring's last 10 ms before the
+  cut (the renderer's own stop ramp, `render::fade_gain`): a cut with no fade
+  clicks. A bitstream has none (its bursts are whole).
+- **The told delay** never moves: the timeline's `hide_shift` takes dH in the
+  same publish as the frames that move by it.
+- **The record.** Each cut, each landing and the ring's start write a record
+  (`yse_render.reland`, kind LIVE, LANDING or START): the ring frame it marks,
+  the frames inserted or dropped there, and the offset the content is fed
+  early by from that frame on. The core writes record `reland_seq + 1` into
+  slot `(reland_seq + 1) % YSE_RELANDS` whole, then moves `reland_seq` to it
+  (release), all before any frame from its mark is released; it overwrites a
+  slot only once the renderer's reads (`r`) are past the old record's mark.
+- **Reading the records.** The renderer reads `reland_seq` (acquire); then,
+  oldest first, each record after the last it took: the record, then
+  `reland_seq` again (acquire). The record is record `q`'s only while that
+  second read is under `q + YSE_RELANDS - 1` (the writer of `q + YSE_RELANDS`
+  starts on the slot once `reland_seq` is `q + YSE_RELANDS - 1`); else it was
+  overwritten under the reader (a renderer `YSE_RELANDS` records behind),
+  which the renderer treats as a defect, taking the newest. It applies each
+  record before it reads past the record's mark.
+
 ## Using it from a player
 
 An `asound.conf` entry (the values shown are the defaults):
