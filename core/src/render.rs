@@ -860,6 +860,7 @@ pub const LAND_SAMPLES: usize = 16;
 
 impl RenderOut {
     /// a ring of `seconds` of the stream's format
+    #[allow(clippy::too_many_arguments)]
     pub fn new(fmt: &crate::route::StreamFormat, fb: usize, slot: u32, id: u32, lead_ns: i64, declared_ns: i64, proto: u32, tick_ns: u64) -> io::Result<RenderOut> {
         let ring_frames = (fmt.rate as u64 * 3).max(4096);
         // (the repay's lines over the reads of the frames the ring holds: one a tick, `owed_ask`,
@@ -2180,7 +2181,10 @@ type TeeBuf = (u32, u32, usize, Vec<u8>);
 /// at each stream's start on the renderer route, and every fresh page then faulted in on the
 /// tick at its first write. A thread at normal priority makes the ring and touches all its
 /// pages; the tick asks, and takes it at a later tick (its caller is called again each tick
-/// until then). The channels are bounded: their slots are allocated once, here
+/// until then). The channels are bounded: their slots are allocated once, here. Neither side
+/// waits on the other: what the tick hands back (a ring or a tee to free) when the maker's
+/// queue is full is parked (`spill`) and handed on at a later tick, and a ring or tee made
+/// that the tick has no room for is freed by the maker, the tick asking again (`lost`)
 pub struct RingMaker {
     tx: std::sync::mpsc::SyncSender<RingJob>,
     rx: std::sync::mpsc::Receiver<(RingAsk, io::Result<RenderOut>)>,
@@ -2190,49 +2194,150 @@ pub struct RingMaker {
     buf_rx: std::sync::mpsc::Receiver<TeeBuf>,
     buf_asked: [Option<(u32, usize)>; MAX_STREAMS],
     buf_ready: [Option<TeeBuf>; MAX_STREAMS],
+    /// rings and tees to free that the maker's queue had no room for, handed on first at the
+    /// next call; nothing new is asked meanwhile. Made with room for all there can be
+    /// (`SPILL`): never grown on the tick
+    spill: Vec<RingJob>,
+    /// results the maker freed for want of room in their channel (its count), and the count
+    /// last seen here: what was asked is asked again
+    lost: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    lost_seen: u32,
+}
+
+/// What the tick can have to hand back at once, every ring and tee there can be: those it
+/// holds (a ring ready and a tee ready for each stream slot, a tee in each slot's HDMI copy),
+/// those made and not taken yet (each result channel's MAX_STREAMS), and those still to be
+/// made, each from an ask in the maker's queue (2 * MAX_STREAMS) or in its hands (1). Nothing
+/// is asked while anything is parked, so no more are made than were asked before
+const SPILL: usize = 3 * MAX_STREAMS + 2 * MAX_STREAMS + 2 * MAX_STREAMS + 1;
+
+/// the job a full or closed queue refused
+fn job_of(e: std::sync::mpsc::TrySendError<RingJob>) -> RingJob {
+    match e {
+        std::sync::mpsc::TrySendError::Full(j) | std::sync::mpsc::TrySendError::Disconnected(j) => j,
+    }
+}
+
+/// The maker's thread: each job in turn. A result the tick has no room for (its channel full:
+/// the tick has not taken those before it) is freed here and counted (`lost`), never waited
+/// on. Returns when the tick's side is gone
+fn ring_maker_serve(
+    jobs: std::sync::mpsc::Receiver<RingJob>,
+    done: std::sync::mpsc::SyncSender<(RingAsk, io::Result<RenderOut>)>,
+    buf_done: std::sync::mpsc::SyncSender<TeeBuf>,
+    lost: &std::sync::atomic::AtomicU32,
+) {
+    use std::sync::mpsc::TrySendError;
+    for j in jobs {
+        let sent = match j {
+            RingJob::Make(a) => {
+                let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns, a.proto, a.tick_ns).inspect(|ro| ro.prefault());
+                done.try_send((a, r)).map_err(|e| matches!(e, TrySendError::Disconnected(_)))
+            }
+            RingJob::Drop(ro) => {
+                drop(ro);
+                Ok(())
+            }
+            RingJob::Buf(slot, id, n) => {
+                let mut b = vec![0u8; n];
+                // (calloc's pages are the zero page until written: each written once
+                // here, so none faults in on the tick)
+                for k in (0..n).step_by(4096) {
+                    unsafe { std::ptr::write_volatile(b.as_mut_ptr().add(k), 0) };
+                }
+                buf_done.try_send((slot, id, n, b)).map_err(|e| matches!(e, TrySendError::Disconnected(_)))
+            }
+            RingJob::DropBuf(b) => {
+                drop(b);
+                Ok(())
+            }
+        };
+        match sent {
+            Ok(()) => {}
+            // (the result, in the error, freed here)
+            Err(false) => {
+                lost.fetch_add(1, Ordering::Release);
+            }
+            Err(true) => return,
+        }
+    }
 }
 
 impl RingMaker {
     pub fn start() -> RingMaker {
-        let (tx, jobs) = std::sync::mpsc::sync_channel::<RingJob>(2 * MAX_STREAMS);
-        let (done, rx) = std::sync::mpsc::sync_channel(MAX_STREAMS);
-        let (buf_done, buf_rx) = std::sync::mpsc::sync_channel::<TeeBuf>(MAX_STREAMS);
+        let (m, jobs, done, buf_done) = RingMaker::unserved();
+        let lost = m.lost.clone();
         std::thread::Builder::new()
             .name("yse-rings".into())
             .spawn(move || {
                 crate::log::off_the_tick();
-                for j in jobs {
-                    match j {
-                        RingJob::Make(a) => {
-                            let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns, a.proto, a.tick_ns).inspect(|ro| ro.prefault());
-                            if done.send((a, r)).is_err() {
-                                return;
-                            }
-                        }
-                        RingJob::Drop(ro) => drop(ro),
-                        RingJob::Buf(slot, id, n) => {
-                            let mut b = vec![0u8; n];
-                            // (calloc's pages are the zero page until written: each written once
-                            // here, so none faults in on the tick)
-                            for k in (0..n).step_by(4096) {
-                                unsafe { std::ptr::write_volatile(b.as_mut_ptr().add(k), 0) };
-                            }
-                            if buf_done.send((slot, id, n, b)).is_err() {
-                                return;
-                            }
-                        }
-                        RingJob::DropBuf(b) => drop(b),
-                    }
-                }
+                ring_maker_serve(jobs, done, buf_done, &lost);
             })
             .expect("the ring maker thread");
-        RingMaker { tx, rx, asked: Default::default(), ready: Default::default(), buf_rx, buf_asked: Default::default(), buf_ready: Default::default() }
+        m
+    }
+
+    /// the tick's side, and the maker's ends of its channels (`ring_maker_serve`)
+    #[allow(clippy::type_complexity)]
+    fn unserved() -> (RingMaker, std::sync::mpsc::Receiver<RingJob>, std::sync::mpsc::SyncSender<(RingAsk, io::Result<RenderOut>)>, std::sync::mpsc::SyncSender<TeeBuf>) {
+        let (tx, jobs) = std::sync::mpsc::sync_channel::<RingJob>(2 * MAX_STREAMS);
+        let (done, rx) = std::sync::mpsc::sync_channel(MAX_STREAMS);
+        let (buf_done, buf_rx) = std::sync::mpsc::sync_channel::<TeeBuf>(MAX_STREAMS);
+        let m = RingMaker {
+            tx,
+            rx,
+            asked: Default::default(),
+            ready: Default::default(),
+            buf_rx,
+            buf_asked: Default::default(),
+            buf_ready: Default::default(),
+            spill: Vec::with_capacity(SPILL),
+            lost: Default::default(),
+            lost_seen: 0,
+        };
+        (m, jobs, done, buf_done)
+    }
+
+    /// what is parked handed on, as far as the maker's queue has room; what the maker freed
+    /// unasked for asked again
+    fn hand_on(&mut self) {
+        while let Some(j) = self.spill.pop() {
+            if let Err(e) = self.tx.try_send(j) {
+                // (room: one was just taken out)
+                self.spill.push(job_of(e));
+                break;
+            }
+        }
+        let lost = self.lost.load(Ordering::Acquire);
+        if lost != self.lost_seen {
+            self.lost_seen = lost;
+            (self.asked, self.buf_asked) = Default::default();
+        }
+    }
+
+    /// a ring or a tee to free off the tick: to the maker, or parked until its queue has room
+    fn free(&mut self, j: RingJob) {
+        if !self.spill.is_empty() {
+            self.hand_on();
+        }
+        let j = match self.tx.try_send(j) {
+            Ok(()) => return,
+            Err(e) => job_of(e),
+        };
+        if self.spill.len() < self.spill.capacity() {
+            self.spill.push(j);
+        } else {
+            // (never: SPILL is all there can be)
+            crate::yse_log!("DEFECT ring maker: more to free than there can be ({}): freed on the tick", self.spill.len());
+            drop(j);
+        }
     }
 
     /// An HDMI copy's tee of `n` bytes for stream slot `slot` (id `id`), if it is made; asked now
     /// (once) if not. None until it is there. A tee of about a second and the player's ring
     /// (1.5 MB at 192 kHz in 2 channels of 32 bits) was allocated on the tick at each join
     pub fn take_buf(&mut self, slot: u32, id: u32, n: usize) -> Option<Vec<u8>> {
+        self.hand_on();
         while let Ok(got) = self.buf_rx.try_recv() {
             let k = got.0 as usize % MAX_STREAMS;
             if let Some(old) = self.buf_ready[k].replace(got) {
@@ -2249,25 +2354,26 @@ impl RingMaker {
             Some((_, _, _, old)) => self.drop_buf(old),
             None => {}
         }
-        if self.buf_asked[k] != Some((id, n)) && self.tx.try_send(RingJob::Buf(slot, id, n)).is_ok() {
+        if self.spill.is_empty() && self.buf_asked[k] != Some((id, n)) && self.tx.try_send(RingJob::Buf(slot, id, n)).is_ok() {
             self.buf_asked[k] = Some((id, n));
         }
         None
     }
 
     /// a tee no longer used, freed off the tick (one never made: nothing)
-    pub fn drop_buf(&self, b: Vec<u8>) {
+    pub fn drop_buf(&mut self, b: Vec<u8>) {
         if b.capacity() != 0 {
-            let _ = self.tx.try_send(RingJob::DropBuf(b));
+            self.free(RingJob::DropBuf(b));
         }
     }
 
     /// The ring asked for, if it is made; asked now (once) if not. None until it is there
     pub fn take(&mut self, a: RingAsk) -> Option<io::Result<RenderOut>> {
+        self.hand_on();
         while let Ok((got, r)) = self.rx.try_recv() {
             let k = got.slot as usize % MAX_STREAMS;
             if let Some((_, Ok(old))) = self.ready[k].replace((got, r)) {
-                let _ = self.tx.try_send(RingJob::Drop(old));
+                self.free(RingJob::Drop(old));
             }
         }
         let k = a.slot as usize % MAX_STREAMS;
@@ -2278,12 +2384,10 @@ impl RingMaker {
             }
             // made for what is no longer asked (the stream gone, its format or the renderer's
             // lead changed): unmapped off the tick
-            Some((_, Ok(old))) => {
-                let _ = self.tx.try_send(RingJob::Drop(old));
-            }
+            Some((_, Ok(old))) => self.free(RingJob::Drop(old)),
             Some((_, Err(_))) | None => {}
         }
-        if self.asked[k] != Some(a) && self.tx.try_send(RingJob::Make(a)).is_ok() {
+        if self.spill.is_empty() && self.asked[k] != Some(a) && self.tx.try_send(RingJob::Make(a)).is_ok() {
             self.asked[k] = Some(a);
         }
         None
@@ -3430,6 +3534,71 @@ mod tests {
         let heard = a.1 + (t as f64 - lat - a.0) / (b.0 - a.0) * (b.1 - a.1);
         let d_true = (t - t0) as f64 - lat - heard * npf;
         (worst, law.drift(), d_true / 1e6)
+    }
+
+    /// The maker's queue full (its thread behind): the tees handed back are parked, not freed
+    /// on the tick, and handed on in order once it has room, before anything new is asked; the
+    /// parking never grows. Before, a tee the full queue refused (try_send) was dropped where
+    /// it was, on the tick: some 1.5 MB freed there
+    #[test]
+    fn a_full_maker_queue_parks_what_the_tick_frees() {
+        let (mut m, jobs, _done, _buf_done) = RingMaker::unserved();
+        let cap = m.spill.capacity();
+        let more = 3;
+        for _ in 0..2 * MAX_STREAMS + more {
+            m.drop_buf(vec![7u8; 4096]);
+        }
+        assert_eq!((m.spill.len(), m.spill.capacity()), (more, cap));
+        // (nothing asked while anything is parked)
+        assert!(m.take_buf(0, 1, 4096).is_none());
+        let freed = |jobs: &std::sync::mpsc::Receiver<RingJob>| {
+            let (mut tees, mut asks) = (0, 0);
+            while let Ok(j) = jobs.try_recv() {
+                match j {
+                    RingJob::DropBuf(b) => tees += (b.len() == 4096) as usize,
+                    RingJob::Buf(..) => asks += 1,
+                    _ => panic!("another job"),
+                }
+            }
+            (tees, asks)
+        };
+        assert_eq!(freed(&jobs), (2 * MAX_STREAMS, 0));
+        // room again: the parked ones go first, then the ask
+        assert!(m.take_buf(0, 1, 4096).is_none());
+        assert_eq!(m.spill.len(), 0);
+        assert_eq!(freed(&jobs), (more, 1));
+        assert_eq!(m.spill.capacity(), cap);
+    }
+
+    /// The tick taking nothing (its result channel full): the maker frees what it made and goes
+    /// on to its next job, never waiting on the tick, and the tick asks again. Before, it sent
+    /// with a send that blocks: every ring and tee after it, and every one to free, waited
+    /// behind a result the tick would never take
+    #[test]
+    fn the_maker_never_waits_on_the_tick() {
+        let (mut m, jobs, done, buf_done) = RingMaker::unserved();
+        let lost = m.lost.clone();
+        let (fin, fin_rx) = std::sync::mpsc::channel();
+        let maker = std::thread::spawn(move || {
+            ring_maker_serve(jobs, done, buf_done, &lost);
+            let _ = fin.send(());
+        });
+        // (a tee for each slot and two more: the tick takes none)
+        for k in 0..MAX_STREAMS + 2 {
+            m.tx.send(RingJob::Buf(k as u32, 1, 64)).unwrap();
+        }
+        m.buf_asked[0] = Some((1, 64));
+        m.tx.send(RingJob::DropBuf(vec![0u8; 64])).unwrap();
+        let tx = std::mem::replace(&mut m.tx, std::sync::mpsc::sync_channel(1).0);
+        drop(tx);
+        // (a guard against a hang only: the maker returns at once once its queue is closed)
+        assert!(fin_rx.recv_timeout(std::time::Duration::from_secs(60)).is_ok(), "the maker waits on the tick");
+        maker.join().unwrap();
+        assert_eq!(m.lost.load(Ordering::Acquire), 2);
+        assert_eq!(std::iter::from_fn(|| m.buf_rx.try_recv().ok()).count(), MAX_STREAMS);
+        // what it freed is asked again
+        m.hand_on();
+        assert_eq!(m.buf_asked[0], None);
     }
 
     /// A release 6 ms late owed back (12 s at 500 ppm) by a renderer that plays the rate and
