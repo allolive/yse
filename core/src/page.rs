@@ -6,7 +6,7 @@ use std::fs::OpenOptions;
 use std::os::fd::OwnedFd;
 use std::path::Path;
 
-use crate::shm::{KPAGE_MAGIC, KPAGE_PROTO1_LEN, KPAGE_PROTO2_LEN, KPAGE_PROTO_GRID, KPAGE_PROTO_START, KPage, Map, seq_read};
+use crate::shm::{KPAGE_MAGIC, KPAGE_PROTO1_LEN, KPAGE_PROTO2_LEN, KPAGE_PROTO3_LEN, KPAGE_PROTO_GRID, KPAGE_PROTO_OFFSET, KPAGE_PROTO_START, KPage, Map, seq_read};
 
 /// one consistent read of the page
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
@@ -34,9 +34,9 @@ pub struct Picture {
     pub pair_raw_ns: i64,
 }
 
-/// The timed start's request as read (`Page::start`): start_seq, start_kind, start_frame and
-/// the grid (G, P) on proto 3.
-pub type StartAsk = (u32, u32, u64, Option<(i64, i64)>);
+/// The timed start's request as read (`Page::start`): start_seq, start_kind, start_frame, the
+/// grid (G, P) on proto 3, and the first frame's offset (ns, SPOT) on proto 4 (else 0).
+pub type StartAsk = (u32, u32, u64, Option<(i64, i64)>, i64);
 
 impl Picture {
     /// δ = t_vblank(frame) − t_due(pts), on CLOCK_MONOTONIC_RAW:
@@ -85,10 +85,11 @@ impl Page {
         }
         let q = self.ptr();
         let seq = unsafe { (*q).start_seq.load(std::sync::atomic::Ordering::Acquire) };
-        let grid = (proto >= KPAGE_PROTO_GRID && self.map.len >= std::mem::size_of::<KPage>())
+        let grid = (proto >= KPAGE_PROTO_GRID && self.map.len >= KPAGE_PROTO3_LEN)
             .then(|| (crate::rd!(q, start_grid_ns), crate::rd!(q, start_period_ns)))
             .filter(|g| g.1 > 0);
-        Some((seq, crate::rd!(q, start_kind), crate::rd!(q, start_frame), grid))
+        let offset = if proto >= KPAGE_PROTO_OFFSET && self.map.len >= std::mem::size_of::<KPage>() { crate::rd!(q, start_offset_ns) } else { 0 };
+        Some((seq, crate::rd!(q, start_kind), crate::rd!(q, start_frame), grid, offset))
     }
 
     pub fn read(&self) -> Option<Sample> {

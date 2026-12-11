@@ -22,14 +22,18 @@ fn a_route_change_before_the_stream_started_lets_it_start() {
     rig.start_core_env(&[("YSE_CORE_SWITCH", "claim")]);
     let t0 = Instant::now();
     let (out, log) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--seconds", "1"]);
-    let took = t0.elapsed();
+    // the client's own time: less what its start waited for rtkit's burst limit (the rig's,
+    // before the client may open anything; 4.5 s of one such run's 5.55, the stream's own 1.0 s
+    // and its 0.21 s drain on time, with other suites asking rtkit too)
+    let (all, rt) = (t0.elapsed().as_secs_f64(), rig.rt_waited("c").max(0.0));
+    let took = all - rt;
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let core = rig.read("core.log");
     rig.stop();
-    eprintln!("switch at claim: the client took {:.2} s; {} route change(s)", took.as_secs_f64(), core.matches("route change").count());
+    eprintln!("switch at claim: the client took {took:.2} s ({rt:.1} more waiting for rtkit); {} route change(s)", core.matches("route change").count());
     assert!(!stderr.contains("no acknowledgement"), "{stderr}");
     assert!(out.status.success(), "{stderr}");
-    assert!(took.as_secs_f64() < 3.0, "{took:?}");
+    assert!(took < 3.0, "{took:.2} s ({rt:.1} more waiting for rtkit)");
     assert!(core.contains("route change"), "the switch happened: {core}");
     assert!(!core.contains("route change backend 0 -> 0") && !core.lines().any(|l| l.contains("route change backend") && {
         let w: Vec<&str> = l.split_whitespace().collect();
@@ -135,28 +139,72 @@ fn a_new_stream_on_a_backend_still_playing_out_plays() {
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let t0 = Instant::now();
     let (out, log) = rig.client("c1", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--seconds", "1.5", "--seg", "1", "--first-write-after-ms", "600"]);
-    let took = t0.elapsed();
+    // less what its start waited for rtkit's burst limit (the rig's, as above)
+    let (all, rt) = (t0.elapsed().as_secs_f64(), rig.rt_waited("c1").max(0.0));
+    let took = all - rt;
     let stderr = String::from_utf8_lossy(&out.stderr).to_string();
     let core = rig.read("core.log");
     rig.stop();
     let reused = core.lines().filter(|l| l.contains("continues on backend")).collect::<Vec<_>>();
-    eprintln!("new stream after a switch: the second client took {:.2} s; {reused:?}", took.as_secs_f64());
+    eprintln!("new stream after a switch: the second client took {took:.2} s ({rt:.1} more waiting for rtkit); {reused:?}");
     assert!(!stderr.contains("no acknowledgement"), "{stderr}");
     assert!(out.status.success(), "{stderr}");
-    assert!(took.as_secs_f64() < 3.0, "{took:?}");
+    assert!(took < 3.0, "{took:.2} s ({rt:.1} more waiting for rtkit)");
     let played = Played::new(&rig.output());
     let e = delay_errors(&played, &log, clamp_of(&log));
     // (the silence between the two streams on the backend they share is the
     // kernel's fill of a DMA nothing was written to, as at any switch's gap)
     assert_eq!(content_holes(&played), (0, 0));
-    // OPEN (reported, not yet fixed): the player's first writes, before the
-    // backend took the stream, are told up to 19 frames off here: the backend
-    // stays write-closed and unpadded while dry. Once the stream plays the
-    // told delay is exact; this says it with figures until it is fixed
-    let late: Vec<_> = log.samples.iter().filter(|s| s.written > 9600).copied().collect();
-    let after = delay_errors(&played, &ClientLog { samples: late, opens: log.opens.clone(), ..Default::default() }, clamp_of(&log));
-    eprintln!("new stream after a switch: prefill samples |error| max {:.1} frames ({} over one); after them max {:.3}", e.max_abs, e.over_one_frame, after.max_abs);
-    assert_eq!(after.over_one_frame, 0, "{:?}", after.worst);
+    eprintln!("new stream after a switch: |error| max {:.3} frames ({} over one)", e.max_abs, e.over_one_frame);
+    // its end too plays out on the backend it continued on (the route change at its drain
+    // leaves it there): to its last frame. The holder's play-out start from the stream before
+    // stood (drain_t), so this play-out closed the backend at once, the FIFO's 28 last frames
+    // (of 32) never heard
+    let heard_to = played.runs.iter().filter(|r| r.0 == 1).map(|r| r.1 as u64 + r.3).max().unwrap_or(0);
+    assert_eq!(heard_to, 72_000, "the second stream heard to its last frame");
+    assert!(e.n > 10, "{}", e.n);
+    assert_eq!(e.over_one_frame, 0, "{:?}", e.worst);
+}
+
+/// The stream of D writes at once (Kodi's sink with its data ready): its
+/// prefill is told while the backend it continues on (the carrier kept)
+/// plays out the stream before or runs on in the hardware's silence fill
+/// after it, write-closed, nothing padded. Its floor goes in when the core
+/// lands it, behind the pointer: the holder first moves appl past the fill
+/// (snd_pcm_forward). The prefill reads were told the fill still in the
+/// FIFO as frames to play before the stream's first (the driver point run
+/// through it): 25 to 30 frames on yfake_a (FIFO 32), 10 to 12 on yfake_b
+/// (16), the random-switch run up to 19. No frame plays in that fill, so
+/// the told delay holds over it: exact from the first read. The play-out's
+/// close is held long enough (YSE_HOLDER_FAULT=slow-playout) that the second
+/// stream always finds the backend still open, whatever the rig's wait for
+/// rtkit before it opens
+#[test]
+fn a_stream_continued_on_a_kept_carrier_is_told_exactly_from_its_first_write() {
+    for (fake, ch) in [("yfake_a", "2"), ("yfake_b", "8")] {
+        let tag = format!("kept_carrier_{fake}");
+        let Some(mut rig) = Rig::new(&tag, &fakes(), CORE).rt() else { return };
+        rig.reap_core();
+        rig.kill_holder();
+        rig.start_holder_env(&[("YSE_HOLDER_FAULT", "slow-playout:60000")]);
+        rig.start_core_env(&[("YSE_CORE_SWITCH", "drained")]);
+        let (out, _) = rig.client("c0", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", ch, "--seconds", "0.6", "--seg", "0"]);
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let (out, log) = rig.client("c1", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", ch, "--seconds", "1.5", "--seg", "1"]);
+        assert!(out.status.success(), "{tag}: {}", String::from_utf8_lossy(&out.stderr));
+        let core = rig.read("core.log");
+        rig.stop();
+        let played = Played::new(&rig.output());
+        let e = delay_errors(&played, &log, clamp_of(&log));
+        let prefill: Vec<_> = log.samples.iter().filter(|s| s.written <= 9600).copied().collect();
+        let pre = delay_errors(&played, &ClientLog { samples: prefill, opens: log.opens.clone(), ..Default::default() }, clamp_of(&log));
+        eprintln!("{tag}: {} prefill samples |error| max {:.3}; all {} samples max {:.3} frames, {} at or over one", pre.n, pre.max_abs, e.n, e.max_abs, e.over_one_frame);
+        assert!(core.contains("continues on backend"), "{tag}: the stream continued on the kept carrier: {core}");
+        assert!(pre.n >= 3, "{tag}: the prefill was told: {}", pre.n);
+        assert_eq!(pre.over_one_frame, 0, "{tag}: prefill {:?}", pre.worst);
+        assert_eq!(e.over_one_frame, 0, "{tag}: {:?}", e.worst);
+        assert_eq!(content_holes(&played), (0, 0), "{tag}");
+    }
 }
 
 /// A route change the holder meets between its read of the core's view of

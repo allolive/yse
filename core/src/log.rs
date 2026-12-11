@@ -75,6 +75,13 @@ enum Msg {
 }
 
 static TX: OnceLock<SyncSender<Msg>> = OnceLock::new();
+/// `--log-file`: each line written there too (logfile.rs), from the first one queued after it
+static FILE: OnceLock<(std::path::PathBuf, u64)> = OnceLock::new();
+
+/// the log's lines also to `path`, rotated at `max` bytes (logfile.rs); set once
+pub fn to_file(path: std::path::PathBuf, max: u64) {
+    let _ = FILE.set((path, max));
+}
 static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// the writer started (main does it before the core takes SCHED_FIFO; one
@@ -114,17 +121,30 @@ fn writer(rx: Receiver<Msg>) {
     off_the_tick();
     let mut told = 0;
     let mut said: Vec<std::path::PathBuf> = Vec::new();
+    let mut file: Option<crate::logfile::LogFile> = None;
     for m in rx {
+        if file.is_none()
+            && let Some((p, max)) = FILE.get()
+        {
+            file = Some(crate::logfile::LogFile::new(p, *max));
+        }
         let d = DROPPED.load(Ordering::Relaxed);
         let mut e = std::io::stderr().lock();
         if d != told {
-            let _ = writeln!(e, "core: {} log lines dropped (the log could not keep up)", d - told);
+            let t = format!("core: {} log lines dropped (the log could not keep up)", d - told);
+            let _ = writeln!(e, "{t}");
+            if let Some(f) = file.as_mut() {
+                f.write_line(t.as_bytes());
+            }
             told = d;
         }
         match m {
             Msg::Line(l) => {
                 let _ = e.write_all(l.bytes());
                 let _ = e.write_all(b"\n");
+                if let Some(f) = file.as_mut() {
+                    f.write_line(l.bytes());
+                }
             }
             Msg::Flush(ack) => {
                 let _ = ack.send(());

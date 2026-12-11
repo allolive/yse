@@ -33,6 +33,7 @@
 #include <stdlib.h>
 #include <semaphore.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/mman.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -49,7 +50,7 @@
 
 #define MAX_CONN 16
 #define HW_UB 1024
-#define FIT_N 200 /* 200 status samples: 200 ms at the 1 ms tick */
+#define FIT_N 200 /* 200 status samples, one a tick: 200 ms at the 1 ms tick (the core reads its line over as many ticks: vshold.rs HOLDER_FIT_TICKS) */
 
 static int verbose;
 static uint64_t late_max_ns, late_n, late_over_1ms; /* the tick's lateness against its armed instant */
@@ -57,6 +58,23 @@ static uint64_t gap_max_ns, run_max_ns, last_wake_ns; /* between two ticks' star
 static uint64_t rt_since, gap_max_at; /* the first tick that ran real-time (0: none yet); when the longest gap ended */
 static FILE *trace; /* YSE_HOLDER_TRACE=file: every published timeline */
 static int trace_fit; /* the driver line's outcome, for the trace: 0 stamp, 1 mean phase, 2 fit */
+/* A published timeline's trace line, its values: taken as data while a backend starts and
+ * written after its snd_pcm_start (`trace_tl`), so no trace work lies between the start's
+ * stamp and the DMA's start. The timeline published there says running from the stamp, and
+ * anything run between moves the DMA's start later than it says: a line written there (an
+ * fprintf into a page of the buffer not touched yet faulted it in, 5 to 166 us) ran the line
+ * ahead of the DMA by that much (switching.rs: the told delay up to 15 frames short in a route
+ * change's gap). The buffer's pages are touched at its open now; a line still costs its
+ * formatting, 0.27 us mean and up to 20 us measured off the box with the thread preempted,
+ * which the window has no use for. Only that window's lines wait, nothing else */
+struct tl_line {
+	int s, running, fit, d;
+	uint32_t gen, be, fit_n;
+	int64_t x0, e, base, x_end;
+	uint64_t t0, c_e, appl, hw, pub;
+};
+static struct tl_line tl_held[YSE_MAX_STREAMS];
+static int tl_held_n, tl_holding;
 static long tick_us = 1000;
 static _Atomic int fifo_quit;
 
@@ -120,6 +138,79 @@ static void hlog(const char *fmt, ...)
 	pthread_mutex_unlock(&log_mu);
 }
 
+/* --log-file: each line also to the engine's own log file, time-stamped, as the core does
+ * (core/src/logfile.rs: the same file, O_APPEND, rotated to <path>.1 at log_max bytes under an
+ * flock on <path>.lock, only by the writer whose file is still the one at the path). Written by
+ * the log's thread only */
+static const char *log_path;
+static unsigned long long log_max = 20ull * 1024 * 1024;
+static int log_fd = -1, log_failed;
+
+static int logfile_open(void)
+{
+	log_fd = open(log_path, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+	return log_fd < 0 ? -errno : 0;
+}
+
+static int logfile_rotate(void)
+{
+	char lk[PATH_MAX], old[PATH_MAX];
+	snprintf(lk, sizeof(lk), "%s.lock", log_path);
+	snprintf(old, sizeof(old), "%s.1", log_path);
+	int l = open(lk, O_WRONLY | O_APPEND | O_CREAT | O_CLOEXEC, 0644);
+	if (l < 0)
+		return -errno;
+	int err = 0;
+	if (flock(l, LOCK_EX) == 0) {
+		struct stat a, b;
+		if (fstat(log_fd, &a) == 0 && stat(log_path, &b) == 0 && a.st_ino == b.st_ino && (unsigned long long)b.st_size >= log_max &&
+		    rename(log_path, old) < 0)
+			err = -errno;
+		flock(l, LOCK_UN);
+	} else {
+		err = -errno;
+	}
+	close(l);
+	close(log_fd);
+	log_fd = -1;
+	return err;
+}
+
+static void logfile_write(const char *line)
+{
+	if (!log_path)
+		return;
+	struct stat a, b;
+	/* renamed by the other daemon, or removed: the file at the path again */
+	if (log_fd >= 0 && (stat(log_path, &b) < 0 || fstat(log_fd, &a) < 0 || a.st_ino != b.st_ino)) {
+		close(log_fd);
+		log_fd = -1;
+	}
+	int err = log_fd < 0 ? logfile_open() : 0;
+	if (!err) {
+		struct timespec ts;
+		struct tm tm;
+		char t[40], out[LOGL + 64];
+		clock_gettime(CLOCK_REALTIME, &ts);
+		localtime_r(&ts.tv_sec, &tm);
+		strftime(t, sizeof(t), "%b %d %H:%M:%S", &tm);
+		int n = snprintf(out, sizeof(out), "%s.%06ld %s\n", t, ts.tv_nsec / 1000, line);
+		if (n > (int)sizeof(out) - 1)
+			n = sizeof(out) - 1;
+		if (write(log_fd, out, (size_t)n) != n)
+			err = -errno;
+		else if (fstat(log_fd, &a) == 0 && (unsigned long long)a.st_size >= log_max)
+			err = logfile_rotate();
+	}
+	if (err && !log_failed)
+		fprintf(stderr, "holder: log file %s: %s: lines go to stderr only until it can be written\n", log_path, strerror(-err));
+	log_failed = err != 0;
+	if (err && log_fd >= 0) {
+		close(log_fd);
+		log_fd = -1;
+	}
+}
+
 static void *log_writer(void *arg)
 {
 	(void)arg;
@@ -135,9 +226,14 @@ static void *log_writer(void *arg)
 		unsigned long long d = log_dropped - log_dropped_told;
 		log_dropped_told = log_dropped;
 		pthread_mutex_unlock(&log_mu);
-		if (d)
-			fprintf(stderr, "holder: %llu log lines dropped (the log could not keep up)\n", d);
+		if (d) {
+			char dl[96];
+			snprintf(dl, sizeof(dl), "holder: %llu log lines dropped (the log could not keep up)", d);
+			fprintf(stderr, "%s\n", dl);
+			logfile_write(dl);
+		}
 		fprintf(stderr, "%s\n", b);
+		logfile_write(b);
 		pthread_mutex_lock(&log_mu);
 	}
 	pthread_mutex_unlock(&log_mu);
@@ -194,13 +290,22 @@ struct hstream {
 	uint64_t c_e;
 	uint32_t c_gen;
 	uint32_t latch_applied;
+	int64_t hide_shift; /* proto 5: the live re-lands' shift, as the core last committed it */
 	/* no backend: a virtual output clock */
 	uint64_t virt_t0, virt_r0;
 	int virt_running;
+	/* the last timeline published was a backend's (publish) */
+	int tl_backend;
 };
 
 struct hbe {
+	double hold_pad; /* frames past hold_lead told while stopped: the latest a release can place (hold_tell) */
 	int player_dry; /* a run of the player's own underrun said; its frames since (said at its end) */
+	int render_end_said; /* the renderer's output run dry at the programme's end said (render_input_ended) */
+	/* a run dry said as a DEFECT (its forward) and not yet in a published timeline: when it was
+	 * counted (0: none). The first publish after it is said (raw ns): until then no delay told
+	 * can hold the run dry */
+	uint64_t dry_pub_from;
 	uint64_t player_dry_frames;
 	int covering_said; /* a run of carrying for a gone core said in the log */
 	snd_pcm_t *pcm;
@@ -219,6 +324,11 @@ struct hbe {
 	int assigned;
 	int64_t base;         /* stream frame of this backend's hw frame 0 */
 	int base_fixed;
+	/* the end of the silence fill a forward skipped with no core stream
+	 * playing on the backend (between two streams: a kept carrier that had
+	 * played out). No frame plays there, so the driver point holds at its
+	 * end until the pointer gets there (publish) */
+	uint64_t sil_to;
 	uint64_t ub_r;        /* next core unit boundary to translate */
 	uint64_t hw_ub[HW_UB];
 	uint64_t hw_ub_phase[HW_UB]; /* the pad pattern's phase at each boundary */
@@ -229,6 +339,7 @@ struct hbe {
 	int tail_open;          /* the DMA ends inside a core unit (a burst copied in part) */
 	int cut_pending;        /* a cut waits for that unit to be completed */
 	uint64_t cut_from;
+	uint32_t place_seen;    /* the core's last placement taken (place_seq) */
 	uint64_t pad_phase;   /* IEC: frames into the current pad slot */
 	/* the core frames of the DMA since the last pad or cut, contiguous: the
 	 * appl and core positions where they start and where the next follows */
@@ -237,7 +348,7 @@ struct hbe {
 	/* the soft hold (yse_shm.h) */
 	uint32_t hold_seen;
 	int hold_active;
-	int hold_placed;      /* released: the first held frames are placed, no promise cut before them */
+	int hold_placed;      /* released (or the core's placement taken): the first frames are placed, no promise cut before them */
 	/* released: the stream goes on (the release is the clock's restart), and
 	 * one still paused then is about to: its frames follow the held ones, so
 	 * no carrier is padded behind them as for a pause, only as for a late
@@ -366,6 +477,7 @@ static void session_create(void)
 	memset(S, 0, sizeof(*S));
 	S->proto = YSE_PROTO;
 	S->map_len = total;
+	S->holder_tick_ns = (uint64_t)tick_us * 1000u;
 	for (int i = 0; i < YSE_MAX_BACKENDS; i++) {
 		S->be[i].ring_off = off + i * (ring_bytes + pad_bytes);
 		S->be[i].pad_off = S->be[i].ring_off + ring_bytes;
@@ -379,14 +491,35 @@ static void session_create(void)
 
 /* the backend's core-written state, consistent */
 struct cview {
-	uint32_t c_gen, latch_applied, cut_seq, write_closed, any_boundary;
-	uint64_t core_w, c_e, cut_from;
+	uint32_t c_gen, latch_applied, cut_seq, write_closed, any_boundary, place_seq;
+	uint64_t core_w, c_e, cut_from, place_from, place_at;
+	int64_t hide_shift;
 };
 
 /* the last consistent view of each backend: a reader never gets a torn one */
 static struct cview cview_last[YSE_MAX_BACKENDS];
 
+/* tests: YSE_HOLDER_FAULT=torn-open-view, a backend's first view read after its open found
+ * torn (the core inside a commit there, off its CPU for the reader's whole spin): its last
+ * consistent view is what the read returns */
+/* the tests' hooks (YSE_HOLDER_FAULT, YSE_HOLDER_UEVENT), read once in main before any
+ * thread starts: the fault checks run in the tick, where a getenv (a walk of the whole
+ * environment) costs on every call; NULL on the box, so each check is a pointer test */
+static const char *holder_fault, *holder_uevent;
+static int torn_open_view[YSE_MAX_BACKENDS];
+static int fault_torn_open_view(void)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *f = holder_fault;
+		on = f && !strcmp(f, "torn-open-view");
+	}
+	return on;
+}
+
 static void publish(int s);
+struct tl_line;
+static void trace_tl(const struct tl_line *l);
 
 /* The core's commit is a few stores, but preempted inside one it holds the
  * sequence odd for as long as it is off the CPU. The holder never waits for
@@ -396,6 +529,13 @@ static void publish(int s);
 static int cview_read(struct yse_backend *b, struct cview *v)
 {
 	int bi = (int)(b - S->be);
+	if (torn_open_view[bi]) {
+		torn_open_view[bi] = 0;
+		LOG("backend %d: fault: its first view after the open torn (the slot's cut_seq %u; the last consistent view's %u, core_w %llu)", bi,
+		    b->cut_seq, cview_last[bi].cut_seq, (unsigned long long)cview_last[bi].core_w);
+		*v = cview_last[bi];
+		return -EAGAIN;
+	}
 	for (int i = 0; i < 64; i++) {
 		uint32_t s1 = atomic_load_explicit(&b->cseq, memory_order_acquire);
 		if (s1 & 1)
@@ -409,6 +549,10 @@ static int cview_read(struct yse_backend *b, struct cview *v)
 		t.core_w = b->core_w;
 		t.c_e = b->c_e;
 		t.cut_from = b->cut_from;
+		t.hide_shift = b->hide_shift;
+		t.place_seq = b->place_seq;
+		t.place_from = b->place_from;
+		t.place_at = b->place_at;
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&b->cseq, memory_order_relaxed) == s1) {
 			*v = t;
@@ -421,7 +565,7 @@ static int cview_read(struct yse_backend *b, struct cview *v)
 }
 
 /* the holder writes the same fields while it owns the stream */
-static void cview_write(struct yse_backend *b, uint64_t c_e, uint32_t c_gen, uint32_t latch_applied)
+static void cview_write(struct yse_backend *b, uint64_t c_e, uint32_t c_gen, uint32_t latch_applied, int64_t hide_shift)
 {
 	/* an odd sequence here was left by a writer killed inside its commit
 	 * (the holder writes only once that writer is gone): taken as this
@@ -432,6 +576,7 @@ static void cview_write(struct yse_backend *b, uint64_t c_e, uint32_t c_gen, uin
 	b->c_e = c_e;
 	b->c_gen = c_gen;
 	b->latch_applied = latch_applied;
+	b->hide_shift = hide_shift;
 	atomic_store_explicit(&b->cseq, s + 1, memory_order_release);
 }
 
@@ -696,7 +841,7 @@ static void devchange_poll(void)
 		return;
 	devchange_owed = 0;
 	char path[PATH_MAX];
-	const char *t = getenv("YSE_HOLDER_UEVENT");
+	const char *t = holder_uevent;
 	if (t)
 		snprintf(path, sizeof(path), "%s", t);
 	else if (aml_card_index >= 0)
@@ -832,13 +977,91 @@ static void fault_slow_close(void)
 {
 	static long ms = -1;
 	if (ms < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		ms = f && !strncmp(f, "slow-close:", 11) ? atol(f + 11) : 0;
 	}
 	if (ms > 0) {
 		struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
 		nanosleep(&ts, NULL);
 	}
+}
+
+/* tests: YSE_HOLDER_FAULT=open-gate, a backend's open, its PCM opened and prepared on its opener
+ * thread, held until the core asks the backend for a cut (cut_seq moves) or 1 s goes by: the
+ * order "cut asked, then the open finished" forced, whatever the timing. Said either way */
+static void fault_open_gate(int i)
+{
+	static int on = -1;
+	if (on < 0) {
+		const char *f = holder_fault;
+		on = f && !strcmp(f, "open-gate");
+	}
+	if (!on)
+		return;
+	struct yse_backend *b = &S->be[i];
+	uint32_t c0 = *(volatile uint32_t *)&b->cut_seq;
+	uint64_t t0 = now_raw();
+	while (*(volatile uint32_t *)&b->cut_seq == c0 && now_raw() - t0 < 1000000000ull) {
+		struct timespec ts = { 0, 200000L };
+		nanosleep(&ts, NULL);
+	}
+	uint32_t c1 = *(volatile uint32_t *)&b->cut_seq;
+	LOG("backend %d: open gate: cut_seq %u -> %u (done %u) after %.1f ms of the open held", i, c0, c1, atomic_load(&b->cut_done),
+	    (now_raw() - t0) / 1e6);
+}
+
+/* tests: YSE_HOLDER_FAULT=close-gate, a backend's CLOSE taken only once the core has asked it
+ * a cut this backend has not done (cut_seq past what it saw) or 1 s went by: the order "cut
+ * asked, then the close taken in the same tick, before the backend's service" forced. True
+ * while it holds the request back (asked again at the next tick) */
+static int fault_close_gate(int i)
+{
+	static int on = -1;
+	static uint64_t since[YSE_MAX_BACKENDS];
+	if (on < 0) {
+		const char *f = holder_fault;
+		on = f && !strcmp(f, "close-gate");
+	}
+	if (!on)
+		return 0;
+	struct yse_backend *b = &S->be[i];
+	uint64_t now = now_raw();
+	if (!since[i])
+		since[i] = now;
+	uint32_t c = *(volatile uint32_t *)&b->cut_seq;
+	if (c == hb[i].cut_seen && now - since[i] < 1000000000ull)
+		return 1;
+	LOG("backend %d: close gate: the close taken with cut_seq %u (seen %u, done %u) after %.1f ms", i, c, hb[i].cut_seen, atomic_load(&b->cut_done),
+	    (now - since[i]) / 1e6);
+	since[i] = 0;
+	return 0;
+}
+
+/* tests: YSE_HOLDER_FAULT=drop-cut:N, the Nth cut the holder takes up (counted over all
+ * backends from 1) seen and never done, as the box's two left undone (12-05): what the core's
+ * "a landing waited ... for its cut" and the holder's "a cut asked and not done" then say */
+static int fault_drop_cut(void)
+{
+	static long n = -1, k;
+	if (n < 0) {
+		const char *f = holder_fault;
+		n = f && !strncmp(f, "drop-cut:", 9) ? atol(f + 9) : 0;
+	}
+	return n > 0 && ++k == n;
+}
+
+/* tests: YSE_HOLDER_FAULT=late-release:US, a pause hold's release acted on no sooner than US
+ * after the restart it asks for, as a core that saw the restart on the page at the end of its
+ * tick acts (the worst a release can come, made certain: the core's tick is 1 ms); the holder's
+ * tick waits for that instant and reads the DMA pointer then (a test's fault, never on the box) */
+static uint64_t fault_late_release_ns(void)
+{
+	static long us = -1;
+	if (us < 0) {
+		const char *f = holder_fault;
+		us = f && !strncmp(f, "late-release:", 13) ? atol(f + 13) : 0;
+	}
+	return (uint64_t)us * 1000ull;
 }
 
 /* tests: YSE_HOLDER_FAULT=slow-playout:MS, a write-closed backend kept open
@@ -848,7 +1071,7 @@ static uint64_t fault_slow_playout_ns(void)
 {
 	static long ms = -1;
 	if (ms < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		ms = f && !strncmp(f, "slow-playout:", 13) ? atol(f + 13) : 0;
 	}
 	return (uint64_t)ms * 1000000ull;
@@ -861,7 +1084,7 @@ static void fault_late_view(void)
 {
 	static long us = -1;
 	if (us < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		us = f && !strncmp(f, "late-view:", 10) ? atol(f + 10) : 0;
 	}
 	if (us > 0) {
@@ -880,7 +1103,7 @@ static void fault_slow_publish(void)
 	static long us = -1, every = 2;
 	static unsigned long n;
 	if (us < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		us = f && !strncmp(f, "slow-publish:", 13) ? atol(f + 13) : 0;
 		const char *e = us > 0 ? strchr(f + 13, ':') : NULL;
 		if (e && atol(e + 1) > 0)
@@ -1154,6 +1377,91 @@ static void probe(struct yse_backend *b)
 	snd_pcm_close(pcm);
 }
 
+/* What the holder did with the cuts the core asked of each backend, for when one is left
+ * undone: a fixed ring per backend of its last CUTLOG_N cut events (the open, a cut taken up,
+ * a cut done, a view read torn), each with the instant, the core's cut_seq as read, what the
+ * holder had seen and done, and cut_from. Written where those happen, never formatted on the
+ * tick: said once (cut_undone) when a backend's cut_seq stays past its cut_done as long as the
+ * core waits before it says "a landing waited ... for its cut" (FILL_WAIT_DEFECT_NS, 2 s), the
+ * DEFECT it explains; the core says its own side with it (core/src/cutlog.rs). On the box
+ * (12-05) a renderer output's backend twice kept cut_seq N past done N-1 for 2 s */
+#define CUTLOG_N 16
+#define CUT_UNDONE_NS 2000000000ull
+enum { CE_OPEN = 1, CE_TAKEN = 2, CE_DONE = 3, CE_TORN = 4, CE_MOOT = 5 };
+struct cutev {
+	uint64_t t;
+	uint64_t from;
+	uint32_t ev, seq, seen, done;
+};
+static struct cutev cutlog[YSE_MAX_BACKENDS][CUTLOG_N];
+static unsigned cutlog_n[YSE_MAX_BACKENDS];
+static uint64_t cut_undone_since[YSE_MAX_BACKENDS];
+static uint32_t cut_undone_said[YSE_MAX_BACKENDS];
+
+static void cutlog_note(int i, uint32_t ev, uint32_t seq, uint64_t from)
+{
+	struct cutev *e = &cutlog[i][cutlog_n[i]++ % CUTLOG_N];
+	e->t = now_raw();
+	e->ev = ev;
+	e->seq = seq;
+	e->seen = hb[i].cut_seen;
+	e->done = atomic_load(&S->be[i].cut_done);
+	e->from = from;
+}
+
+/* a backend's cut_seq past its cut_done for CUT_UNDONE_NS: said once per cut_seq, with what
+ * the holder holds of it and its last cut events */
+static void cut_undone(int i)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	uint32_t seq = *(volatile uint32_t *)&b->cut_seq, done = atomic_load(&b->cut_done);
+	uint64_t now = now_raw();
+	if (seq == done) {
+		cut_undone_since[i] = 0;
+		return;
+	}
+	if (!cut_undone_since[i])
+		cut_undone_since[i] = now;
+	if (now - cut_undone_since[i] < CUT_UNDONE_NS || cut_undone_said[i] == seq + 1)
+		return;
+	cut_undone_said[i] = seq + 1;
+	/* one record per line: the events joined on one line passed the log's line (LOGL) and
+	 * were cut short, the newest (the ones that say why) lost */
+	static const char *const name[] = { "?", "open", "taken", "done", "torn", "moot" };
+	unsigned n = cutlog_n[i];
+	LOG("backend %d: a cut asked and not done for %.0f ms (cut_seq %u, seen %u, done %u, pending %d, tail open %d, opening %d, open %d, state %u); its last %u cut events follow",
+	    i, (now - cut_undone_since[i]) / 1e6, seq, h->cut_seen, done, h->cut_pending, h->tail_open, (int)atomic_load(&h->opening), h->pcm != NULL,
+	    atomic_load(&b->hstate), n > CUTLOG_N ? CUTLOG_N : n);
+	for (unsigned k = n > CUTLOG_N ? n - CUTLOG_N : 0; k < n; k++) {
+		struct cutev *e = &cutlog[i][k % CUTLOG_N];
+		LOG("backend %d: cut event: %s -%.1f ms seq %u seen %u done %u from %llu", i, name[e->ev < 6 ? e->ev : 0], (now - e->t) / 1e6, e->seq,
+		    e->seen, e->done, (unsigned long long)e->from);
+	}
+}
+
+/* A backend with no PCM has no DMA and no unread core frames of its own: a cut asked of it
+ * has nothing left to cut, and is done. Asked as it closed (the core applied a stream's DROP
+ * and posted the CLOSE in one tick, the holder took the CLOSE before its service: the rig,
+ * 12-06) or after; else its cut_done stayed one behind for good, the next open took the cut
+ * as seen, and a landing there waited 2 s for it (the box, 12-05). Not while it opens: its
+ * open takes up what was asked until then (be_open_finish) */
+static void cuts_moot(int i)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	if (h->pcm || atomic_load(&h->opening))
+		return;
+	uint32_t seq = *(volatile uint32_t *)&b->cut_seq;
+	if (seq == h->cut_seen && atomic_load(&b->cut_done) == seq && !h->cut_pending)
+		return;
+	LOG("backend %d: cut %u asked with no PCM (seen %u, done %u): nothing left to cut, done", i, seq, h->cut_seen, atomic_load(&b->cut_done));
+	h->cut_seen = seq;
+	h->cut_pending = 0;
+	atomic_store(&b->cut_done, seq);
+	cutlog_note(i, CE_MOOT, seq, b->cut_from);
+}
+
 /* the slow half of an OPEN, on a worker thread: only the PCM it opens and
  * the backend's request fields (fixed while the request is pending) */
 static void *be_open_worker(void *arg)
@@ -1230,6 +1538,7 @@ static void *be_open_worker(void *arg)
 	j->boundary = boundary;
 	j->pcm = pcm;
 	err = 0;
+	fault_open_gate(i);
 	goto out;
 fail:
 	snd_pcm_close(pcm);
@@ -1278,16 +1587,39 @@ static int be_open_finish(int i)
 	h->pad_phase = 0;
 	h->tail_open = h->cut_pending = 0;
 	h->fit_n = h->fit_w = 0;
+	/* a cut asked of the slot until now was asked of the DMA it had, gone: taken as seen and
+	 * done (the core's next landing here waits for cut_done = cut_seq; a cut seen and left
+	 * undone held it 2 s, the box 12-05) */
 	h->cut_seen = b->cut_seq;
+	h->place_seen = b->place_seq;
+	atomic_store(&b->cut_done, h->cut_seen);
+	cutlog_note(i, CE_OPEN, b->cut_seq, b->cut_from);
+	/* the last consistent view, for a first read found torn (the core inside a commit there, off
+	 * its CPU for the reader's whole spin): the backend's fields as they stand now, which nothing
+	 * writes until the open is answered (the core's own were written before it posted the OPEN;
+	 * its commits come through an output made once the answer is there). Left zeroed, a torn
+	 * first read gave cut_seq 0 against the cut taken as seen above: a cut taken up (cut_from 0,
+	 * cut_done set back to 0), then at the next read this slot's last cut again, its cut_from
+	 * from its earlier life, the backend's core_r put past everything the core wrote and the
+	 * backend never started (the rig, 12-06, the read forced torn). The placement's fields as
+	 * well: left zeroed, place_seq 0 against the placement taken as seen above was a placement
+	 * not yet taken, applied with place_at 0 */
+	cview_last[i] = (struct cview){ .c_gen = b->c_gen, .latch_applied = b->latch_applied, .cut_seq = b->cut_seq,
+					.write_closed = b->write_closed, .any_boundary = b->any_boundary, .core_w = b->core_w,
+					.c_e = b->c_e, .cut_from = b->cut_from, .hide_shift = b->hide_shift,
+					.place_seq = b->place_seq, .place_from = b->place_from, .place_at = b->place_at };
+	torn_open_view[i] = fault_torn_open_view();
 	h->seg_ok = 0;
 	h->hold_seen = atomic_load(&b->hold_seq);
 	h->hold_active = h->hold_placed = 0;
 	h->resuming = 0;
 	h->hold_lead = 0;
+	h->hold_pad = 0;
 	h->place_to = 0;
 	h->placed_end = 0;
 	h->base_fixed = 0;
 	h->base = 0;
+	h->sil_to = 0;
 	atomic_store(&b->hw_appl, 0);
 	atomic_store(&b->hw_core_end, 0);
 	atomic_fetch_add(&b->hw_seq, 1);
@@ -1580,6 +1912,13 @@ static void holder_cut(int i)
 	cut_dma(i);
 }
 
+/* the cut margin (YSE_CUT_MARGIN_NS) in frames: a rewind keeps this far past the DMA pointer,
+ * which moves while the holder rewinds */
+static uint64_t cut_margin_frames(uint64_t rate)
+{
+	return rate * YSE_CUT_MARGIN_NS / 1000000000u;
+}
+
 /* rewind the DMA tail to the first unit start at or past both hw + margin
  * and `at_least` (an appl position); the pad pattern resumes in the phase it
  * had there */
@@ -1592,7 +1931,7 @@ static int cut_dma_to(int i, uint64_t at_least)
 	snd_pcm_sframes_t rw = snd_pcm_rewindable(h->pcm);
 	if (rw <= 0)
 		return 0;
-	uint64_t margin = b->rate / 1000; /* one ms: the DMA moves while we rewind */
+	uint64_t margin = cut_margin_frames(b->rate);
 	if ((uint64_t)rw <= margin)
 		return 0;
 	uint64_t lowest = h->appl - (uint64_t)rw + margin;
@@ -1655,12 +1994,35 @@ static double driver_at(int i, uint64_t t)
 	return xs - fifo_frames_now(i) + ((double)(int64_t)(t - hb[i].t_stamp)) / p;
 }
 
-/* frames a release can still place exactly: the core sees the restart on
- * the page within its tick and kicks the holder (YSE_MSG_KICK), which acts
- * at once; then the rewind's millisecond */
+/* frames past the driver point at the restart a release can still place the first held frame
+ * at: the core sees the restart on the page within its tick, later by its worst wake lateness,
+ * and kicks the holder (YSE_MSG_KICK), which acts at once, later by its own; the DMA's FIFO
+ * lies between the driver point and the frames a rewind can reach, and the rewind keeps its
+ * cut margin. Without the FIFO and the two latenesses the release came a few frames late
+ * after any restart the core saw at the end of its tick (the rig, 12-06: "released 0.06 ms
+ * late", "+2.8 frames placed", and every delay told while stopped that much early; 4 frames
+ * under load), the holder unable to place a frame in the past */
 static uint64_t hold_margin(int i)
 {
-	return (uint64_t)S->be[i].rate / 1000 + ((uint64_t)tick_us * S->be[i].rate + 999999) / 1000000;
+	uint64_t rate = S->be[i].rate;
+	uint64_t ns = (uint64_t)tick_us * 1000 + atomic_load(&S->core_late_play_ns) + atomic_load(&S->holder_late_play_ns);
+	return cut_margin_frames(rate) + (uint64_t)ceil(fifo_frames_now(i)) + (ns * rate + 999999999) / 1000000000;
+}
+
+/* a hold's lead: `lead` frames heard past the stop (hold_lead), and the pad a release puts
+ * before the first held frame where that is nearer the driver point than a release can place
+ * (`hold_margin`), both said to the core with it: the timeline tells the direct route with
+ * both, the core the renderer route, the release places them. Fixed for the hold: told while
+ * stopped is where the first held frame goes */
+static void hold_tell(int i, double lead)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	double m = (double)hold_margin(i);
+	h->hold_lead = lead;
+	h->hold_pad = lead < m ? m - lead : 0;
+	atomic_store(&b->hold_pad, (int64_t)llround(h->hold_pad * 1000.0));
+	atomic_store(&b->hold_lead, (int64_t)llround(h->hold_lead * 1000.0));
 }
 
 /* the soft hold begins: the DMA tail past the driver point (plus the
@@ -1675,6 +2037,7 @@ static void hold_begin(int i, uint64_t t_stop)
 	h->hold_placed = 0;
 	h->resuming = 0;
 	h->hold_lead = 0;
+	h->hold_pad = 0;
 	h->place_to = 0;
 	h->placed_end = 0;
 	if (!h->started)
@@ -1693,18 +2056,44 @@ static void hold_begin(int i, uint64_t t_stop)
 	/* the content heard after the stop ends at the last core frame left in
 	 * the DMA: the first held frame lies that far past the stop's driver point */
 	double lead = (double)h->appl_core_end - driver_at(i, t_stop);
-	h->hold_lead = lead > 0 ? lead : 0;
-	atomic_store(&b->hold_lead, (int64_t)llround(h->hold_lead * 1000.0));
-	LOG("backend %d: held at the clock's stop: %llu frames of the DMA tail back, the first held frame %.1f frames past the stop",
-	    i, (unsigned long long)(was - h->appl), h->hold_lead);
+	hold_tell(i, lead > 0 ? lead : 0);
+	LOG("backend %d: held at the clock's stop: %llu frames of the DMA tail back, the first held frame %.1f frames past the stop (told %.1f: %.1f frames of pad for what a release can place)",
+	    i, (unsigned long long)(was - h->appl), h->hold_lead, h->hold_lead + h->hold_pad, h->hold_pad);
 }
 
-/* the lead a release keeps: what the hold was told with (never less than a
- * release can place) */
+/* the lead a release keeps: what the hold was told with (`hold_tell`) */
 static double hold_lead_told(int i)
 {
-	double m = (double)hold_margin(i);
-	return hb[i].hold_lead > m ? hb[i].hold_lead : m;
+	return hb[i].hold_lead + hb[i].hold_pad;
+}
+
+/* What each pause hold's release did, for when one lands late: a fixed ring per backend of its
+ * last HOLDLOG_N releases, each with the restart asked (hold_t_ns) and the instant it was
+ * acted on, the driver point at both, the lead told while stopped, the FIFO and the
+ * rewindable frames then, where the first held frame was to go and where it could go at the
+ * earliest (`lowest`). Written at each release, never formatted on the tick: said with the
+ * "released ... late" line, the error every delay told while stopped then has (the first
+ * held frame heard that much later than told) */
+#define HOLDLOG_N 8
+struct holdrec {
+	uint64_t t_req, t_proc;
+	double x_req, x_proc, lead, fifo, to, lowest;
+	int64_t rw;
+};
+static struct holdrec holdlog[YSE_MAX_BACKENDS][HOLDLOG_N];
+static unsigned holdlog_n[YSE_MAX_BACKENDS];
+
+static void holdlog_say(int i)
+{
+	/* one record per line: joined, they passed the log's line (LOGL) and were cut short */
+	unsigned n = holdlog_n[i];
+	LOG("backend %d: its last %u releases follow (frames past the driver point at the restart asked)", i, n > HOLDLOG_N ? HOLDLOG_N : n);
+	for (unsigned k = n > HOLDLOG_N ? n - HOLDLOG_N : 0; k < n; k++) {
+		struct holdrec *r = &holdlog[i][k % HOLDLOG_N];
+		LOG("backend %d: release: acted on %.3f ms after the restart, the driver point moved %.1f frames; lead told %.1f, FIFO %.1f, rewindable %lld; to %.1f, lowest %.1f (%+.1f frames late)",
+		    i, (r->t_proc - r->t_req) / 1e6, r->x_proc - r->x_req, r->lead, r->fifo, (long long)r->rw, r->to - r->x_req, r->lowest - r->x_req,
+		    r->lowest - r->to);
+	}
 }
 
 /* a release's placement: pads up to place_to as far as the DMA has room */
@@ -1727,6 +2116,36 @@ static void place_pads(int i)
 		pad_run(i, n);
 	if (h->appl >= h->place_to)
 		h->place_to = 0;
+}
+
+/* a placement (yse_shm.h place_at), its frame next in the core ring: the pads before it up to
+ * place_at, or its own pads past it taken back (never a core frame, never inside the rewind
+ * margin: then as early as the DMA allows, said). A bitstream's pads are whole pause bursts:
+ * up to the last that fits, as a release places (hold_end) */
+static void place_apply(int i, const struct cview *v)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	h->place_seen = v->place_seq;
+	h->hold_placed = 1; /* no promise cut before it (cleared once its frames are read) */
+	uint64_t at = v->place_at;
+	if (h->appl > at)
+		cut_dma_to(i, at > h->appl_core_end ? at : h->appl_core_end);
+	if (h->appl > at) {
+		/* (a bitstream's DMA goes back to a unit start: up to a pause burst past it is that) */
+		if (h->appl - at >= (b->iec && h->rep ? h->rep : 1))
+			LOG("backend %d: a placement %.2f ms late: the DMA no longer goes back to it", i, (double)(h->appl - at) * 1e3 / b->rate);
+		return;
+	}
+	uint64_t n = at - h->appl;
+	if (b->iec && h->rep)
+		n = n / h->rep * h->rep;
+	DBG("backend %d: placement %u: core frame %llu at DMA frame %llu, %llu frames of pads before it (pointer %llu)", i, v->place_seq,
+	    (unsigned long long)v->place_from, (unsigned long long)at, (unsigned long long)n, (unsigned long long)h->hw_total);
+	if (n) {
+		h->place_to = h->appl + n;
+		place_pads(i);
+	}
 }
 
 /* the timed start's lead-in: the core frames before the first held frame,
@@ -1767,16 +2186,30 @@ static void hold_end(int i, uint64_t t_restart)
 	if (!h->started)
 		return;
 	h->resuming = 1;
-	double T = driver_at(i, t_restart) + hold_lead_told(i);
+	/* The first held frame where the clock puts it: the lead past the restart's driver point.
+	 * A release acted on after its restart came places it there as long as the DMA can still
+	 * be rewound to it (`lowest`), and only as late as this release really is when it cannot.
+	 * The pad told while stopped (`hold_tell`, the worst a release can be late) is no part of
+	 * where it goes: placed with it, the content moved later by the whole pad at every
+	 * restart learned from the page, told so (the rig under load: 0.5 to 3.7 ms for a pad of
+	 * 28 to 180 frames, its margin grown by one late wake; the box's margins, core 1.74 ms and
+	 * holder 2.97 ms at worst, several ms at each). What was told while stopped is long by the
+	 * unused pad until the release; the timeline is exact from the release on (placed_end) */
+	uint64_t now = now_raw();
+	double T = driver_at(i, t_restart) + h->hold_lead;
 	uint64_t to = T > 0 ? (uint64_t)llround(T) : 0;
 	if (to < h->appl_core_end)
 		to = h->appl_core_end;
 	snd_pcm_sframes_t rw = snd_pcm_rewindable(h->pcm);
-	uint64_t lowest = rw > 0 ? h->appl - (uint64_t)rw + b->rate / 1000 : h->appl;
+	uint64_t lowest = rw > 0 ? h->appl - (uint64_t)rw + cut_margin_frames(b->rate) : h->appl;
 	if (lowest < h->appl_core_end)
 		lowest = h->appl_core_end;
+	struct holdrec *rec = &holdlog[i][holdlog_n[i]++ % HOLDLOG_N];
+	*rec = (struct holdrec){ .t_req = t_restart, .t_proc = now, .x_req = driver_at(i, t_restart), .x_proc = driver_at(i, now),
+				 .lead = T - driver_at(i, t_restart), .fifo = fifo_frames_now(i), .to = (double)to, .lowest = (double)lowest, .rw = rw };
 	if (to < lowest) {
 		LOG("backend %d: released %.2f ms late for the clock's restart", i, (double)(lowest - to) * 1e3 / b->rate);
+		holdlog_say(i);
 		to = lowest;
 	}
 	if (to < h->appl) {
@@ -1828,6 +2261,8 @@ static void hold_end(int i, uint64_t t_restart)
 	    i, first - driver_at(i, t_restart), first - T, h->place_to ? ", the pads before it going in over the next ticks" : "");
 }
 
+static void status_update(int i);
+
 /* the core's hold requests, in order */
 static void hold_service(int i)
 {
@@ -1836,6 +2271,17 @@ static void hold_service(int i)
 	uint32_t q = atomic_load_explicit(&b->hold_seq, memory_order_acquire);
 	if (q == h->hold_seen || h->cut_pending)
 		return;
+	if (!b->hold_on && h->hold_active && fault_late_release_ns()) {
+		/* (the fault: acted on at that instant, the tick held to it) */
+		uint64_t at = b->hold_t_ns + fault_late_release_ns(), now = now_raw();
+		if (now < at) {
+			struct timespec ts = { (time_t)((at - now) / 1000000000ull), (long)((at - now) % 1000000000ull) };
+			nanosleep(&ts, NULL);
+		}
+		/* acted on as a tick that starts then: the pointer read then (a stale one leaves the
+		 * rewind more room than a release acted on then has) */
+		status_update(i);
+	}
 	h->hold_seen = q;
 	uint32_t on = b->hold_on;
 	uint64_t t = b->hold_t_ns;
@@ -1865,11 +2311,6 @@ static void status_update(int i)
 	h->t_stamp = (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
 	if (!h->t_stamp)
 		h->t_stamp = now_raw();
-	/* the pointer and its instant, for the core's view of the DMA fill */
-	atomic_fetch_add(&S->be[i].hw_seq, 1);
-	atomic_store(&S->be[i].hw_total, h->hw_total);
-	atomic_store(&S->be[i].hw_ns, h->started && snd_pcm_status_get_state(s) == SND_PCM_STATE_RUNNING ? h->t_stamp : 0);
-	atomic_fetch_add(&S->be[i].hw_seq, 1);
 	if (h->started) {
 		if (!h->fit_n)
 			h->fit_t_base = h->t_stamp;
@@ -1879,6 +2320,19 @@ static void status_update(int i)
 		if (h->fit_n < FIT_N)
 			h->fit_n++;
 	}
+	/* where in its frame the pointer's line puts it at the stamp: the core
+	 * places frames from this pair (vs.rs off_land), and the integer alone
+	 * is up to a frame short of the position the timelines tell */
+	double xs, npf;
+	driver_line(i, &xs, &npf);
+	double frac = xs - (double)h->hw_total;
+	uint32_t frac_m = frac <= 0 ? 0 : frac >= 1 ? 1000 : (uint32_t)llround(frac * 1000.0);
+	/* the pointer and its instant, for the core's view of the DMA fill */
+	atomic_fetch_add(&S->be[i].hw_seq, 1);
+	atomic_store(&S->be[i].hw_total, h->hw_total);
+	atomic_store(&S->be[i].hw_ns, h->started && snd_pcm_status_get_state(s) == SND_PCM_STATE_RUNNING ? h->t_stamp : 0);
+	atomic_store(&S->be[i].hw_frac_mframes, frac_m);
+	atomic_fetch_add(&S->be[i].hw_seq, 1);
 	if (h->hw_total > h->appl)
 		atomic_store(&S->be[i].xruns, h->hw_total - h->appl); /* frames of silence fill past appl */
 	hw_ub_prune(h);
@@ -1996,13 +2450,18 @@ static void be_service(int i)
 	int publish_pending = 0;
 	struct yse_backend *b = &S->be[i];
 	struct hbe *h = &hb[i];
+	cuts_moot(i);
+	cut_undone(i);
+	if (!atomic_load(&S->render_input_ended))
+		h->render_end_said = 0;
 	if (!h->pcm)
 		return;
 	status_update(i);
 	/* a core preempted inside its commit: its last consistent view (older,
 	 * never torn), so the DMA is still fed or padded; a late core is covered */
 	struct cview v;
-	cview_read(b, &v);
+	if (cview_read(b, &v) < 0)
+		cutlog_note(i, CE_TORN, v.cut_seq, v.cut_from);
 	fault_late_view();
 	/* a cut the core asked for: drop its unread frames before cut_from, then
 	 * the DMA tail */
@@ -2010,16 +2469,19 @@ static void be_service(int i)
 		h->cut_seen = v.cut_seq;
 		h->cut_from = v.cut_from;
 		h->cut_pending = 1;
+		cutlog_note(i, CE_TAKEN, v.cut_seq, v.cut_from);
+		if (fault_drop_cut()) {
+			h->cut_pending = 0;
+			LOG("backend %d: fault: cut %u seen, not done", i, v.cut_seq);
+		}
 		cut_dma(i);
 		/* what was held goes with the cut: what follows is new content,
 		 * placed at the driver point when the hold ends */
 		h->place_to = 0;
 		h->placed_end = 0;
 		h->resuming = 0;
-		if (h->hold_active) {
-			h->hold_lead = (double)b->hold_cut_lead;
-			atomic_store(&b->hold_lead, (int64_t)b->hold_cut_lead * 1000);
-		}
+		if (h->hold_active)
+			hold_tell(i, (double)b->hold_cut_lead);
 	}
 	if (h->cut_pending) {
 		/* never leave a burst in part: a DMA that ends inside a unit gets the
@@ -2048,6 +2510,7 @@ static void be_service(int i)
 				pub_core_pos(b, h->cut_from, h->appl_core_end);
 			h->cut_pending = 0;
 			atomic_store(&b->cut_done, h->cut_seen);
+			cutlog_note(i, CE_DONE, h->cut_seen, h->cut_from);
 		} else {
 			publish_pending = 1;
 		}
@@ -2070,6 +2533,8 @@ static void be_service(int i)
 				fprintf(trace, "forward %d t %llu by %lld at %llu\n", i, (unsigned long long)now_raw(), (long long)f, (unsigned long long)h->appl);
 			h->appl += f; /* silence fill, not client frames: appl_core_end stays */
 			h->tail_open = 0;
+			if (!core_stream_running(i))
+				h->sil_to = h->appl;
 			atomic_store(&b->hw_appl, h->appl);
 			/* the DMA ran dry under a stream that plays: silence inside the
 			 * programme, a defect of the engine's lead, said loudly */
@@ -2091,13 +2556,21 @@ static void be_service(int i)
 				 * DEFECT as an idle player wrote again after 9 s of nothing, 1 run in 4) */
 				if (role < 0 && h->player_dry)
 					role = YSE_ROLE_PLAYER;
-				if (role == YSE_ROLE_PLAYER) {
+				if (role == YSE_ROLE_RENDER && atomic_load(&S->render_input_ended)) {
+					/* the renderer's output empty with the programme ended (every player on
+					 * the renderer route drained, the renderer given and having read all of
+					 * it): the fill after its last frame is the end, no defect */
+					if (!h->render_end_said)
+						LOG("backend %d: the renderer's output ends with the programme: the hardware's silence fill after its last frame (no engine defect)", i);
+					h->render_end_said = 1;
+				} else if (role == YSE_ROLE_PLAYER) {
 					if (!h->player_dry)
 						LOG("backend %d: the player writes nothing under its running stream: the hardware's silence fill plays until it does (its underrun, no engine defect)", i);
 					h->player_dry = 1;
 					h->player_dry_frames += (uint64_t)f;
 				} else {
 					uint64_t ev = atomic_fetch_add(&S->dry_events[i], 1) + 1;
+					h->dry_pub_from = now_raw();
 					LOG("DEFECT backend %d: the DMA ran dry under a playing stream: %lld frames of the hardware's silence fill played (%llu in all, %llu frames); %s; the holder's worst tick lateness %.3f ms",
 					    i, (long long)f, (unsigned long long)ev, (unsigned long long)atomic_load(&S->dry_frames[i]),
 					    role == YSE_ROLE_RENDER ? "the renderer's output empty" : "the player's frames waiting (the core late)",
@@ -2108,8 +2581,9 @@ static void be_service(int i)
 	}
 	hold_service(i);
 	/* the first frames after a carrier: pads past the promise go first
-	 * (not after a release: the first held frame is placed already) */
-	if (h->started && !h->cut_pending && !h->hold_active && !h->hold_placed && v.core_w > atomic_load(&b->core_r) &&
+	 * (not after a release, nor with the core's placement: the first frame is placed already) */
+	if (h->started && !h->cut_pending && !h->hold_active && !h->hold_placed && v.place_seq == h->place_seen &&
+	    v.core_w > atomic_load(&b->core_r) &&
 	    h->appl > h->appl_core_end)
 		promise_cut(i);
 	uint64_t fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
@@ -2121,12 +2595,21 @@ static void be_service(int i)
 		cr = v.core_w - b->ring_frames;
 		unread = b->ring_frames;
 	}
+	/* the core's placement: its frame goes where it was placed, the frames before it first */
+	int placing = v.place_seq != h->place_seen && v.place_at && !h->cut_pending && !h->hold_active;
+	if (placing && cr > v.place_from)
+		h->place_seen = v.place_seq; /* a cut took the ring past it: nothing of it to place */
+	else if (placing && cr == v.place_from)
+		place_apply(i, &v);
+	placing = v.place_seq != h->place_seen;
 	if (h->place_to && !h->cut_pending) {
 		place_pads(i);
 		fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
 		room = b->buffer_frames > fill ? b->buffer_frames - fill : 0;
 	}
 	uint64_t n = unread < room ? unread : room;
+	if (placing && n > v.place_from - cr)
+		n = v.place_from - cr;
 	if (h->cut_pending || h->hold_active || h->place_to)
 		n = 0;
 	if (n) {
@@ -2141,6 +2624,11 @@ static void be_service(int i)
 		room -= c;
 		fill += c;
 		unread -= c;
+		if (placing && cr + c == v.place_from) {
+			place_apply(i, &v);
+			fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
+			room = b->buffer_frames > fill ? b->buffer_frames - fill : 0;
+		}
 	}
 	if (!h->hold_active && !h->place_to && (n || !unread))
 		h->hold_placed = 0;
@@ -2233,11 +2721,13 @@ static void be_service(int i)
 			/* a carrier under a core stream that is not running (between a
 			 * prepare and the first write, a pause): the player's next frame
 			 * goes at a promise, and the pads past it are cut when it
-			 * arrives. The promise lies at least the pipeline target and 2 ms
-			 * ahead, so the frame is in (a core and a holder tick and their
-			 * lateness) with a millisecond's cut margin to spare. */
-			uint64_t ms = b->rate / 1000;
-			uint64_t c_low = start_fill + 2 * ms, buf = b->buffer_frames;
+			 * arrives. The promise lies at least the pipeline target, a
+			 * holder tick and the cut margin ahead, so the frame is in with
+			 * the cut margin to spare: YSE_PROMISE_FRAMES of the tick the
+			 * session says, the one the core keeps its promise by
+			 * (yse_stream.promise_keep). */
+			uint64_t c_low = start_fill + YSE_PROMISE_FRAMES(S->holder_tick_ns, b->rate);
+			uint64_t buf = b->buffer_frames;
 			if (c_low > buf - b->period_frames)
 				c_low = buf - b->period_frames;
 			to = fill < c_low ? c_low + b->period_frames : 0;
@@ -2278,12 +2768,20 @@ static void be_service(int i)
 			h->started = 1;
 			h->t_stamp = now_raw();
 			h->fit_n = 0;
+			tl_holding = 1;
 			for (int s = 0; s < YSE_MAX_STREAMS; s++)
 				if (hs[s].st && atomic_load(&S->streams[s].used) && atomic_load(&S->streams[s].backend) == (uint32_t)i)
 					publish(s);
+			int64_t base = be_base(i);
+			int started = snd_pcm_start(h->pcm) == 0;
+			/* the trace after the start (`struct tl_line`) */
+			tl_holding = 0;
+			for (int k = 0; k < tl_held_n; k++)
+				trace_tl(&tl_held[k]);
+			tl_held_n = 0;
 			if (trace)
-				fprintf(trace, "start %d t %llu base %lld\n", i, (unsigned long long)h->t_stamp, (long long)be_base(i));
-			if (snd_pcm_start(h->pcm) == 0) {
+				fprintf(trace, "start %d t %llu base %lld\n", i, (unsigned long long)h->t_stamp, (long long)base);
+			if (started) {
 				atomic_store(&b->hstate, YSE_BE_RUNNING);
 				status_update(i);
 				DBG("backend %d started at stream frame %lld", i, (long long)be_base(i));
@@ -2350,6 +2848,8 @@ static void be_request(int i)
 	uint32_t seq = atomic_load_explicit(&b->req_seq, memory_order_acquire);
 	if (seq == hb[i].req_seen)
 		return;
+	if (b->req_op == YSE_BE_CLOSE && fault_close_gate(i))
+		return;
 	hb[i].req_seen = seq;
 	int err = 0;
 	switch (b->req_op) {
@@ -2382,7 +2882,19 @@ static void be_request(int i)
 		hb[i].pad_phase = 0;
 		break;
 	case YSE_BE_ASSIGN: {
-		/* the new stream starts where everything committed so far ends */
+		/* the new stream starts where everything committed so far ends: the last core
+		 * frame, the pads written past it since (a carrier's, its stream gone or let go)
+		 * cut where they have not played. Kept, they were taken for frames committed, and
+		 * played before the new stream's first frame, which the core places by the DMA's
+		 * end after the last core frame (an Off taken over late on the rig under load
+		 * 12-07: 84 frames of pads, the player's content skipping as many) */
+		if (hb[i].appl > hb[i].appl_core_end) {
+			uint64_t before = hb[i].appl;
+			cut_dma_to(i, hb[i].appl_core_end);
+			if (before != hb[i].appl)
+				DBG("backend %d: %llu pad frames past the last core frame cut at the assign (%lld past it left)", i,
+				    (unsigned long long)(before - hb[i].appl), (long long)hb[i].appl - (long long)hb[i].appl_core_end);
+		}
 		struct cview v;
 		cview_read(b, &v);
 		uint64_t unread = v.core_w - atomic_load(&b->core_r);
@@ -2390,6 +2902,7 @@ static void be_request(int i)
 		hb[i].base_fixed = 1;
 		hb[i].appl_core_end = hb[i].appl;
 		hb[i].assigned = 1;
+		hb[i].drain_t = 0; /* its play-out's, if it was write-closed: a later one starts anew */
 		err = hb[i].pcm ? 0 : -EBADFD;
 		break;
 	}
@@ -2553,12 +3066,46 @@ static void mapped_poll(void)
 
 /* ---- streams ---------------------------------------------------------- */
 
+/* tests: YSE_HOLDER_FAULT=late-gone:MS, a stream's STREAM_GONE reaches the core MS after the
+ * holder let the stream go (its slot no longer used): the core's tick that read its messages
+ * just before the holder's drop, then served the stream and the backends after it, made as
+ * long as a test needs. Sent from the tick once due */
+static long fault_late_gone_ms(void)
+{
+	static long ms = -1;
+	if (ms < 0) {
+		const char *f = holder_fault;
+		ms = f && !strncmp(f, "late-gone:", 10) ? atol(f + 10) : 0;
+	}
+	return ms;
+}
+static struct {
+	uint64_t at;
+	uint32_t id;
+} late_gone[YSE_MAX_STREAMS];
+
+static void late_gone_poll(void)
+{
+	for (int s = 0; s < YSE_MAX_STREAMS; s++)
+		if (late_gone[s].at && now_raw() >= late_gone[s].at) {
+			late_gone[s].at = 0;
+			if (core_conn >= 0) {
+				struct yse_msg m = { .type = YSE_MSG_STREAM_GONE, .proto = YSE_PROTO, .a = s, .b = late_gone[s].id };
+				msg_send(conns[core_conn].fd, &m, NULL, 0);
+				LOG("stream %d: fault: its STREAM_GONE sent %ld ms late", s, fault_late_gone_ms());
+			}
+		}
+}
+
 static void stream_drop(int s)
 {
 	struct hstream *x = &hs[s];
 	if (!x->st)
 		return;
-	if (core_conn >= 0) {
+	if (core_conn >= 0 && fault_late_gone_ms() > 0) {
+		late_gone[s].at = now_raw() + (uint64_t)fault_late_gone_ms() * 1000000ull;
+		late_gone[s].id = S->streams[s].id;
+	} else if (core_conn >= 0) {
 		struct yse_msg m = { .type = YSE_MSG_STREAM_GONE, .proto = YSE_PROTO, .a = s, .b = S->streams[s].id };
 		msg_send(conns[core_conn].fd, &m, NULL, 0);
 	}
@@ -2626,6 +3173,7 @@ static void holder_latches(int s)
 			atomic_store(&st->rpos, 0);
 			x->c_e = 0;
 			x->c_gen = l->gen;
+			x->hide_shift = 0; /* the cut takes what the live re-lands moved */
 			if (be < YSE_MAX_BACKENDS)
 				holder_cut(be);
 			break;
@@ -2634,6 +3182,8 @@ static void holder_latches(int s)
 			if (atomic_load(&st->rpos) < l->wpos)
 				atomic_store(&st->rpos, l->wpos);
 			x->c_e = l->wpos;
+			if (l->kind == YSE_LATCH_FLUSH)
+				x->hide_shift = 0;
 			if (be < YSE_MAX_BACKENDS)
 				holder_cut(be);
 			break;
@@ -2647,7 +3197,7 @@ static void holder_latches(int s)
 		atomic_store(&st->latch_done, done);
 	}
 	if (be < YSE_MAX_BACKENDS)
-		cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied);
+		cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied, x->hide_shift);
 	uint32_t g = atomic_load(&st->gen);
 	/* with a core attached the core acknowledges, once the stream is routed
 	 * and its timeline published: the first delay after prepare is exact */
@@ -2710,6 +3260,14 @@ static void driver_line(int i, double *x_at_stamp, double *ns_per_frame)
 }
 
 /* the timeline the plugin's delay reads (yse_shm.h) */
+static void trace_tl(const struct tl_line *l)
+{
+	fprintf(trace, "tl %d t0 %llu x0 %lld run %d e %lld c_e %llu gen %u be %u base %lld appl %llu fit %d n %u hw %llu pub %llu d %d x_end %lld\n", l->s,
+		(unsigned long long)l->t0, (long long)l->x0, l->running, (long long)l->e, (unsigned long long)l->c_e, l->gen, l->be,
+		(long long)l->base, (unsigned long long)l->appl, l->fit, l->fit_n, (unsigned long long)l->hw, (unsigned long long)l->pub, l->d,
+		(long long)l->x_end);
+}
+
 static void publish(int s)
 {
 	struct hstream *x = &hs[s];
@@ -2720,6 +3278,7 @@ static void publish(int s)
 	uint64_t t0 = now_raw(), c_e;
 	double npf = 1e9 / st->rate;
 	uint32_t gen, applied;
+	int64_t shift; /* proto 5: the live re-lands' shift, with the c_e it goes with */
 	/* on the renderer route the core publishes the timeline, from the renderer's mapping.
 	 * Asked (1): acknowledged (2) here, on the tick, between two publishes of this stream,
 	 * so none of the holder's is in flight; the core publishes once it reads 2 (Y10) */
@@ -2754,6 +3313,18 @@ static void publish(int s)
 			xs -= fifo_frames_now(d);
 			if (xs < 0)
 				xs = 0;
+			uint64_t t_at = h->t_stamp;
+			/* silence fill a forward skipped between two streams (sil_to):
+			 * no frame passes in it, the position holds at its end until
+			 * the pointer's driver point gets there (a t0 ahead: the plugin
+			 * runs X from it). Run through it, the told delay counted the
+			 * fill in the FIFO as frames still to play before the next
+			 * stream's first (up to the FIFO; a stream continued on a
+			 * backend that had played out) */
+			if (xs < (double)h->sil_to) {
+				t_at += (uint64_t)(((double)h->sil_to - xs) * p);
+				xs = (double)h->sil_to;
+			}
 			/* past the last committed frame the DMA plays silence fill: no
 			 * committed frame passes, so the position holds (the
 			 * delay grows by the gap) */
@@ -2771,7 +3342,7 @@ static void publish(int s)
 			 * until the next publish held it (the told delay up to a tick
 			 * of frames short in the gap, where nothing passes) */
 			x_end = be_base(d) + (int64_t)h->appl;
-			t0 = h->t_stamp - (uint64_t)((xs - fl) * p);
+			t0 = t_at - (uint64_t)((xs - fl) * p);
 			npf = p;
 			running = !running_cap;
 		} else {
@@ -2811,13 +3382,45 @@ static void publish(int s)
 			c_e = x->c_e;
 			gen = x->c_gen;
 			applied = x->latch_applied;
+			shift = x->hide_shift;
 		} else {
 			c_e = v.c_e;
 			gen = v.c_gen;
 			applied = v.latch_applied;
+			shift = v.hide_shift;
+			x->hide_shift = v.hide_shift;
 		}
+		x->tl_backend = 1;
+	} else if (st->role == YSE_ROLE_RENDER && x->tl_backend && atomic_load(&st->owner) != YSE_OWNER_HOLDER) {
+		/* The renderer's own output let go of its backend (its renderer
+		 * gone: the core's let_render_out_go): what it committed plays out
+		 * there on the line last published, and what it writes after is
+		 * taken and never played (the core moves rpos to wpos). So that line
+		 * stands, run on up to its last client frame (frames the core had
+		 * committed and this holder not yet copied at that publish go in
+		 * next, after the frames before them), its client frame the one after
+		 * what was taken, in the generation the core acknowledged with every
+		 * latch it took applied (core_takeover's rule for a stream with no
+		 * backend). Published as from no backend, its generation was the one
+		 * the holder last owned the stream in (the hand-over's): the plugin
+		 * then took c_e for 0, told every frame written since the open (49664
+		 * on the rig), and a drain never saw its end and waited out its bound
+		 * (1042 ms) */
+		const struct yse_timeline *o = &st->tl;
+		running = o->running;
+		x0 = o->x0;
+		t0 = o->t0_ns;
+		npf = (double)o->ns_per_frame_q32 / 4294967296.0;
+		x_end = o->x_end > o->e_client ? o->x_end : o->e_client;
+		e = o->e;
+		e_client = o->e_client;
+		c_e = atomic_load(&st->rpos);
+		gen = atomic_load(&st->ack_gen);
+		applied = atomic_load(&st->latch_done);
+		shift = o->hide_shift;
 	} else {
 		/* no backend: the holder's virtual output clock */
+		x->tl_backend = 0;
 		uint64_t r = atomic_load(&st->rpos);
 		x0 = (int64_t)r;
 		e = (int64_t)r;
@@ -2825,6 +3428,7 @@ static void publish(int s)
 		c_e = r;
 		gen = x->c_gen;
 		applied = x->latch_applied;
+		shift = x->hide_shift;
 	}
 	struct yse_timeline *tl = &st->tl;
 	/* the latch first: its readers take tl_b (whole since the last publish:
@@ -2845,6 +3449,11 @@ static void publish(int s)
 	tl->c_e = c_e;
 	tl->e_client = e_client;
 	tl->x_end = x_end;
+	tl->hide_shift = shift;
+	/* (no repay: the holder's own timeline is its backend's) */
+	tl->repay_from = 0;
+	tl->repay_ppb = 0;
+	tl->repay_left_q32 = 0;
 	tl->pub_ns = now_raw();
 	fault_slow_publish();
 	atomic_store_explicit(&tl->seq, q + 2, memory_order_release);
@@ -2862,13 +3471,26 @@ static void publish(int s)
 	b->c_e = c_e;
 	b->e_client = e_client;
 	b->x_end = x_end;
+	b->hide_shift = shift;
+	b->repay_from = 0;
+	b->repay_ppb = 0;
+	b->repay_left_q32 = 0;
 	b->pub_ns = tl->pub_ns;
-	if (trace)
-		fprintf(trace, "tl %d t0 %llu x0 %lld run %d e %lld c_e %llu gen %u be %u base %lld appl %llu fit %d n %u hw %llu pub %llu d %d x_end %lld\n", s,
-			(unsigned long long)t0, (long long)x0, running, (long long)e, (unsigned long long)c_e, gen, be,
-			be < YSE_MAX_BACKENDS ? (long long)be_base(be) : 0LL, be < YSE_MAX_BACKENDS ? (unsigned long long)hb[be].appl : 0ULL,
-			trace_fit, be < YSE_MAX_BACKENDS ? hb[be].fit_n : 0, be < YSE_MAX_BACKENDS ? (unsigned long long)hb[be].hw_total : 0ULL,
-			(unsigned long long)tl->pub_ns, trace_d, (long long)tl->x_end);
+	if (be < YSE_MAX_BACKENDS && hb[be].dry_pub_from) {
+		LOG("backend %d: stream %d's timeline published after its run dry at %llu raw (%.3f ms after it was counted)", be, s,
+		    (unsigned long long)tl->pub_ns, (tl->pub_ns - hb[be].dry_pub_from) / 1e6);
+		hb[be].dry_pub_from = 0;
+	}
+	if (trace) {
+		int on = be < YSE_MAX_BACKENDS;
+		struct tl_line l = { .s = s, .running = running, .fit = trace_fit, .d = trace_d, .gen = gen, .be = be,
+				     .fit_n = on ? hb[be].fit_n : 0, .x0 = x0, .e = e, .base = on ? be_base(be) : 0, .x_end = tl->x_end,
+				     .t0 = t0, .c_e = c_e, .appl = on ? hb[be].appl : 0, .hw = on ? hb[be].hw_total : 0, .pub = tl->pub_ns };
+		if (tl_holding && tl_held_n < YSE_MAX_STREAMS)
+			tl_held[tl_held_n++] = l;
+		else
+			trace_tl(&l);
+	}
 }
 
 /* a stream with no backend while the holder owns it: frames pass at the
@@ -2997,11 +3619,13 @@ static void core_takeover(void)
 		x->c_e = atomic_load(&x->st->rpos);
 		x->c_gen = be < YSE_MAX_BACKENDS ? v.c_gen : atomic_load(&x->st->ack_gen);
 		x->latch_applied = be < YSE_MAX_BACKENDS ? v.latch_applied : atomic_load(&x->st->latch_done);
+		/* the shift the core last committed (on the renderer route, the one it published) */
+		x->hide_shift = be < YSE_MAX_BACKENDS ? v.hide_shift : x->st->tl.hide_shift;
 		atomic_store(&x->st->owner, YSE_OWNER_HOLDER);
 		atomic_store(&S->streams[s].owner_req, 0);
 		atomic_fetch_add(&S->takeovers, 1);
 		if (be < YSE_MAX_BACKENDS)
-			cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied);
+			cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied, x->hide_shift);
 	}
 }
 
@@ -3156,6 +3780,32 @@ static uint64_t last_tick_ns, silence_from_ns;
  * the reap, each backend's request handling, the streams' hand-overs, each
  * backend's service, the publishes */
 static uint64_t tick_ph[2 + 2 * YSE_MAX_BACKENDS + 1];
+/* tests: YSE_HOLDER_FAULT=late-publish-after-dry:MS, the holder stalled MS in the tick that
+ * counted a run dry, after its backends' service and before its publishes: the timeline that
+ * holds the run dry published that much later (the rig loaded, 12-06: a delay told 1.6 ms after
+ * the run dry's end still without it). Not a publish held with the DMA fed: the core reads a
+ * timeline not published again past its last frame as the output running dry (dry_showing), and
+ * took a 60 ms hold for a run dry of 2800 frames that never was. Once */
+static void fault_late_publish_after_dry(void)
+{
+	static long ms = -1;
+	if (ms < 0) {
+		const char *f = holder_fault;
+		ms = f && !strncmp(f, "late-publish-after-dry:", 23) ? atol(f + 23) : 0;
+	}
+	if (ms <= 0)
+		return;
+	/* once: the run dry the stall makes is not stalled after again */
+	static int done;
+	for (int i = 0; i < YSE_MAX_BACKENDS && !done; i++)
+		if (hb[i].dry_pub_from) {
+			done = 1;
+			LOG("backend %d: fault: the holder stalled %ld ms after its run dry, before its publishes", i, ms);
+			struct timespec ts = { ms / 1000, (ms % 1000) * 1000000L };
+			nanosleep(&ts, NULL);
+		}
+}
+
 /* a stream the core owns played on a started backend at the last tick */
 static int playing_last;
 static uint32_t late_play_reset_seen;
@@ -3170,6 +3820,7 @@ static void tick(void)
 	}
 	last_tick_ns = now;
 	core_reap_poll();
+	late_gone_poll();
 	{
 		uint64_t t = now_raw();
 		tick_ph[0] = t - ph0;
@@ -3198,7 +3849,7 @@ static void tick(void)
 		if (owner == YSE_OWNER_HOLDER && core_conn >= 0 && atomic_load(&S->streams[s].owner_req)) {
 			uint32_t be = atomic_load(&S->streams[s].backend);
 			if (be < YSE_MAX_BACKENDS)
-				cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied);
+				cview_write(&S->be[be], x->c_e, x->c_gen, x->latch_applied, x->hide_shift);
 			atomic_store(&S->streams[s].owner_req, 0);
 			atomic_store(&x->st->owner, YSE_OWNER_CORE);
 			x->virt_running = 0;
@@ -3224,6 +3875,7 @@ static void tick(void)
 		tick_ph[2 + YSE_MAX_BACKENDS + i] = t - ph0;
 		ph0 = t;
 	}
+	fault_late_publish_after_dry();
 	for (int s = 0; s < YSE_MAX_STREAMS; s++)
 		if (hs[s].st)
 			publish(s);
@@ -3285,6 +3937,8 @@ static void rig_go(void)
 
 int main(int argc, char **argv)
 {
+	holder_fault = getenv("YSE_HOLDER_FAULT");
+	holder_uevent = getenv("YSE_HOLDER_UEVENT");
 	rig_go();
 	const char *sock = YSE_HOLDER_SOCK_DEFAULT;
 	int rt_cpu = -1;
@@ -3297,8 +3951,12 @@ int main(int argc, char **argv)
 			rt_cpu = atoi(argv[++i]);
 		else if (!strcmp(argv[i], "--verbose"))
 			verbose = 1;
+		else if (!strcmp(argv[i], "--log-file") && i + 1 < argc)
+			log_path = argv[++i];
+		else if (!strcmp(argv[i], "--log-max-bytes") && i + 1 < argc)
+			log_max = strtoull(argv[++i], NULL, 10);
 		else {
-			fprintf(stderr, "usage: yse-holder [--sock @name] [--tick-us N] [--rt-cpu N] [--verbose]\n");
+			fprintf(stderr, "usage: yse-holder [--sock @name] [--tick-us N] [--rt-cpu N] [--log-file PATH] [--log-max-bytes N] [--verbose]\n");
 			return 2;
 		}
 	}
@@ -3318,11 +3976,21 @@ int main(int argc, char **argv)
 	if (getenv("YSE_HOLDER_TRACE")) {
 		/* tests only. Written by the tick: a buffer bigger than a run's trace
 		 * (10 MB over the 100 s gate run), so the tick never writes it out
-		 * itself (a write can block, see the log); written at exit */
+		 * itself (a write can block, see the log); written at exit. Its pages
+		 * touched here, before the first tick: a page the tick touched first
+		 * was faulted in by that line's fprintf (5 to 166 us). Resident from
+		 * here, and locked once the memory is (`lock_memory`, after this),
+		 * with no limit of their own to fail on (no mlock of the buffer).
+		 * Nothing of it is written while a backend starts (`struct tl_line`) */
 		trace = fopen(getenv("YSE_HOLDER_TRACE"), "w");
 		char *tb = trace ? malloc(64u << 20) : NULL; /* glibc ignores a size without a buffer */
-		if (tb)
+		if (tb) {
+			memset(tb, 0, 64u << 20);
 			setvbuf(trace, tb, _IOFBF, 64u << 20);
+		}
+		/* (the held lines' pages touched now, not at the first start) */
+		for (int k = 0; k < YSE_MAX_STREAMS; k++)
+			tl_held[k].s = -1;
 	}
 	session_create();
 	for (int i = 0; i < YSE_MAX_BACKENDS; i++)

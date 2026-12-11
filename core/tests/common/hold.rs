@@ -84,6 +84,28 @@ pub struct Hold {
     pub moved_ms: f64,
     pub held_told_worst: f64,
     pub held_told_n: usize,
+    /// the least and the most of those errors
+    pub held_told_lo: f64,
+    pub held_told_hi: f64,
+}
+
+impl Hold {
+    /// Told while stopped: never short of where the first held frame goes (by more than
+    /// `tol` frames), long by the hold's pad at most (`pad`, the holder's "frames of pad for
+    /// what a release can place": the worst a release can be late, which a release acted on
+    /// in time does not use, `hold_end`)
+    pub fn told_while_stopped_ok(&self, pad: f64, tol: f64) -> bool {
+        self.held_told_n >= 2 && self.held_told_lo > -tol && self.held_told_hi < pad + tol
+    }
+}
+
+/// the pad the holder told while stopped (frames): its "frames of pad for what a release can
+/// place", the largest of the holds in `holder`'s log
+pub fn hold_pad(holder: &str) -> f64 {
+    holder
+        .lines()
+        .filter_map(|l| l.split(" frames of pad for what a release can place").next()?.rsplit(": ").next()?.trim().parse::<f64>().ok())
+        .fold(0.0, f64::max)
 }
 
 /// heard content: (time it reached the driver point, its content time in s)
@@ -101,6 +123,13 @@ pub fn assess(heard: &[(f64, f64)], clock: &Clock, told: &[(f64, f64, i64, f64)]
     let before = off(t_stop - 1.0e9, t_stop - 0.05e9);
     let after = off(t_restart + 0.3e9, t_restart + 1.3e9);
     h.moved_ms = (after - before) * 1e3;
+    if std::env::var_os("YSE_DUMP_OFF").is_some() {
+        let mut a = t_stop - 1.0e9;
+        while a < t_restart + 1.3e9 {
+            eprintln!("off {:+8.1} ms: {:+.3} ms", (a - t_restart) / 1e6, (off(a, a + 0.1e9) - before) * 1e3);
+            a += 0.1e9;
+        }
+    }
     // told while stopped: (sample instant, heard instant of the frame written next, told, -) against the clock
     for &(t, th, d, _) in told {
         let want = (clock.at(th) - clock.at(t)) * rate / 1e9;
@@ -112,6 +141,10 @@ pub fn assess(heard: &[(f64, f64)], clock: &Clock, told: &[(f64, f64, i64, f64)]
             continue;
         }
         h.held_told_n += 1;
+        if h.held_told_n == 1 {
+            (h.held_told_lo, h.held_told_hi) = (e, e);
+        }
+        (h.held_told_lo, h.held_told_hi) = (h.held_told_lo.min(e), h.held_told_hi.max(e));
         if e.abs() > h.held_told_worst.abs() {
             h.held_told_worst = e;
         }
@@ -169,13 +202,39 @@ pub fn time_errors(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> (
 /// As [`time_errors`], against the H in effect at each sample (frames, `h(t1)`): a landing
 /// with δ_prev tells each frame H earlier than it is heard
 pub fn time_errors_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> (usize, f64, f64) {
+    let v = time_error_samples(p, log, keep, h);
+    let mut a: Vec<f64> = v.iter().map(|x| x.abs()).collect();
+    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
+    let p99 = a.get((a.len() * 99 / 100).min(a.len().saturating_sub(1))).copied().unwrap_or(0.0);
+    (v.len(), p99, a.last().copied().unwrap_or(0.0))
+}
+
+/// The mean of [`time_errors`]' errors (frames, signed: positive told late): what each sample's
+/// quantisations (the told delay's whole frame, the call's window, the outputs' pointers) leave
+/// is spread around it, a bias moves it. Over the ~90 samples of a few seconds it is known to
+/// a few hundredths of a frame, where the worst sample is not to half a frame
+pub fn time_error_mean(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> f64 {
+    let v = time_error_samples(p, log, keep, |_| 0.0);
+    v.iter().sum::<f64>() / v.len().max(1) as f64
+}
+
+fn time_error_samples(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> Vec<f64> {
+    time_error_series_h(p, log, keep, h).into_iter().map(|(_, e)| e).collect()
+}
+
+/// [`time_errors`]' errors one by one, each with its sample's instant (t1, CLOCK_MONOTONIC_RAW
+/// ns), in the order the player took them
+pub fn time_error_series(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> Vec<(u64, f64)> {
+    time_error_series_h(p, log, keep, |_| 0.0)
+}
+
+fn time_error_series_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> Vec<(u64, f64)> {
     let mut v = Vec::new();
     for s in &log.samples {
         if !keep(s.t1) {
             continue;
         }
-        let Some(g) = p.global_of_after(s.seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
-        let Some(t) = p.time_of(g) else { continue };
+        let Some(t) = p.time_of_content(s.seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
         let rate = log.opens[s.open].0 as f64;
         if (s.t2 - s.t1) as f64 * rate / 1e9 > 1.0 {
             continue;
@@ -185,11 +244,8 @@ pub fn time_errors_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h:
         if std::env::var_os("YSE_DUMP").is_some() {
             eprintln!("time t {} written {} told {} err {err:.2}", s.t1, s.written, s.delay);
         }
-        v.push(err);
+        v.push((s.t1, err));
     }
-    let mut a: Vec<f64> = v.iter().map(|x| x.abs()).collect();
-    a.sort_by(|x, y| x.partial_cmp(y).unwrap());
-    let p99 = a.get((a.len() * 99 / 100).min(a.len().saturating_sub(1))).copied().unwrap_or(0.0);
-    (v.len(), p99, a.last().copied().unwrap_or(0.0))
+    v
 }
 

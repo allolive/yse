@@ -41,13 +41,19 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("yse_render".into(), size_of::<Render>()),
         ("yse_renderer_file".into(), size_of::<RendererFile>()),
         ("yse_rmsg".into(), size_of::<RMsg>()),
+        ("yse_reland".into(), size_of::<Reland>()),
     ];
     of!(r, "yse_latch", Latch, kind);
     of!(r, "yse_latch", Latch, generation => "gen");
     of!(r, "yse_latch", Latch, wpos);
     of!(r, "yse_latch", Latch, hide);
     of!(r, "yse_latch", Latch, insert);
-    for f in ["seq", "running", "gen", "latch_applied", "x0", "t0_ns", "ns_per_frame_q32", "e", "c_e", "e_client", "pub_ns", "x_end"] {
+    of!(r, "yse_latch", Latch, keep);
+    of!(r, "yse_reland", Reland, mark);
+    of!(r, "yse_reland", Reland, count);
+    of!(r, "yse_reland", Reland, vs_offset_ns);
+    of!(r, "yse_reland", Reland, kind);
+    for f in ["seq", "running", "gen", "latch_applied", "x0", "t0_ns", "ns_per_frame_q32", "e", "c_e", "e_client", "pub_ns", "x_end", "hide_shift", "repay_from", "repay_ppb", "repay_left_q32"] {
         let o = match f {
             "seq" => offset_of!(Timeline, seq),
             "running" => offset_of!(Timeline, running),
@@ -60,6 +66,10 @@ fn the_rust_mirror_matches_the_c_layout() {
             "c_e" => offset_of!(Timeline, c_e),
             "e_client" => offset_of!(Timeline, e_client),
             "pub_ns" => offset_of!(Timeline, pub_ns),
+            "hide_shift" => offset_of!(Timeline, hide_shift),
+            "repay_from" => offset_of!(Timeline, repay_from),
+            "repay_ppb" => offset_of!(Timeline, repay_ppb),
+            "repay_left_q32" => offset_of!(Timeline, repay_left_q32),
             _ => offset_of!(Timeline, x_end),
         };
         r.push((format!("yse_timeline.{f}"), o));
@@ -93,8 +103,12 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_stream", Stream, pr_wpos);
     of!(r, "yse_stream", Stream, pr_e);
     of!(r, "yse_stream", Stream, role);
+    of!(r, "yse_stream", Stream, core_waits);
     of!(r, "yse_stream", Stream, tl_latch);
     of!(r, "yse_stream", Stream, tl_b);
+    of!(r, "yse_stream", Stream, spot_seq);
+    of!(r, "yse_stream", Stream, spot_pub_ns);
+    of!(r, "yse_stream", Stream, spot_at_ns);
     of!(r, "yse_kpage", KPage, seq);
     of!(r, "yse_kpage", KPage, flush_gen);
     of!(r, "yse_kpage", KPage, generation => "gen");
@@ -116,6 +130,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_kpage", KPage, start_frame);
     of!(r, "yse_kpage", KPage, start_grid_ns);
     of!(r, "yse_kpage", KPage, start_period_ns);
+    of!(r, "yse_kpage", KPage, start_offset_ns);
     of!(r, "yse_start_answer", StartAnswer, seq);
     of!(r, "yse_start_answer", StartAnswer, at_ns);
     of!(r, "yse_start_answer", StartAnswer, leadin_ms);
@@ -171,6 +186,7 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("cut_from", offset_of!(Backend, cut_from)),
         ("write_closed", offset_of!(Backend, write_closed)),
         ("any_boundary", offset_of!(Backend, any_boundary)),
+        ("hide_shift", offset_of!(Backend, hide_shift)),
         ("ub_w", offset_of!(Backend, ub_w)),
         ("ub", offset_of!(Backend, ub)),
         ("ctl_n", offset_of!(Backend, ctl_n)),
@@ -185,6 +201,11 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("hold_cut_lead", offset_of!(Backend, hold_cut_lead)),
         ("hold_lead", offset_of!(Backend, hold_lead)),
         ("hold_replay", offset_of!(Backend, hold_replay)),
+        ("hw_frac_mframes", offset_of!(Backend, hw_frac_mframes)),
+        ("hold_pad", offset_of!(Backend, hold_pad)),
+        ("place_seq", offset_of!(Backend, place_seq)),
+        ("place_from", offset_of!(Backend, place_from)),
+        ("place_at", offset_of!(Backend, place_at)),
     ] {
         r.push((format!("yse_backend.{n}"), o));
     }
@@ -218,10 +239,13 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_session", Session, cover_frames);
     of!(r, "yse_session", Session, holder_late_play_ns);
     of!(r, "yse_session", Session, late_play_reset);
+    of!(r, "yse_session", Session, render_input_ended);
+    of!(r, "yse_session", Session, core_late_play_ns);
+    of!(r, "yse_session", Session, holder_tick_ns);
     of!(r, "yse_msg", Msg, a);
     of!(r, "yse_msg", Msg, b);
     of!(r, "yse_msg", Msg, caps);
-    for f in ["floor_us", "ring_frames", "ring_off", "map_len", "w", "rel", "cut_seq", "closed", "cut_to", "r", "cut_ack", "mseq", "running", "valid", "k", "t_k", "declared_ns", "rate_ask_ppb", "rate_applied_ppb"] {
+    for f in ["floor_us", "ring_frames", "ring_off", "map_len", "w", "rel", "cut_seq", "closed", "cut_to", "r", "cut_ack", "mseq", "running", "valid", "k", "t_k", "declared_ns", "rate_ask_ppb", "rate_applied_ppb", "reland_seq", "cut_skip", "reland", "cut", "resumed_seq", "stood", "resumed_t_ns", "resumed_ns"] {
         let o = match f {
             "ring_frames" => offset_of!(Render, ring_frames),
             "ring_off" => offset_of!(Render, ring_off),
@@ -241,10 +265,22 @@ fn the_rust_mirror_matches_the_c_layout() {
             "t_k" => offset_of!(Render, t_k),
             "rate_ask_ppb" => offset_of!(Render, rate_ask_ppb),
             "rate_applied_ppb" => offset_of!(Render, rate_applied_ppb),
+            "reland_seq" => offset_of!(Render, reland_seq),
+            "reland" => offset_of!(Render, reland),
+            "cut_skip" => offset_of!(Render, cut_skip),
+            "cut" => offset_of!(Render, cut),
+            "resumed_seq" => offset_of!(Render, resumed_seq),
+            "stood" => offset_of!(Render, stood),
+            "resumed_t_ns" => offset_of!(Render, resumed_t_ns),
+            "resumed_ns" => offset_of!(Render, resumed_ns),
             _ => offset_of!(Render, declared_ns),
         };
         r.push((format!("yse_render.{f}"), o));
     }
+    r.push(("yse_cut".into(), size_of::<CutRec>()));
+    of!(r, "yse_cut", CutRec, seq);
+    of!(r, "yse_cut", CutRec, skip);
+    of!(r, "yse_cut", CutRec, to);
     of!(r, "yse_renderer_file", RendererFile, generation);
     of!(r, "yse_renderer_file", RendererFile, codecs);
     of!(r, "yse_renderer_file", RendererFile, caps_generation);
@@ -258,6 +294,33 @@ fn the_rust_mirror_matches_the_c_layout() {
     // PAUSE and RESUME: t_ns where HELLO's offset is, shift_ns where its lead is
     of!(r, "yse_rmsg", RMsg, vs_offset_ns => "t_ns");
     of!(r, "yse_rmsg", RMsg, lead_ns => "shift_ns");
+    // the constants the two carry (a value hand-copied in each, held equal here)
+    for (k, v) in [
+        ("YSE_PROTO", PROTO as usize),
+        ("YSE_PROTO_RENDERER_MIN", PROTO_RENDERER_MIN as usize),
+        ("YSE_RELANDS", RELANDS),
+        ("YSE_CUTS", CUTS),
+        ("YSE_MAX_CH", MAX_CH),
+        ("YSE_LATCHES", LATCHES),
+        ("YSE_MAX_BACKENDS", MAX_BACKENDS),
+        ("YSE_MAX_STREAMS", MAX_STREAMS),
+        ("YSE_UB", UB),
+        ("YSE_PCM_NAME", PCM_NAME),
+        ("YSE_MAX_CTLS", MAX_CTLS),
+        ("YSE_CTL_NAME", CTL_NAME),
+        ("YSE_DELTA_MODES", DELTA_MODES),
+        ("YSE_RING_BYTES", YSE_RING_BYTES as usize),
+        ("YSE_PAD_HALF", YSE_PAD_HALF as usize),
+        ("YSE_CUT_MARGIN_NS", CUT_MARGIN_NS as usize),
+        ("YSE_CUT_SKIP_SAID", CUT_SKIP_SAID as usize),
+        // the promise: one formula in each, held equal (the holder pads to it, the core keeps it)
+        ("YSE_PROMISE_FRAMES(1000000, 48000)", promise_frames(1_000_000, 48000) as usize),
+        ("YSE_PROMISE_FRAMES(2000000, 44100)", promise_frames(2_000_000, 44100) as usize),
+        ("YSE_PROMISE_FRAMES(1500000, 192000)", promise_frames(1_500_000, 192000) as usize),
+        ("YSE_PROMISE_FRAMES(333333, 32000)", promise_frames(333_333, 32000) as usize),
+    ] {
+        r.push((k.to_string(), v));
+    }
     let mut bad = Vec::new();
     for (k, v) in &r {
         match c.get(k) {

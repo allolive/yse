@@ -15,7 +15,7 @@ const RENDER_EXACT_FRAMES: f64 = 1.5;
 #[test]
 fn a_renderer_silent_60_ms_mid_stream_is_said_as_its_output_empty() {
     let Some(mut rig) = Rig::new("set_switch_renderer", &[Fake { name: "yfake_a", ppm: 30.0, fifo: 128 }], CORE).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--lead-ms", "20", "--declared-ms", "100", "--codecs", "0x1bc", "--paced", "384", "--block", "512", "--gap-at-ms", "4000", "--gap-ms", "60"]);
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "20", "--declared-ms", "100", "--codecs", "0x1bc", "--paced", "384", "--block", "512", "--gap-at-ms", "4000", "--gap-ms", "60", "--from-ring"]);
     let t0 = std::time::Instant::now();
     while !rig.read("core.log").contains("renderer attached") {
         assert!(t0.elapsed().as_secs() < 5);

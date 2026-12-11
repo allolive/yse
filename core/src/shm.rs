@@ -11,7 +11,18 @@ use std::os::fd::{AsRawFd, OwnedFd};
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
 
-pub const PROTO: u32 = 4;
+/// 5: the live re-land (yse_shm.h): the timeline's hide_shift, the latch's keep, the
+/// backend's hide_shift, the render ring's re-land records. 7: the timeline's repay
+pub const PROTO: u32 = 7;
+/// the oldest renderer proto taken: a proto-4 renderer renders as before (no live re-land)
+pub const PROTO_RENDERER_MIN: u32 = 4;
+/// the render ring's first proto with the re-land records
+pub const PROTO_RELAND: u32 = 5;
+pub const RELANDS: usize = 16;
+/// proto 6: the render ring's cut records (yse_shm.h YSE_CUTS)
+pub const CUTS: usize = 16;
+/// the first proto with the cut records and the renderer's word on its resume
+pub const PROTO_CUTS: u32 = 6;
 pub const MAX_CH: usize = 8;
 pub const LATCHES: usize = 16;
 pub const MAX_BACKENDS: usize = 4;
@@ -24,6 +35,15 @@ pub const DELTA_MODES: usize = 16;
 /// the core ring per backend in the session, then two pad-pattern halves
 pub const YSE_RING_BYTES: u32 = 192000 * 32 * 3 / 2;
 pub const YSE_PAD_HALF: u32 = 61440;
+/// a cut of the DMA tail keeps this much past the DMA pointer (yse_shm.h YSE_CUT_MARGIN_NS)
+pub const CUT_MARGIN_NS: u64 = 1_000_000;
+
+/// How far ahead of the driver point a promise still lies so the holder can cut to it: a holder
+/// tick and the cut margin, frames rounded up (yse_shm.h YSE_PROMISE_FRAMES, which the holder
+/// pads a carrier to, past its start fill)
+pub fn promise_frames(holder_tick_ns: u64, rate: u32) -> u32 {
+    ((holder_tick_ns + CUT_MARGIN_NS) * rate as u64).div_ceil(1_000_000_000) as u32
+}
 
 pub const STREAM_MAGIC: u32 = 0x3153_5359;
 pub const KPAGE_MAGIC: u32 = 0x3147_5059;
@@ -58,6 +78,8 @@ pub mod latch {
     pub const FLUSH: u32 = 2;
     pub const DROP: u32 = 3;
     pub const LAND: u32 = 4;
+    /// the timed start: carrier frames ahead of the generation's first client frame
+    pub const SPOT: u32 = 5;
 }
 
 pub mod owner {
@@ -120,6 +142,10 @@ pub struct Latch {
     pub wpos: u64,
     pub hide: i64,
     pub insert: i64,
+    /// proto 5: 1 when this latch keeps the H in force (DROP; a LAND in the display mode H
+    /// was taken for): the live re-land's shift stays in force across it
+    pub keep: u32,
+    pub _r: u32,
 }
 
 #[repr(C)]
@@ -136,6 +162,14 @@ pub struct Timeline {
     pub e_client: i64,
     pub pub_ns: u64,
     pub x_end: i64,
+    /// proto 5: frames the live re-lands moved the content by since the last landing
+    /// (yse_shm.h): the plugin tells exact - hide - hide_shift + pending
+    pub hide_shift: i64,
+    /// proto 7: a repay under way, past the frames x0 counts it for (yse_shm.h): the plugin
+    /// tells the frames written past `repay_from` that much sooner
+    pub repay_from: u64,
+    pub repay_ppb: i64,
+    pub repay_left_q32: u64,
 }
 
 #[repr(C)]
@@ -176,12 +210,21 @@ pub struct Stream {
     pub pr_wpos: u64,
     pub pr_e: i64,
     pub role: u32,
-    pub _r3: u32,
+    /// core-written: why it takes nothing of this stream on purpose (`wait`), 0 while it
+    /// takes the stream as it plays (yse_shm.h)
+    pub core_waits: AtomicU32,
     /// the timeline's latch (yse_shm.h): odd while `tl` is written, `tl_b`
     /// then the whole copy; even while `tl_b` is
     pub tl_latch: AtomicU32,
     pub _r4: u32,
     pub tl_b: Timeline,
+    /// core-written (yse_shm.h): a timed start (SPOT): the stream's next content start told
+    /// and placed to play at `spot_at_ns`, asked at `spot_pub_ns`; a seqlock: `spot_seq` 0 while
+    /// they change, the request's seq after them with release
+    pub spot_seq: AtomicU32,
+    pub _r5: u32,
+    pub spot_pub_ns: u64,
+    pub spot_at_ns: i64,
 }
 
 #[repr(C)]
@@ -212,6 +255,8 @@ pub struct KPage {
     /// proto 3: the display's grid (G, raw ns; P, ns, 0 = none)
     pub start_grid_ns: i64,
     pub start_period_ns: i64,
+    /// proto 4 (SPOT): the first frame plays this long after at_ns
+    pub start_offset_ns: i64,
 }
 
 /// the proto-1 page's length: the start fields follow it
@@ -220,6 +265,9 @@ pub const KPAGE_PROTO_START: u32 = 2;
 pub const KPAGE_PROTO_GRID: u32 = 3;
 /// the proto-2 page's length: the grid follows it
 pub const KPAGE_PROTO2_LEN: usize = 128;
+pub const KPAGE_PROTO_OFFSET: u32 = 4;
+/// the proto-3 page's length: the first frame's offset follows it
+pub const KPAGE_PROTO3_LEN: usize = 144;
 pub mod start {
     pub const UNPAUSE: u32 = 1;
     pub const SPOT: u32 = 2;
@@ -326,6 +374,8 @@ pub struct Backend {
     pub cut_from: u64,
     pub write_closed: u32,
     pub any_boundary: u32,
+    /// proto 5: the timeline's hide_shift for this commit (the holder publishes it)
+    pub hide_shift: i64,
     pub ub_w: AtomicU64,
     pub ub: [u64; UB],
     pub ctl_n: u32,
@@ -343,6 +393,16 @@ pub struct Backend {
     pub hold_lead: AtomicI64,
     /// core-written with an off: the timed start's lead-in (core frames)
     pub hold_replay: u64,
+    /// holder-written under hw_seq: the pointer's line past hw_total at hw_ns, in thousandths
+    pub hw_frac_mframes: AtomicU32,
+    /// holder-written with hold_lead: frames past it the release puts before the first held
+    /// frame, in thousandths (yse_shm.h)
+    pub hold_pad: AtomicI64,
+    /// core-written under cseq: a placement, core frame place_from at DMA frame place_at
+    /// (yse_shm.h); place_at 0 is none
+    pub place_seq: u32,
+    pub place_from: u64,
+    pub place_at: u64,
 }
 
 /// a card control the holder sets before a backend's prepare
@@ -407,7 +467,13 @@ pub struct Session {
     /// core moved `late_play_reset` (a player session's end)
     pub holder_late_play_ns: AtomicU64,
     pub late_play_reset: AtomicU32,
-    pub _r3: u32,
+    /// core-written: the renderer route's programme has ended (yse_shm.h)
+    pub render_input_ended: AtomicU32,
+    /// core-written: its worst wake lateness while a stream plays, back to 0 with
+    /// `late_play_reset` (yse_shm.h)
+    pub core_late_play_ns: AtomicU64,
+    /// holder-written before the session is handed out: its tick, ns (yse_shm.h)
+    pub holder_tick_ns: u64,
 }
 
 /// `yse_lat_edge_us`: bin k counts the ticks at or under edge k (the last: over the one before)
@@ -607,6 +673,12 @@ pub const RENDERER_MAGIC: u32 = 0x3152_5359;
 /// the player reads the renderer's file: its own version, not PROTO
 pub const RENDERER_PROTO: u32 = 1;
 
+/// `Stream::core_waits`, a bit per wait (yse_shm.h enum yse_core_wait)
+pub mod wait {
+    /// the renderer's latency measured before the player's content goes on (`render::Hold`)
+    pub const RENDER_LATENCY: u32 = 1 << 0;
+}
+
 pub mod role {
     pub const PLAYER: u32 = 0;
     pub const RENDER: u32 = 1;
@@ -636,7 +708,15 @@ pub mod rflag {
     pub const PAUSES: u32 = 1;
     /// RESUME: the hold ended by a cut, what was held never plays
     pub const CUT: u32 = 2;
+    /// HELLO, SET: the renderer keeps its latency across a cut, PCM or bitstream (`Render::cut_skip`)
+    pub const KEEPS: u32 = 4;
+    /// HELLO, SET: HDMI plays alongside the renderer, whose output is not the HDMI (yse_shm.h
+    /// YSE_RFLAG_BESIDE, engine/beside.rs)
+    pub const BESIDE: u32 = 8;
 }
+
+/// `Render::cut_skip`: said (the core keeps the renderer's latency across this cut)
+pub const CUT_SKIP_SAID: u32 = 0x8000_0000;
 
 #[repr(C)]
 pub struct Render {
@@ -672,6 +752,53 @@ pub struct Render {
     /// proto 3: the rate the core asks of the renderer, and what it applies (ppb, positive: faster)
     pub rate_ask_ppb: AtomicI64,
     pub rate_applied_ppb: AtomicI64,
+    /// proto 5: the newest re-land record (yse_shm.h), written after the record (release)
+    pub reland_seq: AtomicU32,
+    /// proto 4 and 5: with each cut, before cut_seq: `CUT_SKIP_SAID` | the frames the release
+    /// moved on by since the last cut the renderer took (every cut since in it), for a renderer
+    /// keeping its latency across it (yse_shm.h); 0: none kept
+    pub cut_skip: AtomicU32,
+    pub reland: [Reland; RELANDS],
+    /// proto 6: each cut's own record, cut `q` at `q % CUTS` (yse_shm.h)
+    pub cut: [CutRec; CUTS],
+    /// proto 6, renderer-written, a seqlock (odd while written): its held output went on
+    /// `resumed_ns` after the instant the RESUME of instant `resumed_t_ns` asked (+ late)
+    pub resumed_seq: AtomicU32,
+    /// core-written, every tick: the player's session open and its clock standing (yse_shm.h)
+    pub stood: AtomicU32,
+    pub resumed_t_ns: i64,
+    pub resumed_ns: i64,
+}
+
+/// proto 6: a cut's record in the render ring, a seqlock (`seq` 0 while written)
+#[repr(C)]
+#[derive(Debug, Default)]
+pub struct CutRec {
+    pub seq: AtomicU32,
+    /// `CUT_SKIP_SAID` | the frames the release moved on by at this cut; 0: not kept
+    pub skip: u32,
+    pub to: u64,
+}
+
+/// proto 5: where the feed's offset in force changes in a render ring (yse_shm.h)
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Reland {
+    pub mark: u64,
+    pub count: i64,
+    pub vs_offset_ns: i64,
+    pub kind: u32,
+    pub _r: u32,
+}
+
+pub mod reland {
+    /// a live re-land: a SET's changed offset, `count` frames inserted or dropped at the mark
+    pub const LIVE: u32 = 1;
+    /// a landing (a seek, a generation, a LAND into another display mode): from the mark the
+    /// content is landed with this offset; `count` what it inserted in the programme (a LAND)
+    pub const LANDING: u32 = 2;
+    /// the ring's first content: the offset the stream carries onto the renderer route
+    pub const START: u32 = 3;
 }
 
 #[repr(C)]

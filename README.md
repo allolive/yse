@@ -55,12 +55,68 @@ starts the holder and the core as systemd services.
   player stream it gets a render ring holding what would have gone to the
   card, reads it up to what the core has released at the renderer's own
   output clock, and publishes when a frame leaves its output; the core tells
-  the player its delay from that. The core writes which bitstreams the
+  the player its delay from that. A SET that moves the Virtual Sound offset
+  re-lands each stream it plays at once (proto 5, `core/src/engine/reland.rs`):
+  silence inserted or the player's next frames dropped after the ring's newest
+  frame, 10 ms faded before, a record in the ring marking the frame; the
+  player's delay does not move (the timeline's `hide_shift`). A renderer whose
+  HELLO says `YSE_RFLAG_KEEPS` keeps its latency across a cut, PCM or bitstream: the
+  core moves its release on by what the cut skips (`cut_skip`) and its fit with
+  it, feeds the renderer silence while the player caches, and answers a timed
+  start at once instead of measuring the renderer again. The core writes which bitstreams the
   renderer decodes to `/run/yse/renderer` for the player to read.
+- **HDMI alongside the renderer.** A renderer whose output is not the HDMI
+  (an analog, S/PDIF or USB output of its own) says in its HELLO or SET that
+  the HDMI plays alongside it (`YSE_RFLAG_BESIDE`). The player is then offered
+  the card's capabilities and told no codec in the renderer's file, so it
+  sends what it sends with no renderer; each of its streams on the renderer
+  route also plays on the card's PCM for its format, its channels where the
+  card plays them, each frame at the instant the player was told plus the
+  picture's δ (Virtual Sound's offset not in it), the clock trim following
+  it where the renderer route does not use the trim, else (PCM) the copy
+  read a little faster or slower (`core/src/resample.rs`). It joins and
+  leaves faded (10 ms), the join once its tee (the player's frames as
+  written, about a second more than the player's ring) is made off the
+  core's tick, a tick or more after it is wanted; at Virtual Sound Off the stream takes the copy's
+  backend and place over, no gap; without the flag nothing is written to
+  the HDMI (`core/src/engine/beside.rs`).
 - **No holder.** The plugin falls back to the card's own PCMs, routed by the
   same rule (`yse_route.h`).
 - The core says `READY=1` to systemd once it advertises what the backends
   offer, so a player ordered after it names its device from the engine.
+
+## The live re-land (proto 5)
+
+A SET that moves the Virtual Sound offset while a stream plays on the renderer
+route moves the stream's content at once (`core/src/engine/reland.rs`): the H
+the stream should have against the H in force, dH, goes in right after the
+render ring's newest frame, as silence (later) or the player's next frames
+dropped (sooner). An offset that moves H by no whole frame does nothing.
+
+- **Olivier's decision.** A delay change is applied at once; this is the
+  only place silence is put in or frames left out. It does not wait for a
+  quiet moment and is not walked in by the rate.
+
+- **The fade.** Every lip-sync cut fades the ring's last 10 ms before the
+  cut (the renderer's own stop ramp, `render::fade_gain`): a cut with no fade
+  clicks. A bitstream has none (its bursts are whole).
+- **The told delay** never moves: the timeline's `hide_shift` takes dH in the
+  same publish as the frames that move by it.
+- **The record.** Each cut, each landing and the ring's start write a record
+  (`yse_render.reland`, kind LIVE, LANDING or START): the ring frame it marks,
+  the frames inserted or dropped there, and the offset the content is fed
+  early by from that frame on. The core writes record `reland_seq + 1` into
+  slot `(reland_seq + 1) % YSE_RELANDS` whole, then moves `reland_seq` to it
+  (release), all before any frame from its mark is released; it overwrites a
+  slot only once the renderer's reads (`r`) are past the old record's mark.
+- **Reading the records.** The renderer reads `reland_seq` (acquire); then,
+  oldest first, each record after the last it took: the record, then
+  `reland_seq` again (acquire). The record is record `q`'s only while that
+  second read is under `q + YSE_RELANDS - 1` (the writer of `q + YSE_RELANDS`
+  starts on the slot once `reland_seq` is `q + YSE_RELANDS - 1`); else it was
+  overwritten under the reader (a renderer `YSE_RELANDS` records behind),
+  which the renderer treats as a defect, taking the newest. It applies each
+  record before it reads past the record's mark.
 
 ## Using it from a player
 
@@ -76,6 +132,8 @@ pcm.yse {
     # AES0 .. AES3                 the IEC958 status bytes, as for the card's own PCMs
     # direct_hdmi, direct_surround71, direct_family   the fallback's PCMs and SoC family
     # role "render"                a renderer's own output, never sent back to the renderer
+    # stall_bound false            no bound on a stream the engine takes nothing of (on by default:
+    #                              an xrun and a DEFECT past the core's own nets, its waits on purpose aside)
 }
 ```
 

@@ -77,7 +77,18 @@ fn run(tag: &str, secs: &str, script: &str, stub: &[&str]) -> Option<(Rig, Clien
 
 /// `run`, the holder given `env` (the late shim)
 fn run_holder_env(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&str, &str)]) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
+    run_holder_env_client(tag, secs, script, stub, env, &[], false)
+}
+
+/// `run_holder_env`, the player given `client` too
+/// (`map_trace`: the core started again tracing every mapping it reads, `map.trace`)
+fn run_holder_env_client(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&str, &str)], client: &[&str], map_trace: bool) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
     let mut rig = Rig::new_with_holder_env(tag, &fakes(), CORE, env).rt()?;
+    if map_trace {
+        rig.reap_core();
+        let trace = rig.dir.join("map.trace").display().to_string();
+        rig.start_core_env(&[("YSE_CORE_MAP_TRACE", &trace)]);
+    }
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
     let mut s = rig.stub_spawn("r", &[&["--codecs", "0x1bc"], stub].concat());
@@ -87,6 +98,7 @@ fn run_holder_env(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&s
     if !script.is_empty() {
         args.extend_from_slice(&["--script", script]);
     }
+    args.extend_from_slice(client);
     let (out, log) = rig.client("c", &args);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let text = rig.read("c.client");
@@ -173,7 +185,15 @@ fn assess(tag: &str, rig: &Rig, log: &ClientLog, text: &str, s: &[Second]) -> (u
     // (the stand-in's first read of all the player wrote) is its end, no level: its
     // reads find the last frames and then nothing (on the rig the end fell 3 ms before a
     // second's report: that second's low 246 frames, its reads 385 of a block, then none)
-    let end = text_end(&rig.read("r.stub"));
+    // or the second the player's last write fell in: from then nothing comes to keep the level
+    // (the rig 12-07, a player asking its delay every 2 ms: its last write 228 ms before a
+    // second's report, the stand-in's read of all of it 5 ms after that report, the queue down
+    // to 460 in that second as it took the rest)
+    let last_write = text.lines().find_map(|l| l.strip_prefix("# end written ")?.split(" at ").nth(1)?.trim().parse::<u64>().ok());
+    let end = match (text_end(&rig.read("r.stub")), last_write) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
     let calm: Vec<Second> = s.iter().skip(2).filter(|x| !end.is_some_and(|e| e <= x.at) && !inside(x.at) && !inside(x.at.saturating_sub(1_000_000_000))).copied().collect();
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |x| x.t1);
@@ -295,31 +315,82 @@ fn a_capture_paced_renderer_holds_its_set_point_after_a_landing_skip_a_pause_and
 /// nothing is concealed or run dry in the renderer, nothing padded into the programme, and
 /// every delay told is exact but those told before the run dry ended of a frame heard after
 /// it began (on the rig, those were short by the 333 frames run dry: a stall still to come).
+///
+/// "Those told before" end at the holder's first timeline publish after the run dry (said in its
+/// log), not at the run dry's end: a delay told between the two cannot hold it. The rig loaded
+/// (12-06): one told 1.6 ms after the run dry's end, before that publish, was 224 frames short.
+/// Forced once: the holder stalled 5 ms in the tick that counted the run dry, before its
+/// publishes (YSE_HOLDER_FAULT=late-publish-after-dry; less than the DMA holds then, so nothing
+/// runs dry again), the player asking its delay every 2 ms while it waits for room (Kodi's
+/// sink asks at every pass of its audio thread): delays told between the run dry's end and that
+/// publish every time
 #[test]
 fn a_capture_paced_renderer_holds_its_level_through_a_lead_grown() {
+    for (tag, fault, client) in [("cap_grown", None, &[][..]), ("cap_grown_late_pub", Some("late-publish-after-dry:5"), &["--delay-every-ms", "2"][..])] {
+        lead_grown(tag, fault, client);
+    }
+}
+
+fn lead_grown(tag: &str, fault: Option<&str>, client: &[&str]) {
     let shim = build_dir().join("late_shim.so").display().to_string();
-    let env = [("LD_PRELOAD", shim.as_str()), ("YSE_LATE_HOLDER_TICK_US", "15000"), ("YSE_LATE_HOLDER_TICK_EVERY", "25000"), ("YSE_LATE_HOLDER_TICK_UNTIL", "25000")];
-    let Some((rig, log, text, s)) = run_holder_env("cap_grown", "40", "", AFTER, &env) else { return };
+    let mut env = vec![("LD_PRELOAD", shim.as_str()), ("YSE_LATE_HOLDER_TICK_US", "15000"), ("YSE_LATE_HOLDER_TICK_EVERY", "25000"), ("YSE_LATE_HOLDER_TICK_UNTIL", "25000")];
+    if let Some(f) = fault {
+        env.push(("YSE_HOLDER_FAULT", f));
+    }
+    let Some((rig, log, text, s)) = run_holder_env_client(tag, "40", "", &[AFTER, &["--log-maps"]].concat(), &env, client, true) else { return };
     let core = rig.read("core.log");
+    let holder = rig.read("holder.log");
     let grown: Vec<&str> = core.lines().filter(|l| l.contains("now allows for it")).collect();
-    assert!(grown.iter().any(|l| l.contains("the holder ticked")), "no lead grown: {core}");
+    assert!(grown.iter().any(|l| l.contains("the holder ticked")), "{tag}: no lead grown: {core}");
+    if fault.is_some() {
+        assert!(holder.contains("the holder stalled 5 ms after its run dry"), "{tag}: the fault never acted: {holder}");
+    }
     let dry = out_dry(&rig);
-    let (c, u, calm, _) = assess("grown", &rig, &log, &text, &s);
-    eprintln!("grown: {grown:?}; run dry {dry:?}");
-    held_at_set_point("grown", c, u, &calm, &dry, stall_frames(&core));
+    let (c, u, calm, _) = assess(tag, &rig, &log, &text, &s);
+    eprintln!("{tag}: {grown:?}; run dry {dry:?}");
+    held_at_set_point(tag, c, u, &calm, &dry, stall_frames(&core));
     let g = gaps(&rig, &log);
-    assert!(g.is_empty(), "the renderer padded silence into the programme: {g:?}");
-    // the told delays from 3 s on, but those told before the run dry ended of a frame heard
-    // after it began: a delay told then cannot hold a stall still to come
-    let (stall, n) = *dry.first().expect("the holder's stall ran the output dry");
-    let stall_end = stall + n * 1_000_000_000 / 48000;
+    assert!(g.is_empty(), "{tag}: the renderer padded silence into the programme: {g:?}");
+    // the told delays from 3 s on, but those told before the holder published a timeline holding
+    // the run dry of a frame heard after it began: a delay told then cannot hold a stall still
+    // to come, nor one not yet counted
+    let (stall, _) = *dry.first().expect("the holder's stall ran the output dry");
+    let after = |text: &str, what: &str, from: u64| -> Option<u64> {
+        text.lines().filter_map(|l| l.split(what).nth(1)?.split_whitespace().next()?.parse().ok()).find(|&t| t >= from)
+    };
+    // the holder's timeline holding the run dry; the renderer's first mapping made from its
+    // output's delay read after it (it maps at its own pace: the rig 12-07, told delays 9 to 93
+    // frames short for 5 to 9 ms after the holder's publish); the core reading that mapping, in
+    // the tick that publishes the player's timeline from it (when it read it, as it traces each
+    // mapping's first read: YSE_CORE_MAP_TRACE)
+    let held = after(&holder, "published after its run dry at ", stall).unwrap_or_else(|| panic!("{tag}: no timeline published after the run dry: {holder}"));
+    let stubl = rig.read("r.stub");
+    let seq: u32 = stubl
+        .lines()
+        .filter_map(|l| {
+            let (q, t) = l.strip_prefix("map ")?.split_once(" from its output's delay read at ")?;
+            Some((q.parse::<u32>().ok()?, t.trim().parse::<u64>().ok()?))
+        })
+        .find(|&(_, t)| t >= held)
+        .unwrap_or_else(|| panic!("{tag}: no mapping made after the holder's publish"))
+        .0;
+    let trace = rig.read("map.trace");
+    let published: u64 = trace
+        .lines()
+        .filter_map(|l| {
+            let (q, t) = l.strip_prefix("map ")?.split_once(" read at ")?;
+            Some((q.parse::<u32>().ok()?, t.split_whitespace().next()?.parse::<u64>().ok()?))
+        })
+        .find(|&(q, t)| q.wrapping_sub(seq) as i32 >= 0 && t >= held)
+        .unwrap_or_else(|| panic!("{tag}: the core never read mapping {seq} ({} mappings traced)", trace.lines().count()))
+        .1;
     let longest = log.samples.iter().map(|x| x.delay).max().unwrap_or(0).max(0) as u64 * 1_000_000_000 / 48000;
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |x| x.t1);
-    let told = common::hold::time_errors(&played, &log, |t| t > t0 + 3_000_000_000 && !(t <= stall_end && t + longest >= stall));
+    let told = common::hold::time_errors(&played, &log, |t| t > t0 + 3_000_000_000 && !(t <= published && t + longest >= stall));
     let all = common::hold::time_errors(&played, &log, |t| t > t0 + 3_000_000_000);
-    eprintln!("grown: told delays {told:?}, with those told across the run dry {all:?}");
-    assert!(told.0 > 500 && told.1 <= RENDER_EXACT_FRAMES && told.2 <= RENDER_EXACT_FRAMES, "told delays {told:?}");
+    eprintln!("{tag}: the holder's timeline holding the run dry published {:.3} ms after it began, the player's {:.3} ms; told delays {told:?}, with those told before it {all:?}", (held - stall) as f64 / 1e6, (published - stall) as f64 / 1e6);
+    assert!(told.0 > 500 && told.1 <= RENDER_EXACT_FRAMES && told.2 <= RENDER_EXACT_FRAMES, "{tag}: told delays {told:?}");
 }
 
 /// The gaps the stand-in played in the player's programme: blocks computed with less input than

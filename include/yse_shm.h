@@ -18,7 +18,7 @@
  * The told delay (plugin, every snd_pcm_delay):
  *   X(t)  = x0 + (t - t0) / ns_per_frame        stream frame at the driver point
  *   exact = max(e - X(t), 0) + (wpos - c_e)     frames until frame wpos is there
- *   told  = exact - hide + pending              (H is not told)
+ *   told  = exact - hide - hide_shift + pending (H and the live re-lands are not told)
  * e and c_e are the end of everything committed and the client frame that
  * follows it; frames still in the plugin ring follow without gaps.
  */
@@ -35,8 +35,22 @@
 #endif
 
 /* 3: the render ring's rate (rate_ask_ppb, rate_applied_ppb)
- * 4: the renderer's input made deeper in the pause hold (YSE_RMSG_DEEPEN) */
-#define YSE_PROTO 4
+ * 4: the renderer's input made deeper in the pause hold (YSE_RMSG_DEEPEN)
+ * 5: the live re-land: a SET that moves vs_offset_ns moves a playing stream's content at once
+ *    (yse_timeline.hide_shift, yse_latch.keep, yse_backend.hide_shift, yse_render.reland).
+ *    The plugin, the holder and the core are one package and speak YSE_PROTO only (the
+ *    newest here). A renderer may speak any proto from YSE_PROTO_RENDERER_MIN (4) to
+ *    YSE_PROTO: it is taken, its messages and rings carry its own, and one of 4 re-lands
+ *    nothing at a SET (the offset goes in at the next landing, as before 5)
+ * 6: the render ring's cut records (yse_render.cut: each cut its own, taken in order) and the
+ *    renderer's word on where its held output went on after a RESUME (yse_render.resumed_*).
+ *    A renderer of 4 or 5 reads the one cut record (cut_to, cut_skip) and says nothing
+ * 7: the timeline's repay (yse_timeline.repay_*): what a repay under way takes off the frames
+ *    the player wrote after the timeline was published. The renderer's rings are as in 6 */
+#define YSE_PROTO 7
+#define YSE_PROTO_RENDERER_MIN 4
+#define YSE_RELANDS 16
+#define YSE_CUTS 16
 #define YSE_MAX_CH 8
 #define YSE_LATCHES 16
 #define YSE_MAX_BACKENDS 4
@@ -54,6 +68,17 @@
  * of pad pattern of one MAT slot each */
 #define YSE_RING_BYTES (192000u * 32u * 3u / 2u)
 #define YSE_PAD_HALF 61440u
+
+/* a cut of the DMA tail keeps this much past the DMA pointer: the DMA moves while the
+ * holder rewinds (yse_holder.c cut_dma_to). The core keeps its promises and a re-placement
+ * that far ahead too, beyond the holder's tick */
+#define YSE_CUT_MARGIN_NS 1000000u
+/* how far ahead of the driver point a promise (a carrier's pads a player's next frame cuts
+ * back to) still lies so the holder can cut to it: a holder tick and the cut margin, frames
+ * rounded up. The holder pads to it (past its start fill), the core keeps it
+ * (yse_stream.promise_keep): one formula, the core's mirror shm.rs promise_frames */
+#define YSE_PROMISE_FRAMES(tick_ns, rate) \
+	((((uint64_t)(tick_ns) + YSE_CUT_MARGIN_NS) * (uint64_t)(rate) + 999999999u) / 1000000000u)
 
 /* IEC958_mode_codec as Kodi's AESinkALSA.h numbers it (the "Audio Codec" items) */
 enum yse_codec {
@@ -93,6 +118,10 @@ enum yse_latch_kind {
 	YSE_LATCH_FLUSH = 2, /* the player flushed (page): cut the tail before wpos, land H */
 	YSE_LATCH_DROP = 3,  /* snd_pcm_drop: cut everything not yet past the driver point */
 	YSE_LATCH_LAND = 4,  /* a page generation without a flush: land H, cut nothing */
+	YSE_LATCH_SPOT = 5,  /* the timed start (kind SPOT): `insert` frames of the carrier ahead of
+			      * the generation's first client frame, so it plays at the instant the
+			      * engine answered; H unchanged, nothing cut. Its wpos: that first
+			      * client frame (a position latch, as LAND) */
 };
 
 enum yse_owner {
@@ -108,6 +137,12 @@ struct yse_latch {
 	int64_t hide;   /* H in force for the told delay from this latch on (frames) */
 	int64_t insert; /* frames the consumer inserts before wpos (> 0) or drops from wpos on (< 0):
 			 * hide minus the hide before (GEN: hide itself), so the told delay stays continuous */
+	/* proto 5: 1 when the latch keeps the H in force (a DROP; a LAND in the display mode H was
+	 * taken for): the live re-lands' shift stays in force across it. 0: it lands H whole (GEN,
+	 * FLUSH: their cut takes the shift; a LAND into another mode: its insertion less the shift
+	 * goes in, so H is the latch's after it) */
+	uint32_t keep;
+	uint32_t _r;
 };
 
 struct yse_timeline {
@@ -127,6 +162,20 @@ struct yse_timeline {
 	int64_t x_end;            /* stream frame the driver point stops at, running or not:
 				   * past the last frame written to the backend playing, only
 				   * its silence fill plays and no frame passes (INT64_MAX: none) */
+	/* proto 5: frames the live re-lands moved the content by since the last landing
+	 * (positive: later), published with the e and c_e that moved by them, so the told
+	 * delay (exact - hide - hide_shift + pending) does not move. 0 from a GEN or FLUSH's
+	 * cut on (the latch's H lands whole, once) */
+	int64_t hide_shift;
+	/* proto 7: a repay under way (the renderer route's release placed late, owed back: the
+	 * renderer reads its content faster). x0 counts it up to client frame repay_from (the
+	 * player's write position at the publish); the frames written past it are each heard
+	 * sooner than their count says, n of them n * r / (1 + r) frames sooner at r =
+	 * repay_ppb / 1e9, up to repay_left_q32 (frames, Q32.32) in all: the told delay is that
+	 * much shorter. repay_ppb 0: none (every other writer: the holder, the backend route) */
+	uint64_t repay_from;
+	int64_t repay_ppb;
+	uint64_t repay_left_q32;
 };
 
 struct yse_stream {
@@ -181,7 +230,12 @@ struct yse_stream {
 
 	/* fixed by the plugin before the attach */
 	uint32_t role; /* enum yse_stream_role: a player's stream, or the renderer's own output */
-	uint32_t _r3;
+	/* core-written, every tick, while the core owns the stream: why it takes nothing of
+	 * it on purpose (enum yse_core_wait, a bit each), 0 while it takes the stream as it
+	 * plays. The plugin's stall bound counts only while it is 0 (or the core does not
+	 * own the stream: the holder takes over from a gone core, whatever it said last).
+	 * Was reserved (_r3): a core before it leaves 0 */
+	YSE_ATOMIC(uint32_t) core_waits;
 
 	/* written with tl, by its writer: the timeline's latch, for a reader
 	 * that cannot wait out a write (the core's real-time tick; the plugin
@@ -199,6 +253,21 @@ struct yse_stream {
 	YSE_ATOMIC(uint32_t) tl_latch;
 	uint32_t _r4;
 	struct yse_timeline tl_b;
+
+	/* core-written: a timed start (the page's start_kind SPOT): the stream's
+	 * next content start (the first write of a generation, or the first after
+	 * the page's flush mark) is told and placed to play at spot_at_ns
+	 * (CLOCK_MONOTONIC_RAW, as the told delay counts: H hidden). Asked at
+	 * spot_pub_ns: a content start before it is not this one. A seqlock: spot_seq
+	 * 0, a release fence, spot_pub_ns and spot_at_ns, then spot_seq (the request
+	 * answered) with release; the reader reads spot_seq (acquire), the fields,
+	 * an acquire fence and spot_seq again, the answer whole if both say the same
+	 * nonzero seq. The plugin takes it once, with a SPOT latch. In the page before ring_off as
+	 * tl_latch is: zero for a core before it */
+	YSE_ATOMIC(uint32_t) spot_seq;
+	uint32_t _r5;
+	uint64_t spot_pub_ns;
+	int64_t spot_at_ns;
 };
 
 /* ------------------------------------------------------------------------
@@ -246,15 +315,21 @@ struct yse_kpage {
 	 * with start_kind and start_frame, before start_seq */
 	int64_t start_grid_ns;   /* G, CLOCK_MONOTONIC_RAW: the clock reading its start value here gives genlock phase 0 */
 	int64_t start_period_ns; /* P, the vblank period; 0: no grid */
+	/* proto 4 (152 bytes), SPOT: the first frame plays this long after at_ns (the
+	 * clock reads its start value at at_ns: the first frame's time is that value
+	 * plus this; 0: the first frame is the start value) */
+	int64_t start_offset_ns;
 };
 
 #define YSE_KPAGE_PROTO_START 2u /* the first page proto with the start fields */
 #define YSE_KPAGE_PROTO_GRID 3u  /* and the grid */
+#define YSE_KPAGE_PROTO_OFFSET 4u /* and the first frame's offset (SPOT) */
 
 enum yse_start_kind {
 	YSE_START_NONE = 0,
-	YSE_START_UNPAUSE = 1, /* the engine replays its history, then the hold point plays at at_ns */
-	YSE_START_SPOT = 2,    /* a saved spot: the new stream's frame 0 at at_ns */
+	YSE_START_UNPAUSE = 1, /* the hold point plays at at_ns, nothing played again (no lead-in) */
+	YSE_START_SPOT = 2,    /* a start (film, seek, saved spot): the new stream's first frame plays
+				* at at_ns + start_offset_ns, at_ns the instant the clock reads its start */
 };
 
 /* The engine's answer, a file (default /run/yse/start) written whole (tmp +
@@ -267,10 +342,10 @@ struct yse_start_answer {
 	uint32_t magic;
 	uint32_t proto;
 	uint32_t seq;           /* the start_seq answered (0: the core's start) */
-	uint32_t leadin;        /* client frames replayed before the anchored frame */
-	int64_t at_ns;          /* CLOCK_MONOTONIC_RAW: the instant the player's clock reads its stop (UNPAUSE) or frame 0's pts (SPOT) */
+	uint32_t leadin;        /* client frames replayed before the anchored frame (0: an un-pause replays nothing) */
+	int64_t at_ns;          /* CLOCK_MONOTONIC_RAW: the instant the player's clock reads its stop (UNPAUSE) or its start value (SPOT) */
 	uint32_t leadin_ms;     /* the lead-in as played */
-	uint32_t leadin_cfg_ms; /* the configured lead-in (YSE_LEADIN_MS) */
+	uint32_t leadin_cfg_ms; /* the configured lead-in (YSE_LEADIN_MS): how far ahead of a saved spot the player starts its sound */
 };
 
 /* ------------------------------------------------------------------------
@@ -363,7 +438,7 @@ struct yse_backend {
 	struct yse_probe probe;
 	YSE_ATOMIC(uint64_t) core_r; /* core frames taken */
 	YSE_ATOMIC(uint32_t) cut_done;
-	YSE_ATOMIC(uint32_t) hw_seq; /* seqlock over hw_total and hw_ns */
+	YSE_ATOMIC(uint32_t) hw_seq; /* seqlock over hw_total, hw_ns and hw_frac_mframes */
 	YSE_ATOMIC(uint64_t) pads;       /* holder pad units */
 	YSE_ATOMIC(uint64_t) pad_total;  /* holder pad frames */
 	YSE_ATOMIC(uint64_t) hw_appl;    /* frames committed to the PCM */
@@ -382,6 +457,7 @@ struct yse_backend {
 	uint64_t cut_from;     /* core position where the frames after the cut begin */
 	uint32_t write_closed; /* no frames after core_w: play out, then close */
 	uint32_t any_boundary; /* PCM: every frame is a unit boundary */
+	int64_t hide_shift;    /* proto 5: the timeline's hide_shift with this commit (the holder publishes it) */
 	/* unit starts (core positions), so a cut never breaks a burst */
 	YSE_ATOMIC(uint64_t) ub_w;
 	uint64_t ub[YSE_UB];
@@ -422,10 +498,35 @@ struct yse_backend {
 	uint32_t hold_cut_lead;
 	YSE_ATOMIC(int64_t) hold_lead; /* frames from the driver point at the stop to the first held
 					* frame, in thousandths (the first frame not heard, to a frame) */
-	/* core-written with an off: the timed start's lead-in, core frames before
-	 * the first held frame played again (the engine's history, still in the
-	 * core ring); they go at the release's place, the held frames after them */
+	/* core-written with an off: core frames before the first held frame
+	 * played again at the release's place, the held frames after them (the
+	 * engine writes 0: an un-pause replays nothing) */
 	uint64_t hold_replay;
+	/* holder-written with hw_total and hw_ns, under hw_seq: the fraction of a
+	 * frame (thousandths, 0 to 1000) the pointer's line (the holder's driver
+	 * line, its fit through the pointer's samples) lies past hw_total at
+	 * hw_ns. The pointer is an integer: the position it says lies anywhere
+	 * in [hw_total, hw_total + 1) */
+	YSE_ATOMIC(uint32_t) hw_frac_mframes;
+	/* holder-written with hold_lead: frames past hold_lead told while stopped (thousandths):
+	 * the latest a release acted on after its restart can place the first held frame, the
+	 * core's tick and both daemons' worst wake lateness after the restart, the FIFO and the
+	 * rewind's millisecond. Told only: a release places the first held frame hold_lead past
+	 * the restart's driver point, later only by as much as it really comes too late for
+	 * that, so the delay told while stopped is long by the pad it did not need until the
+	 * release, and exact from then on. hold_lead stays what was heard past the stop */
+	YSE_ATOMIC(int64_t) hold_pad;
+	/* core-written with a commit (under cseq): a placement. The core frame at place_from goes
+	 * at DMA frame place_at: the holder takes the core frames before it as they come, then
+	 * pads up to place_at, or takes back its own pads past it (never a core frame, never
+	 * inside its rewind margin: then the frame goes as early as the DMA allows, said).
+	 * place_seq moves with each placement; place_at 0 is none (an open writes it). The frame
+	 * lands where the core placed it however many holder ticks pass between the core's read
+	 * of the DMA and its commit: a placement told as "after the frames written" moves by each
+	 * pad the holder adds in between */
+	uint32_t place_seq;
+	uint64_t place_from;
+	uint64_t place_at;
 };
 
 struct yse_stream_slot {
@@ -507,7 +608,20 @@ struct yse_session {
 	 * asked it back to 0 (late_play_reset moved: a player session's end) */
 	YSE_ATOMIC(uint64_t) holder_late_play_ns;
 	YSE_ATOMIC(uint32_t) late_play_reset;
-	uint32_t _r3;
+	/* core-written: the renderer route's programme has ended, 1 while every player stream on
+	 * it is draining with all its frames taken, released to the renderer and read by it. The
+	 * renderer's output running dry then is the programme's end (the hardware's silence fill
+	 * after its last frame), not a defect; while a player plays (an idle one included) it is */
+	YSE_ATOMIC(uint32_t) render_input_ended;
+	/* core-written: its worst wake lateness while a stream plays (a player's or the
+	 * renderer's, running), back to 0 where it moves late_play_reset: with
+	 * holder_late_play_ns, what a pause hold's release is sized from (the holder's
+	 * hold_margin), never a tick at the boot or with nothing playing */
+	YSE_ATOMIC(uint64_t) core_late_play_ns;
+	/* holder-written before the session is handed out: its tick (--tick-us), ns. The core
+	 * sizes from it what lands within a holder tick (its targets, the DMA's low mark, the
+	 * promise a carrier keeps: YSE_PROMISE_FRAMES), never from a tick of its own */
+	uint64_t holder_tick_ns;
 	/* core rings and pad patterns follow at be[i].ring_off / pad_off */
 };
 
@@ -551,9 +665,44 @@ struct yse_msg {
 #define YSE_RENDER_SOCK_DEFAULT "@yse-render"
 #define YSE_RENDER_MAGIC 0x31525259u /* "YRR1" */
 
+/* yse_stream.core_waits */
+enum yse_core_wait {
+	/* the renderer route held until the renderer says when it plays (its latency
+	 * measured): its silence goes, none of the player's content (the core's
+	 * render::Hold: a Virtual Sound On under a bitstream, a seek on the renderer
+	 * route, a take-over of an idle player); on the box 3.0 s at an On */
+	YSE_WAIT_RENDER_LATENCY = 1u << 0,
+};
+
+/* The longest the core waits on purpose (core_waits): its renderer-latency hold ends once
+ * the renderer has said nothing for 6 s (core render.rs HOLD_FIRST_MAP_NS, HOLD_MAP_GAP_NS
+ * shorter). A wait said for longer is a core's defect: the player's plugin counts its stall
+ * bound from there, so no player waits without bound on a word the core never takes back */
+#define YSE_CORE_WAIT_MOST_NS 6000000000ull
+
 enum yse_stream_role {
 	YSE_ROLE_PLAYER = 0,
 	YSE_ROLE_RENDER = 1,
+};
+
+/* Proto 5: a record of the render ring's (yse_render.reland): from ring frame `mark` on, the
+ * content is fed early by `vs_offset_ns` */
+struct yse_reland {
+	uint64_t mark;        /* ring (content) frame the change takes effect at */
+	int64_t count;        /* LIVE: frames of silence inserted at mark (> 0), or the player's
+			       * frames dropped at mark (< 0: the frame at mark is the one after
+			       * them); LANDING: frames a LAND inserted (> 0) or dropped (< 0) in
+			       * the programme at mark (a cut's landing: 0); START: 0 */
+	int64_t vs_offset_ns; /* the offset the content is fed early by from mark on: LIVE, the
+			       * SET's; LANDING and START, the one its H realises (to half a frame) */
+	uint32_t kind;        /* enum yse_reland_kind */
+	uint32_t _r;
+};
+
+enum yse_reland_kind {
+	YSE_RELAND_LIVE = 1,    /* a SET moved the offset: count frames in or out at mark, 10 ms faded before it (PCM) */
+	YSE_RELAND_LANDING = 2, /* a landing (a seek, a generation, a LAND into another mode) from mark on */
+	YSE_RELAND_START = 3,   /* the ring's first content (mark 0): the offset the stream carries onto the route */
 };
 
 struct yse_render {
@@ -608,11 +757,73 @@ struct yse_render {
 	 * resampler for the stream's life, at 1 when asked 0 */
 	YSE_ATOMIC(int64_t) rate_ask_ppb;     /* core-written */
 	YSE_ATOMIC(int64_t) rate_applied_ppb; /* renderer-written */
+
+	/* Proto 5 (a ring of proto 4 has them too; its renderer does not read them): where the
+	 * offset the content is fed early by changes. Core-written: record reland_seq %
+	 * YSE_RELANDS whole, then reland_seq (release); before any frame from its mark is
+	 * released. The renderer reads reland_seq (acquire), then each record it has not seen,
+	 * oldest first, before it reads past the record's mark. A record is overwritten
+	 * YSE_RELANDS later only once the renderer's reads (r) are past its mark: the core
+	 * waits for that before a live re-land. The reading rules: README.md, "The live re-land" */
+	YSE_ATOMIC(uint32_t) reland_seq; /* the newest record, 0: none */
+	/* Proto 4 and 5 (a renderer reading the newest cut alone; one of 6 reads `cut`, and the
+	 * core writes no cut_skip on its ring).
+	 * Core-written before cut_seq (release), with each cut: YSE_CUT_SKIP_SAID | the
+	 * frames the release moved on by since the last cut the renderer took (cut_to less the
+	 * release at that cut ack: every cut since, untaken, is in it, the record being one), for a
+	 * renderer that keeps its latency across a cut (YSE_RFLAG_KEEPS); 0: none kept. One record
+	 * for several cuts cannot be read right by a renderer that took one of them and had not
+	 * acknowledged it yet when the next came: proto 6 gives each cut its own */
+	YSE_ATOMIC(uint32_t) cut_skip;
+	struct yse_reland reland[YSE_RELANDS];
+	/* Proto 6: each cut's own record, cut `q` at cut[q % YSE_CUTS], written whole before
+	 * cut_seq moves to q (release). The renderer takes every cut after the last it
+	 * acknowledged, oldest first, each by its record, then acknowledges the newest (cut_ack):
+	 * one taken before its acknowledgement and another cut after it read the same either way.
+	 * A record is a seqlock: the core stores seq 0, the record, then seq q (release); read
+	 * seq, the record, seq again (acquire), and it is cut q's if both say q. One no longer
+	 * cut q's (the renderer YSE_CUTS cuts behind: the core told that cut not kept, so it
+	 * starts over there): the renderer takes the newest cut alone, not kept.
+	 * skip: YSE_CUT_SKIP_SAID | the frames the release moved on by at this cut (to less the
+	 * release just before it), for a renderer that keeps its latency across a cut
+	 * (YSE_RFLAG_KEEPS), PCM or bitstream; 0: the core keeps no latency across it (the
+	 * renderer starts over, its latency measured again). Such a renderer plays silence in
+	 * place of everything it held of before the cut, at the same depth, then what it had not
+	 * read of the release before it (to - skip - r, its read position before the cut: also
+	 * silence), and reads on from to: frame `to` is heard where the frame released first
+	 * after the cut would have been, and its mapping's offset (t_k - k npf) moves by -skip
+	 * npf, which the core takes into its fit at once */
+	struct yse_cut {
+		YSE_ATOMIC(uint32_t) seq;
+		uint32_t skip;
+		uint64_t to;
+	} cut[YSE_CUTS];
+	/* Proto 6, renderer-written: its held output, on a device of its own (not the engine's,
+	 * which the core measures), went on resumed_ns after the instant its RESUME asked (that
+	 * instant plus as long as the output paused after the clock's stop; + late, - early),
+	 * for the RESUME whose t_ns it echoes in resumed_t_ns: once for each RESUME that no cut
+	 * ended. Said before the output goes on and before any mapping published after the
+	 * RESUME, as a seqlock: resumed_seq odd while written, even (release) once whole. The
+	 * core takes the word whose tag is the instant of the RESUME it sent last (a word of
+	 * another release is not this one's), moves the ring's timing by it (the told delay with
+	 * it), and owes back what is late, as for a release it measured itself */
+	YSE_ATOMIC(uint32_t) resumed_seq;
+	/* Core-written, every tick: 1 while the player's session is open and its clock stands
+	 * (paused, or opened and not started yet; the player's page: session_active, its clock's
+	 * speed 0), 0 while it runs or no session is open (an older core: always 0). A ring with
+	 * nothing written while it says 1 is the player's stream waiting for its clock, not a sink
+	 * kept open with nothing to play (after a stop: no session): a ring the player opens while
+	 * paused (a seek, an audio stream change, Virtual Sound on) reads as both otherwise */
+	YSE_ATOMIC(uint32_t) stood;
+	int64_t resumed_t_ns;
+	int64_t resumed_ns;
 };
 
 /* The renderer's file, read by the player (/run/yse/renderer): created by the
  * core at its start, never removed. codecs = 1 << enum yse_codec for each
- * bitstream the attached renderer decodes, 0 with none attached. The core
+ * bitstream the attached renderer decodes, 0 with none attached, and 0 while
+ * the HDMI plays alongside it (YSE_RFLAG_BESIDE: the player sends what its own
+ * settings say, as with no renderer). The core
  * writes codecs, then the generation (release). caps_generation moves after
  * the session's advertised capabilities changed for the renderer (it came or
  * went, or they changed while it renders): a player that opened its device
@@ -675,6 +886,16 @@ enum yse_rmsg_type {
 /* yse_rmsg.flags */
 #define YSE_RFLAG_PAUSES 1u /* HELLO, SET: the renderer takes PAUSE and RESUME */
 #define YSE_RFLAG_CUT 2u    /* RESUME: ended by a cut */
+#define YSE_RFLAG_KEEPS 4u  /* HELLO, SET: the renderer keeps its latency across a cut, PCM or bitstream (yse_render.cut_skip) */
+/* HELLO, SET: HDMI plays alongside the renderer. The renderer's output is not the HDMI (an
+ * analog, S/PDIF or USB output of its own), and the player's streams on the renderer route play
+ * on the HDMI too, exactly as with no renderer: the player is offered what the card offers
+ * (its passthrough and speaker settings obeyed, the renderer's file says no codec), each stream
+ * goes on the card's PCM in that format and lands on the picture as on a backend (the told
+ * timeline plus the picture's delta: Virtual Sound's own offset not in it), while the renderer
+ * keeps its own delay. Without it the HDMI is left alone. An older core ignores the bit */
+#define YSE_RFLAG_BESIDE 8u
+#define YSE_CUT_SKIP_SAID 0x80000000u
 
 struct yse_rmsg {
 	uint32_t type;
@@ -684,7 +905,9 @@ struct yse_rmsg {
 	uint32_t id;
 	uint32_t flags; /* YSE_RFLAG_* */
 	union {
-		int64_t vs_offset_ns; /* HELLO, SET: the one global Virtual Sound offset: positive plays the sound earlier */
+		int64_t vs_offset_ns; /* HELLO, SET: the one global Virtual Sound offset: positive plays the sound earlier.
+				       * Proto 5: a SET that moves it re-lands each playing stream at once
+				       * (yse_render.reland, kind LIVE) */
 		int64_t t_ns;         /* PAUSE, RESUME (CLOCK_MONOTONIC_RAW) */
 		int64_t rel_to;       /* DEEPEN, core -> renderer: the release the frames granted take `rel` to */
 	};

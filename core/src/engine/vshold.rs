@@ -60,11 +60,15 @@ pub(crate) struct VsHold {
     /// the renderer's output frame (its client frame) that was at the driver
     /// point at the stop, from its timeline before the hold: where the
     /// release placed it is read back once it took effect (`VsGate`)
-    k_stop: Option<f64>,
+    k_stop: Option<KStop>,
     /// frames of the renderer's output heard past its driver point at the
     /// stop (the holder's hold lead: what played before its tail was taken
     /// back), as last read: in ns
     lead_ns: f64,
+    /// the holder's pad before the first held frame past that lead (hold_pad), ns: told to the
+    /// players while stopped; none once a timed start asked the release ahead (`vs_timed_start`)
+    pad_ns: f64,
+    timed: bool,
 }
 
 /// A release waiting to take effect: the renderer's mappings are read again
@@ -74,12 +78,87 @@ pub(crate) struct VsGate {
     players: Vec<(usize, u32)>,
     outs: Vec<(usize, u32)>,
     t_stop: u64,
-    k_stop: Option<f64>,
+    k_stop: Option<KStop>,
     /// the shift the ring's timing was moved by at the release
     shift: f64,
     /// when every output's release was seen acted on
     acted: u64,
     since: u64,
+}
+
+/// The release taken effect (`VsGate`), its place measured again at every tick until the
+/// stop's frame plays (`vs_place_tick`). The gate reads where that frame lies on the output's
+/// timeline as soon as the release is placed: a timed start's lead-in (500 ms) ahead of the
+/// driver point. Run on that far, the holder's line moves with any error in its rate, and the
+/// told delay with it, until the frame plays; read again as the frame comes nearer, the line
+/// runs on over less and less. A Virtual Sound Off in the lead-in places the player's next
+/// frame from the told delay at that tick (vs.rs `off_land`), on the line of that tick too
+pub(crate) struct VsPlace {
+    players: Vec<(usize, u32)>,
+    out: (usize, u32),
+    /// the output's cuts at the release: a cut since makes its client frames no place of the stop's
+    cuts: u64,
+    t_stop: u64,
+    k_stop: KStop,
+    /// ns after the stop the stop's frame plays at, as the ring's timing has it now
+    at: f64,
+    /// ns after the stop the release asked it to play at: what `at` is past it is owed
+    /// (`RenderOut::placed_again`)
+    asked: f64,
+}
+
+/// The output frame at the driver point at the stop (`k`), and a point of the line its
+/// timeline had then: frame `x0` of the output stream at `t0` (the holder's line, its integer
+/// frame at an instant moved back by the fraction); the output's generation then, which `k`
+/// counts in
+#[derive(Clone, Copy)]
+pub(crate) struct KStop {
+    k: f64,
+    x0: i64,
+    t0: u64,
+    generation: u32,
+}
+
+/// the holder's pointer fit's samples (holder FIT_N, one a tick): its line's slope is read
+/// over this many of its ticks
+const HOLDER_FIT_TICKS: u64 = 200;
+
+/// The instant (ns after `t_stop`) the stop's output frame plays at, on the output stream's
+/// timeline as its holder last published it: its line run on to the frame. The line's own rate
+/// is the slope of the holder's fit through the pointer's last HOLDER_FIT_TICKS samples, and
+/// the pointer's integer steps beat with the holder's tick: on the rig that slope ran from
+/// -20 to +24 ppm of the fake's clock within one lead-in, the stop's frame placed up to 0.6
+/// frame off over its 24400 frames. Through the line's point at the stop and its point now, the
+/// rate is read over all the time between them (each point to a fraction of a frame, as the
+/// line is), which is better once that time is longer than the fit's span. A rate further off
+/// the nominal than the holder takes for a clock (1e-3: a stall or a jump between the two
+/// points) is none.
+///
+/// None once the output's client frames count in another generation than at the stop (the
+/// renderer prepared it again: an xrun's recovery, a drop): what it held went with it, so the
+/// stop's frame never plays, and `c_e` counts from the new generation's start. Read as a place,
+/// `k` against it put the stop's frame past all the output ever had: each frame of the holder's
+/// silence fill under the empty output moved it a frame later, the ring's timing with it
+/// (`vs_place_tick`), and the release clock waited on it at every tick, so the renderer was fed
+/// nothing for good (the rig under load 12-06: +801.65 ms, the player's stream never read again)
+fn placed(st: *mut Stream, k: KStop, t_stop: u64, holder_tick_ns: u64) -> Option<f64> {
+    let t = crate::timeline::Snapshot::read(unsafe { &*st }).filter(|t| t.running && t.ns_per_frame > 0.0 && t.generation == k.generation)?;
+    let rate = rd!(st, rate) as f64;
+    let span = t.t0_ns.saturating_sub(k.t0);
+    let npf = if span > HOLDER_FIT_TICKS * holder_tick_ns && t.x0 > k.x0 {
+        let npf = span as f64 / (t.x0 - k.x0) as f64;
+        if (npf * rate / 1e9 - 1.0).abs() < 1e-3 { npf } else { t.ns_per_frame }
+    } else {
+        t.ns_per_frame
+    };
+    let p = t.e as f64 - (t.c_e as f64 - k.k);
+    Some(t.t0_ns as f64 + (p - t.x0 as f64) * npf - t_stop as f64)
+}
+
+/// the output's generation now, when it is not the stop's (`placed`: the renderer prepared it
+/// again since)
+fn started_over(st: *mut Stream, k: KStop) -> Option<u32> {
+    crate::timeline::Snapshot::read(unsafe { &*st }).map(|t| t.generation).filter(|&g| g != k.generation)
 }
 
 /// a gate not open after this is opened anyway, said (a holder that does
@@ -103,6 +182,9 @@ enum End {
 impl Engine {
     /// once a tick, before the streams' service
     pub(super) fn vs_hold(&mut self, now: u64) {
+        if self.vs_place.is_some() {
+            self.vs_place_tick(now);
+        }
         if self.vs_gate.is_some() {
             self.vs_gate_tick(now);
         }
@@ -180,30 +262,37 @@ impl Engine {
         if players.is_empty() {
             return;
         }
+        // a stop before the last release's frame played: this hold tells from the stop
+        self.vs_place = None;
         if !r.pauses {
             log!("the clock stopped: the renderer does not pause (no YSE_RFLAG_PAUSES): no pause hold on the renderer route");
             return;
         }
+        // The renderer's output on its own device (not the engine's: S/PDIF, the box's
+        // headphones): the renderer holds it itself, pausing its device at the PAUSE and going
+        // on at the RESUME's instant (as long after it as it paused after the stop). Before, no
+        // hold was taken there: the renderer played out what it held and started over at the
+        // resume with its lead, the sound late on the clock by it (the box 12-07: the clock
+        // stepped +134.7 ms TrueHD, +52.6 ms E-AC-3 after the un-pause)
         let outs = self.vs_outs();
         if outs.is_empty() {
-            log!("the clock stopped: the renderer's output is not on the engine (its own device): no pause hold on the renderer route");
-            return;
+            log!("the clock stopped: the renderer's output is on its own device: the renderer holds it");
         }
-        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         // the output frame at the driver point at the stop: its timeline, running,
         // before the hold (published up to a holder tick after the stop: its line
         // taken back to it, which `x_at` does not do)
-        let k_stop = self
-            .streams
-            .get(&outs[0].0)
+        let k_stop = outs
+            .first()
+            .and_then(|o| self.streams.get(&o.0))
             .and_then(|c| crate::timeline::Snapshot::read(unsafe { &*c.st }))
             .filter(|t| t.running && t.ns_per_frame > 0.0)
-            .map(|t| t.c_e as f64 - (t.e as f64 - (t.x0 as f64 + (t_stop as f64 - t.t0_ns as f64) / t.ns_per_frame)));
+            .map(|t| KStop { k: t.c_e as f64 - (t.e as f64 - (t.x0 as f64 + (t_stop as f64 - t.t0_ns as f64) / t.ns_per_frame)), x0: t.x0, t0: t.t0_ns, generation: t.generation });
         for &(s, _) in &outs {
             let c = self.streams.get_mut(&s).unwrap();
             let rate = rd!(c.st, rate);
             let (Some(pump), Some(out)) = (c.pump.as_ref(), c.out.as_ref()) else { continue };
-            c.soft = Some(Soft { t_stop, pace_from: now, cuts: pump.stats.cuts, dropped: 0 });
+            c.soft = Some(Soft { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) });
             c.soft_stop = t_stop;
             c.vs_soft = true;
             post_hold(out.be, true, t_stop, (release_ns * rate as u64).div_ceil(1_000_000_000) as u32);
@@ -236,7 +325,7 @@ impl Engine {
             players.iter().map(|p| p.0).collect::<Vec<_>>(),
             outs.iter().map(|p| p.0).collect::<Vec<_>>()
         );
-        self.vs = Some(VsHold { t_stop, players, outs, k_stop, lead_ns: 0.0 });
+        self.vs = Some(VsHold { t_stop, players, outs, k_stop, lead_ns: 0.0, pad_ns: 0.0, timed: false });
     }
 
     fn vs_tick(&mut self, now: u64) {
@@ -245,10 +334,21 @@ impl Engine {
             let c = self.streams.get(&s).filter(|c| c.id == id && c.vs_soft)?;
             let be = c.out.as_ref()?.be;
             let rate = rd!(c.st, rate) as f64;
-            unsafe { ((*be).hold_done.load(Ordering::Acquire) == (*be).hold_seq.load(Ordering::Acquire)).then(|| (*be).hold_lead.load(Ordering::Acquire) as f64 / 1000.0 * 1e9 / rate) }
+            unsafe {
+                ((*be).hold_done.load(Ordering::Acquire) == (*be).hold_seq.load(Ordering::Acquire))
+                    .then(|| ((*be).hold_lead.load(Ordering::Acquire) as f64 / 1000.0 * 1e9 / rate, (*be).hold_pad.load(Ordering::Acquire) as f64 / 1000.0 * 1e9 / rate))
+            }
         });
-        if let Some(l) = lead {
-            self.vs.as_mut().unwrap().lead_ns = l;
+        if let Some((l, pad)) = lead {
+            let h = self.vs.as_mut().unwrap();
+            let pad = if h.timed { 0.0 } else { pad };
+            (h.lead_ns, h.pad_ns) = (l, pad);
+            // told to each player while stopped: its frames that much later after the restart
+            for &(s, id) in &h.players {
+                if let Some(p) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).and_then(|ro| ro.vs.as_mut()) {
+                    p.pad_ns = pad;
+                }
+            }
         }
         let h = self.vs.as_ref().unwrap();
         let t_stop = h.t_stop;
@@ -258,8 +358,8 @@ impl Engine {
             let held = self.streams.get(&s).filter(|c| c.id == id).and_then(|c| Some((c, c.pump.as_ref()?, c.rout.as_ref()?.vs?)));
             match held {
                 None => end = Some(End::Cut { why: "the player's stream went" }),
-                Some((_, p, v)) if p.stats.cuts != v.cuts => end = Some(End::Cut { why: "a cut on the player's stream (a seek)" }),
-                Some((_, _, v)) if v.overflow && end.is_none() => end = Some(End::Release { why: "the player's content overflowed the ring", t: now, replay: None, land: now }),
+                Some((_, p, v)) if p.stats.cuts != v.paced.since_cuts => end = Some(End::Cut { why: "a cut on the player's stream (a seek)" }),
+                Some((_, _, v)) if v.paced.overflow && end.is_none() => end = Some(End::Release { why: "the player's content overflowed the ring", t: now, replay: None, land: now }),
                 Some((c, _, _)) if c.input().state() == state::DRAINING && end.is_none() => end = Some(End::Release { why: "the player drains", t: now, replay: None, land: now }),
                 _ => {}
             }
@@ -281,6 +381,10 @@ impl Engine {
         if end.is_none() {
             if self.clock_stop.is_none_or(|(t, _, _)| t != t_stop) {
                 let t = if self.clock_stop.is_none() { self.clock_restart_ns.max(t_stop) } else { now };
+                let late = super::fault_late_restart_ns();
+                if late > 0 {
+                    std::thread::sleep(std::time::Duration::from_nanos(late));
+                }
                 end = Some(End::Release { why: "the clock restarted", t, replay: None, land: t });
             } else if h.outs.iter().any(|&(s, id)| self.streams.get(&s).is_some_and(|c| c.id == id && c.soft.is_none())) {
                 // the renderer's output overflowed its own hold (it wrote on): it plays, so its input goes on
@@ -433,36 +537,32 @@ impl Engine {
     }
 
     /// The timed start's un-pause on the renderer route: the renderer's
-    /// output history before its first held frame (exactly what was heard
-    /// before the stop) plays again from the release, the held frames after
-    /// it, the renderer from its frozen state after them; the player's clock
-    /// reads its stop when the held frames play (at_ns). None until the
-    /// holder has acted on the hold.
+    /// output goes on from its first held frame (the sound the stop held,
+    /// nothing played again), the renderer from its frozen state after it;
+    /// the player's clock reads its stop when that frame plays (at_ns, the
+    /// release). None until the holder has acted on the hold.
     fn vs_timed_start(&mut self, seq: u32, now: u64) -> Option<End> {
+        // (tests: the tick preempted after it read `now`)
+        let late = super::fault_late_restart_ns();
+        if late > 0 {
+            std::thread::sleep(std::time::Duration::from_nanos(late));
+        }
         let h = self.vs.as_ref().unwrap();
         let outs: Vec<usize> = h.outs.iter().filter(|&&(s, id)| self.streams.get(&s).is_some_and(|c| c.id == id && c.vs_soft)).map(|p| p.0).collect();
-        let &first_out = outs.first()?;
+        // (none held on the engine: the renderer's output on its own device, which goes on at
+        // the instant answered)
+        if outs.is_empty() && !h.outs.is_empty() {
+            return None;
+        }
         for &s in &outs {
             let be = self.streams[&s].out.as_ref()?.be;
             if unsafe { (*be).hold_done.load(Ordering::Acquire) != (*be).hold_seq.load(Ordering::Acquire) } {
                 return None;
             }
         }
-        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
-        let lead_in_ms = self.cfg.lead_in_ms;
-        let c = &self.streams[&first_out];
-        let (out, pump) = (c.out.as_ref()?, c.pump.as_ref()?);
-        let rate = rd!(c.st, rate);
-        let period = rd!(c.st, period_frames) as u64;
-        let first = unsafe { (*out.be).core_r.load(Ordering::Acquire) };
-        let want = lead_in_ms as u64 * rate as u64 / 1000;
-        let keep = 2 * (release_ns * rate as u64).div_ceil(1_000_000_000) + period;
-        let lo = c.hist_from.max(out.written().saturating_sub(out.ring_frames.saturating_sub(keep)));
-        let from = lead_in_from(out, first, want, lo, pump.iec, pump.codec);
-        let n = first - from;
+        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         // the renderer's deepening: everything N later, the renderer fed meanwhile
         let deeper = self.vs_deepen_ns();
-        let lead_ns = (n as u128 * 1_000_000_000 / rate as u128) as u64;
         // the release later by less than a refresh so the clock's stop lands
         // on the display's grid, as the direct route's (engine.rs, the soft
         // hold's timed start): Kodi puts its clock's stop on at_ns and the
@@ -473,22 +573,26 @@ impl Engine {
         // four pauses, the audio on the clock)
         let mut t_p = now + release_ns + deeper;
         if let (Some(g), Some(p)) = self.grid() {
-            t_p += Self::to_grid(t_p + lead_ns, g, p);
+            t_p += Self::to_grid(t_p, g, p);
         }
-        let h = self.vs.as_ref().unwrap();
-        let at = t_p + lead_ns;
-        // in the player's frames (its rate may not be the renderer's output's)
-        let p_rate = h.players.first().and_then(|(s, _)| self.streams.get(s)).map_or(rate, |c| rd!(c.st, rate));
-        let leadin = (n as u128 * p_rate as u128 / rate as u128) as u32;
-        self.start_answer = Some(crate::shm::StartAnswer { leadin, at_ns: at as i64, leadin_ms: (n * 1000 / rate as u64) as u32, ..self.start_blank(seq) });
+        // asked ahead by the release budget: the holder places the held frames with no pad
+        // (hold_pad is for a restart it acts on after it came): told so from here
+        let players = self.vs.as_ref().unwrap().players.clone();
+        for (s, id) in players {
+            if let Some(p) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).and_then(|ro| ro.vs.as_mut()) {
+                p.pad_ns = 0.0;
+            }
+        }
+        if let Some(h) = self.vs.as_mut() {
+            (h.pad_ns, h.timed) = (0.0, true);
+        }
+        self.start_answer = Some(crate::shm::StartAnswer { leadin: 0, at_ns: t_p as i64, leadin_ms: 0, ..self.start_blank(seq) });
         log!(
-            "renderer route: timed start {seq}: {:.1} ms of the renderer's output history as lead-in from the release in {:.1} ms; the clock reads its stop at +{:.1} ms{}",
-            n as f64 * 1e3 / rate as f64,
+            "renderer route: timed start {seq}: un-pause, nothing replayed: the held output from the release in {:.1} ms, where the clock reads its stop{}",
             (t_p - now) as f64 / 1e6,
-            (at - now) as f64 / 1e6,
             std::fmt::from_fn(|f| if deeper > 0 { write!(f, " (the renderer's deepening: {:.3} ms later)", deeper as f64 / 1e6) } else { Ok(()) })
         );
-        Some(End::Release { why: "the timed start", t: t_p, replay: Some((first_out, n)), land: at })
+        Some(End::Release { why: "the timed start", t: t_p, replay: None, land: t_p })
     }
 
     fn vs_end(&mut self, e: End, now: u64) {
@@ -521,7 +625,7 @@ impl Engine {
                 if w > pump.rd {
                     pump.apply_insert(-((w - pump.rd) as i64), out);
                 }
-                out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()));
+                out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()), pump.hide_shift);
                 pump.stats.cuts += 1;
             }
             match replay {
@@ -543,6 +647,8 @@ impl Engine {
             if cut {
                 // the cut's own handling (its acknowledgement, the route's re-measurement) reads it
                 ro.map_blocked = false;
+            } else {
+                ro.resume_sent(land as i64);
             }
             if let Some(r) = self.renderer.as_ref() {
                 r.send_resume(s as u32, id, land, shift as i64, cut);
@@ -591,6 +697,7 @@ impl Engine {
 
     /// the release waiting to take effect (VsGate)
     fn vs_gate_tick(&mut self, now: u64) {
+        let tick = self.cfg.holder_tick_ns;
         let g = self.vs_gate.as_mut().unwrap();
         let mut done = true;
         let mut published = true;
@@ -623,24 +730,65 @@ impl Engine {
         // player's publish) was placed later than asked: the ring's timing
         // moves by the difference, so the renderer is fed as before the stop
         // relative to what it plays, and the told delay follows it at once
-        let measured = g.k_stop.zip(g.outs.first().and_then(|(s, _)| self.streams.get(s))).and_then(|(k, c)| {
-            let t = crate::timeline::Snapshot::read(unsafe { &*c.st }).filter(|t| t.running && t.ns_per_frame > 0.0)?;
-            let p = t.e as f64 - (t.c_e as f64 - k);
-            Some(t.t0_ns as f64 + (p - t.x0 as f64) * t.ns_per_frame - g.t_stop as f64)
-        });
+        let out = g.outs.first().and_then(|&(s, id)| self.streams.get(&s).filter(|c| c.id == id).map(|c| (s, id, c)));
+        if let Some((k, gen_now)) = g.k_stop.zip(out.as_ref()).and_then(|(k, (_, _, c))| Some((k, started_over(c.st, k)?))) {
+            log!(
+                "renderer route: the renderer's output started over before the release was placed (its generation {gen_now}, {} at the stop): what it held went with it, the ring's timing stays where the release asked",
+                k.generation
+            );
+        }
+        let measured = g.k_stop.zip(out.as_ref()).and_then(|(k, (_, _, c))| placed(c.st, k, g.t_stop, tick));
         let corr = if late { None } else { measured.map(|m| m - g.shift) };
         if let Some(c) = corr
             && c.abs() > 100_000.0
         {
-            log!("renderer route: the release took effect {:+.2} ms from where it was asked: the ring's timing moves with it", c / 1e6);
+            log!("renderer route: the release took effect {:+.2} ms from where it was asked: the ring's timing moves with it{}", c / 1e6, if c > 0.0 { ", owed back at 500 ppm" } else { "" });
         }
+        // measured again until the stop's frame plays (`VsPlace`)
+        let place = (!late)
+            .then_some(())
+            .and(g.k_stop.zip(measured).zip(out.map(|(s, id, c)| (s, id, c.pump.as_ref().map_or(0, |p| p.stats.cuts)))))
+            .map(|((k_stop, at), (s, id, cuts))| VsPlace { players: g.players.clone(), out: (s, id), cuts, t_stop: g.t_stop, k_stop, at, asked: g.shift });
+        self.vs_place = place;
         for (s, id) in g.players {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()) {
+                // (a renderer's output on its own device: the renderer says it, `take_resumed`)
                 if let Some(c) = corr {
-                    ro.shift_timing(c);
+                    ro.release_placed(c, now, "the release placed where its stop frame was measured to play");
                 }
                 ro.open_mapping();
             }
+        }
+    }
+
+    /// the release's place measured again (`VsPlace`): the ring's timing moves by what the
+    /// measure moved since, so the told delay follows it; done once the stop's frame plays
+    fn vs_place_tick(&mut self, now: u64) {
+        let tick = self.cfg.holder_tick_ns;
+        let r = self.vs_place.as_ref().unwrap();
+        let (s, id) = r.out;
+        let measured = self
+            .streams
+            .get(&s)
+            .filter(|c| c.id == id && c.pump.as_ref().is_some_and(|p| p.stats.cuts == r.cuts))
+            .and_then(|c| placed(c.st, r.k_stop, r.t_stop, tick));
+        let Some(m) = measured else {
+            if let Some(g) = self.streams.get(&s).filter(|c| c.id == id).and_then(|c| started_over(c.st, r.k_stop)) {
+                log!("renderer route: the renderer's output started over before the stop's frame played (its generation {g}, {} at the stop): its place is measured no more", r.k_stop.generation);
+            }
+            self.vs_place = None;
+            return;
+        };
+        let (players, done, was, late) = (r.players.clone(), r.t_stop as f64 + m <= now as f64, r.at - r.asked, m - r.asked);
+        for (s, id) in players {
+            if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).filter(|ro| ro.vs.is_none()) {
+                ro.placed_again(was, late, now, "the release placed again where its stop frame plays");
+            }
+        }
+        let r = self.vs_place.as_mut().unwrap();
+        r.at = m;
+        if done {
+            self.vs_place = None;
         }
     }
 }

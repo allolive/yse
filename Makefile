@@ -9,7 +9,7 @@
 #
 #   make                         plugin + holder into build/
 #   make test-tools              also the fake backend and control, the Kodi-pattern client, the layout printer,
-#                                the device-hint lister
+#                                the device-hint lister, the stream-end client
 #   make ALSA_CFLAGS=-I<dir>     alsa headers outside the system include path
 
 CC ?= cc
@@ -32,9 +32,10 @@ RSTUB = $(O)/yse-render-stub
 HINTS = $(O)/yse-hints
 SYNCSHIM = $(O)/hw_sync_shim.so
 LATESHIM = $(O)/late_shim.so
+END = $(O)/yse-end
 
 all: $(PLUGIN) $(HOLDER)
-test-tools: all $(FAKE) $(CFAKE) $(CLIENT) $(LAYOUT) $(RTABLE) $(RSTUB) $(HINTS) $(SYNCSHIM) $(LATESHIM)
+test-tools: all $(FAKE) $(CFAKE) $(CLIENT) $(LAYOUT) $(RTABLE) $(RSTUB) $(HINTS) $(SYNCSHIM) $(LATESHIM) $(END)
 
 $(O):
 	mkdir -p $(O)
@@ -55,7 +56,10 @@ $(CLIENT): test/yse_kodi_client.c include/yse_shm.h | $(O)
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS) -lm
 
 $(RSTUB): test/yse_render_stub.c include/yse_shm.h | $(O)
-	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS)
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS) -lm
+
+$(END): test/yse_end.c include/yse_shm.h | $(O)
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS) -lm
 
 $(HINTS): test/yse_hints.c | $(O)
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS)

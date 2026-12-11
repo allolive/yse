@@ -35,6 +35,37 @@ pub(super) const CORE_TL_OWNED: u32 = 2;
 /// meanwhile) before its clock is taken for one the trim does not reach
 const RENDER_OUT_AWAY_NS: u64 = 2_000_000_000;
 
+/// The timed start's latches on a renderer route's hold: SPOT (the carrier ahead of the first
+/// frame, counted from the promise the hold tells) moves its promise later by its insertion; on
+/// a timed start's own hold (`Hold::spot`, the core's cut first) the player's GEN, FLUSH and
+/// LAND before its first frame keep it too, the promise going to the client frame they leave
+/// next. The landing puts that frame on the promise. The ms it moved, when it was kept
+fn spot_on_hold(ro: &mut RenderOut, pump: &crate::pump::Pump, inp: &impl crate::pump::Input) -> Option<f64> {
+    let h = ro.hold.as_mut()?;
+    if h.applied == pump.latch_applied {
+        return None;
+    }
+    let mut q = h.applied.wrapping_add(1);
+    let mut spot = 0i64;
+    while (pump.latch_applied.wrapping_sub(q) as i32) >= 0 {
+        let l = inp.latch(q);
+        match l.kind {
+            latch::SPOT => spot += l.insert,
+            latch::GEN | latch::FLUSH if h.spot => {}
+            latch::LAND if h.spot => spot += l.insert,
+            _ => return None,
+        }
+        q = q.wrapping_add(1);
+    }
+    let ns = spot.max(0) as f64 * ro.npf;
+    h.t0 = (h.t0 as f64 + ns) as u64;
+    h.applied = pump.latch_applied;
+    if h.spot {
+        h.c_sw = pump.c_e;
+    }
+    Some(ns / 1e6)
+}
+
 impl Engine {
     /// a player stream the attached renderer renders
     pub(super) fn wants_render(&self, s: usize) -> bool {
@@ -58,7 +89,7 @@ impl Engine {
         let mut f = c.format();
         f.codec = Self::codec_of(&f);
         let fb = rd!(c.st, frame_bytes) as usize;
-        let ask = render::RingAsk { slot: s as u32, id: c.id, fmt: f, fb, lead_ns: r.lead_ns, declared_ns: r.declared_ns };
+        let ask = render::RingAsk { slot: s as u32, id: c.id, fmt: f, fb, lead_ns: r.lead_ns, declared_ns: r.declared_ns, proto: r.proto, tick_ns: self.cfg.tick_ns };
         let ro = match self.rings.take(ask)? {
             Ok(ro) => ro,
             Err(e) => {
@@ -73,6 +104,13 @@ impl Engine {
             let mut ro = ro;
             ro.orphan = true;
             return Some(ro);
+        }
+        // the offset the stream's content carries onto the route (a landing on a backend: none;
+        // the next landing or a SET's re-land moves it): its first record
+        let mut ro = ro;
+        if let (Some(p), Some(d)) = (c.pump.as_ref(), super::reland::delta_used(&c.landing)) {
+            let h = super::reland::plugin_hide(p, &c.input()) + p.hide_shift;
+            ro.write_reland(0, 0, super::reland::vs_in_force(d, h, ro.rate), crate::shm::reland::START);
         }
         if !r.send_stream(s as u32, c.id, ro.raw_fd()) {
             log!("stream {s}: the renderer did not take its ring");
@@ -95,6 +133,8 @@ impl Engine {
         p.generation = tl.generation;
         p.latch_done = unsafe { (*c.st).latch_done.load(Ordering::Acquire) };
         p.latch_applied = tl.latch_applied;
+        // the live re-lands' shift in force where the holder left it
+        p.hide_shift = tl.hide_shift;
         let inp = c.input();
         let mut sum = 0i64;
         let mut q = p.latch_applied.wrapping_add(1);
@@ -102,8 +142,8 @@ impl Engine {
             sum += inp.latch(q).insert;
             q = q.wrapping_add(1);
         }
-        ro.commit(p.c_e, p.generation, p.latch_applied, None);
-        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum }));
+        ro.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
+        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum, ..Default::default() }));
         // landed from its first frame (the floor and any insertion go in as a GEN latch's): its
         // residual and the audio's displacement count from here, the renderer's clock drift
         // corrected from the start. Its settled δ is the picture's against the player's clock,
@@ -153,8 +193,10 @@ impl Engine {
         // in the relock). Content on the declared latency instead would be
         // heard by that latency's error until the landing
         let t0 = t_read + (ahead_old * ro.npf) as u64;
-        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false });
-        ro.commit(pump.c_e, pump.generation, pump.latch_applied, None);
+        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: false, since: crate::shm::now_raw_ns() });
+        ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
+        // a landing made on the backend is no ring frame's (its START record says what it landed)
+        pump.landed = None;
         if let Some(out) = c.out.take() {
             let be = out.be;
             seq_write(unsafe { &(*be).cseq }, || wr!(be, 1u32, write_closed));
@@ -177,13 +219,19 @@ impl Engine {
         log!("stream {s}: to the renderer (backend {cur} plays out {:.1} ms; silence to the renderer until its latency is measured)", ahead_old * 1e3 / rate as f64);
     }
 
-    /// a stream on the renderer goes to a backend: false until one is there
+    /// a stream on the renderer goes to a backend: Ok once it is there, else why not yet
     #[allow(clippy::wrong_self_convention)] // a move of the stream, not a conversion
-    pub(super) fn to_backend(&mut self, s: usize, now: u64) -> bool {
+    pub(super) fn to_backend(&mut self, s: usize) -> Result<(), &'static str> {
+        // its HDMI copy (engine/beside.rs): its backend and place taken over, or let go first
+        match self.beside_handover(s) {
+            Some(done) => return done,
+            None if self.beside_blocks(s) => return Err("its HDMI copy still lets go of the PCM"),
+            None => {}
+        }
         self.route_switched = true;
         // the PCM the stream goes to still carries another stream (the
         // renderer's output, closing): one PCM opens once on the box, so wait
-        let Some(class) = self.route_for(&self.streams[&s], None) else { return false };
+        let Some(class) = self.route_for(&self.streams[&s], None) else { return Err("no route for its format") };
         // The renderer gone (its BYE), its output still on the PCM this stream goes to and in
         // this stream's own format: let go of now, make before break. Waiting for its stream to
         // close left it running with nothing written while the renderer tore down (its
@@ -210,12 +258,12 @@ impl Engine {
                 && name_str(&rd!(self.be(i), pcm)) == class.pcm
                 && self.carriers(i).is_some_and(|k| k != s)
         }) {
-            return false;
+            return Err("its PCM carries another stream");
         }
         // nor may the closed stream's own pump still write to it: its frames would
         // land after the replay (its context goes with the holder's STREAM_GONE)
         if self.streams.values().any(|o| o.slot != s && o.out.as_ref().is_some_and(|b| name_str(&rd!(b.be, pcm)) == class.pcm)) {
-            return false;
+            return Err("another stream's pump still writes its PCM");
         }
         // The renderer's output, closed, is held there as a carrier. In the player's own format
         // (and channel map) it is taken over, make before break: the stream goes on that
@@ -236,29 +284,30 @@ impl Engine {
                         self.close_later(k);
                     }
                 }
-                return false;
+                return Err("a carrier in another format holds its PCM, closing");
             }
         }
         // the renderer's output backend in this format, if one is held (taken over by `place`)
         let kept = (0..MAX_BACKENDS).find(|&k| {
             matches!(self.hstate(k), bstate::PREPARED | bstate::RUNNING) && name_str(&rd!(self.be(k), pcm)) == class.pcm && self.carriers(k).is_none() && self.class_of(k) == (class.pcm.clone(), class.format, class.rate, class.channels, class.codec, class.iec as u32)
         });
-        let Some(i) = self.place(s) else { return false };
+        let Some(i) = self.place(s) else { return Err("no backend placed") };
         self.trim_route(i);
         let be = self.be(i);
         let c = self.streams.get_mut(&s).unwrap();
         let fb = rd!(c.st, frame_bytes) as usize;
         let mut out = BeOut::new(self.sess_map.ptr, be, fb);
         let pump = c.pump.as_ref().unwrap();
-        crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None);
+        crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         c.out = Some(out);
         let ro = c.rout.as_mut().unwrap();
         ro.off_hold = true;
         ro.takeover = kept == Some(i);
         c.no_mbb = false;
+        // a re-land not made yet goes with the route (a backend lands no offset)
+        c.reland_want = false;
         log!("stream {s}: to backend {i} from the renderer: fed silence until it runs");
-        let _ = now;
-        true
+        Ok(())
     }
 
     /// Off, held: the backend is fed silence until it runs (its pointer has an
@@ -291,7 +340,7 @@ impl Engine {
             if f < fill_target {
                 pump.write_silence((fill_target - f) as usize, out);
             }
-            crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None);
+            crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             if tl_owned {
                 // SAFETY: `st` is the stream's page, mapped by its Ctx (`_map`) for as
                 // long as the stream is in `streams`; the core is its timeline's only writer
@@ -309,7 +358,13 @@ impl Engine {
         let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
         let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
         let npf = 1e9 / rate as f64;
-        let t_next = ns as f64 + (dma as f64 - hw as f64 + fifo) * npf;
+        // the pointer to a fraction (the holder's line), as the timelines count the driver point:
+        // the integer pointer is up to a frame short of it, the frame placed that much late
+        let (x_hw, ns) = hw_line(be);
+        if ns == 0 {
+            return;
+        }
+        let t_next = ns as f64 + (dma as f64 - x_hw + fifo) * npf;
         let fb = ro.fb;
         // the content frame the player was told plays at t_next: the timeline
         // last published to it (render::publish_timeline), not the renderer's
@@ -361,7 +416,7 @@ impl Engine {
             }
             replayed = ro.core_w - k;
         }
-        crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None);
+        crate::pump::Output::commit(out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         let ro = c.rout.take().unwrap();
         ro.close();
         // its ring unmapped off the tick
@@ -420,7 +475,7 @@ impl Engine {
             // (appl_core_end), the carrier's pads written since the output went with it, and
             // they played before this stream's first frame (36 frames on the rig, 1 run in 3).
             // Its frames follow the output's last core frame, the pads past it cut
-            wr!(be, s as u32, stream_slot);
+            self.set_stream_slot(i, s);
             wr!(be, u32::MAX, prev_backend);
             self.slot(s).backend.store(i as u32, Ordering::Release);
             self.route_switched = true;
@@ -429,12 +484,13 @@ impl Engine {
             let fb = rd!(c.st, frame_bytes) as usize;
             let mut out = BeOut::new(self.sess_map.ptr, be, fb);
             let pump = c.pump.as_ref().unwrap();
-            crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None);
+            crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             c.out = Some(out);
             let ro = c.rout.as_mut().unwrap();
             ro.off_hold = true;
             ro.takeover = true;
             c.no_mbb = false;
+            c.reland_want = false;
             log!("stream {s}: to backend {i} from the renderer, gone with its output: taken over at once");
             self.off_land(s, now);
             break;
@@ -458,6 +514,16 @@ impl Engine {
                 crate::render::Event::Returned => self.render_returned(),
                 crate::render::Event::Attached => self.render_outs_back(),
                 crate::render::Event::Deepen { slot, id, frames } => deepens.push((slot as usize, id, frames)),
+                // the user's lip-sync change: each stream on the renderer route re-lands
+                // (engine/reland.rs); a stream elsewhere lands the offset at its next landing
+                crate::render::Event::Offset { from, to } => {
+                    for (s, c) in self.streams.iter_mut() {
+                        if c.rout.is_some() && c.role == role::PLAYER {
+                            c.reland_want = true;
+                            log!("stream {s}: the Virtual Sound offset {:.3} ms -> {:.3} ms: a live re-land asked", from as f64 / 1e6, to as f64 / 1e6);
+                        }
+                    }
+                }
                 _ => {}
             }
         }
@@ -507,11 +573,30 @@ impl Engine {
     /// The renderer's own output `k` lets go of its backend: what it committed plays, what it
     /// writes after is read and not played (`service_left`). `close`: the backend is
     /// write-closed too, so it plays out what it holds and closes (another format follows: the
-    /// gap); else it is held, a carrier the player's stream takes over in the same DMA
+    /// gap); else it is held, a carrier the player's stream takes over in the same DMA.
+    ///
+    /// Soft-held (the pause hold ended with its renderer gone, `vs_gone`): what the hold took
+    /// back never plays, so it is cut and the backend's hold released here, as at its close
+    /// (`STREAM_GONE`). Let go with the hold standing, the backend stayed held for a stream no
+    /// longer on it: the player's stream that took it over posted its own hold onto the one in
+    /// force (the holder took no DMA tail back for it), and the release at the restart played
+    /// what the renderer's output had held, then the player's stream from its first frame not
+    /// heard: 383 to 432 frames twice (the rig, whenever the BYE is read before the close)
     pub(super) fn let_render_out_go(&mut self, k: usize, close: bool, why: &str) {
+        let sock = self.sock.as_raw_fd();
         let Some(c) = self.streams.get_mut(&k) else { return };
-        let Some(out) = c.out.take() else { return };
+        let Some(mut out) = c.out.take() else { return };
         c.left = true;
+        c.vs_soft = false;
+        if c.soft.take().is_some()
+            && let Some(p) = c.pump.as_ref()
+        {
+            let w = out.written();
+            crate::pump::Output::commit(&mut out, p.c_e, p.generation, p.latch_applied, Some(w), p.hide_shift);
+            post_hold(out.be, false, now_raw_ns(), 0);
+            kick(sock);
+            log!("stream {k}: let go soft-held: what was held is cut");
+        }
         let be = out.be;
         let i = self.slot(k).backend.load(Ordering::Acquire);
         if close {
@@ -641,6 +726,11 @@ impl Engine {
         let page = self.last_page;
         // no renderer to take a cut (detached, or lost): the core takes it
         let renderer_gone = self.renderer.as_ref().is_none_or(|r| !r.attached || r.lost);
+        // a renderer that keeps its latency across a cut, PCM or bitstream (`RenderOut::commit`)
+        let keeps = self.renderer.as_ref().is_some_and(|r| r.keeps) && !renderer_gone;
+        if let Some(ro) = self.streams.get_mut(&s).and_then(|c| c.rout.as_mut()) {
+            ro.keeps = keeps;
+        }
         if renderer_gone
             && let Some(ro) = self.streams.get_mut(&s).and_then(|c| c.rout.as_mut())
             && ro.cut_pending
@@ -659,7 +749,10 @@ impl Engine {
             log!("stream {s}: a hold for the renderer's latency with no renderer: ended, the content goes on");
         }
         // the safety net: a cut the renderer leaves untaken longer than any
-        // read takes is a defect (said as one); taken here
+        // read takes is a defect (said as one); taken here. Said with the cuts asked
+        // of its ring last (`cutlog`) and of the renderer's output backend: on the box
+        // (12-05) it came twice beside a landing of the renderer's output that waited
+        // as long for its backend's cut
         if let Some(c) = self.streams.get_mut(&s)
             && let (Some(ro), Some(p)) = (c.rout.as_mut(), c.pump.as_ref())
         {
@@ -667,7 +760,11 @@ impl Engine {
                 if c.fill_wait_ns == 0 {
                     c.fill_wait_ns = now;
                 } else if now - c.fill_wait_ns > super::FILL_WAIT_DEFECT_NS {
-                    log!("DEFECT stream {s}: the renderer left a cut untaken {:.0} ms: taken here, the landing goes on", (now - c.fill_wait_ns) as f64 / 1e6);
+                    log!(
+                        "DEFECT stream {s}: the renderer left a cut untaken {:.0} ms: taken here, the landing goes on; the cuts asked of its ring last: {}",
+                        (now - c.fill_wait_ns) as f64 / 1e6,
+                        crate::cutlog::said(ro.hdr_addr(), crate::shm::now_raw_ns())
+                    );
                     ro.cut_here();
                     c.fill_wait_ns = 0;
                 }
@@ -676,12 +773,14 @@ impl Engine {
             }
         }
         let vs_offset = self.renderer.as_ref().map_or(0, |r| r.vs_offset_ns);
+        let renderer_proto = self.renderer.as_ref().map_or(PROTO, |r| r.proto);
         let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns;
         let c = self.streams.get_mut(&s).unwrap();
         let rate = rd!(c.st, rate);
         let mode = page.map(|p| p.display_mode).unwrap_or(Landing::MODE_UNKNOWN);
         let switched = self.route_switched;
-        let clock_stopped = self.clock_stop.is_some();
+        let clock_stop = self.clock_stop;
+        let clock_stopped = clock_stop.is_some();
         let clock_stops = self.clock_stops;
         let hide = Landing::target_frames(&self.delta, mode, vs_offset, rate);
         unsafe { (*c.st).hide_next.store(hide, Ordering::Release) };
@@ -689,10 +788,12 @@ impl Engine {
         let st = c.st;
         let period = rd!(st, period_frames) as u64;
         let target = (target_ns * rate as u64).div_ceil(1_000_000_000);
-        wr!(st, ((HOLDER_TICK_NS + 1_000_000) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
+        wr!(st, crate::shm::promise_frames(self.cfg.holder_tick_ns, rate), promise_keep);
         if c.rout.as_ref().is_some_and(|r| r.off_hold) {
             return self.off_land(s, now);
         }
+        // HDMI alongside (engine/beside.rs): the player's frames copied before the pump takes them
+        self.beside_tee(s);
         let tl_owned = self.slot(s).core_tl.load(Ordering::Acquire) == CORE_TL_OWNED;
         // the run dry under the renderer's output told up to now, before its mapping is read
         self.render_out_gaps();
@@ -701,12 +802,26 @@ impl Engine {
         ro.read_mapping(now);
         // a latch applied (a seek, a new generation) while held: the promise
         // the hold keeps is gone, the renderer route goes on as after a seek
+        if let Some(ms) = spot_on_hold(ro, pump, &inp) {
+            log!("stream {s}: the timed start's first frame {ms:.2} ms later on the hold's promise");
+        }
         if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
             ro.hold = None;
             log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
         }
+        // the release's wait for the clock (`Stood`) is the pause hold's or the latency hold's
+        // from when one holds the ring
+        if ro.stood.is_some() && (ro.vs.is_some() || ro.hold.is_some()) {
+            ro.stood = None;
+            log!("stream {s}: no longer held until the player's clock runs: {}", if ro.vs.is_some() { "the pause hold holds it" } else { "held until the renderer's latency is measured" });
+        }
+        // (a timed start's hold lands once it was answered and the player's first frame is
+        // there: until then its promise is the instant answered, silence fed meanwhile)
+        // (a renderer keeping its latency across the cut: its hold, fed silence at the release
+        // clock while Kodi caches, lands once the player's first frame is there)
         if let Some(h) = ro.hold
-            && let Some(off) = ro.landing_off().filter(|_| !ro.cut_pending)
+            && (if h.spot { pump.spot_answered && inp.wpos() > h.c_sw } else { !ro.keeps || inp.wpos() > h.c_sw })
+            && let Some(off) = ro.landing_off().filter(|_| !ro.cut_blocks())
         {
             // measured: ring frame k is heard at off + k npf, so the next one
             // written must be the client frame told for that instant: the
@@ -723,8 +838,9 @@ impl Engine {
                 pump.apply_insert(-n, ro);
             }
             // the timeline counts the dropped frames from this tick on
-            ro.commit(pump.c_e, pump.generation, pump.latch_applied, None);
+            ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
             ro.hold = None;
+            (pump.precut, pump.spot_answered) = (false, false);
             // landed on its promise: the audio's displacement counts from here
             ro.reanchor();
             self.trim.reanchor();
@@ -735,31 +851,20 @@ impl Engine {
             // player's frames are taken at the real-time pace and kept in the
             // ring (its pointer moves until its own pause lands), less the
             // silence dropped at that pace
-            let paced = ((now.saturating_sub(p.pace_from)) as u128 * rate as u128 / 1_000_000_000) as u64;
-            let t = target.max(c.keep_fill.map_or(0, |k| k.0)) + paced.saturating_sub(p.dropped);
-            // the ring full: a verified silence is dropped, the player's content
-            // never is (the hold ends, said loudly, and it plays from the hold point)
-            let ps = inp.state();
-            let due = t.saturating_sub(crate::pump::Output::fill(ro)).min(inp.wpos().saturating_sub(pump.rd));
-            if ps == state::RUNNING && crate::pump::Output::room(ro) < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done && !p.overflow {
-                let n = due as usize;
-                if pump.due_is_silence(&inp, n) {
-                    pump.drop_silence(n as u64, ro);
-                    p.dropped += n as u64;
-                } else {
+            let t = match p.paced.step(now, rate, period, target, &mut c.keep_fill, pump, &inp, ro) {
+                crate::pump::Paced::Take(t) | crate::pump::Paced::Over(t) => t,
+                crate::pump::Paced::Overflowed(t) => {
                     log!(
                         "stream {s}: PAUSE HOLD OVERFLOW (renderer route): the clock stopped {:.0} ms ago and no pause came; the player's content does not fit the ring: the hold ends and it plays from the hold point (nothing dropped)",
                         now.saturating_sub(p.t_stop) as f64 / 1e6
                     );
-                    p.overflow = true;
-                    // the pointer goes on at the real-time rate after it: the fill it ended at is kept
-                    c.keep_fill = Some((crate::pump::Output::fill(ro), pump.stats.cuts));
+                    t
                 }
-            }
+            };
             ro.vs = Some(p);
             // a deepening's frames taken from the player's ring at once (`vs_deepen`)
             let owed = ro.extra_owed() + target;
-            pump.step(&inp, ro, if p.overflow { target } else { t }.max(owed));
+            pump.step(&inp, ro, t.max(owed));
             // a deepening's frames from a player whose own pause landed first (its pointer
             // still): read all the same, they were written before it (`vs_deepen_take` took the
             // ask on that). The step above reads nothing from a paused player, and the grant
@@ -771,13 +876,29 @@ impl Engine {
             }
             // a deepening (`vs_deepen`): released as the player's content is in the ring
             ro.release_extra();
+        } else if let Some(why) = ro.unmeasured(now) {
+            // the renderer stopped saying when it plays: the content goes on unmeasured, at the
+            // release clock, told from the latency it has (`told_at`); the player's write is
+            // never held on a measurement that does not come (`HOLD_MAP_GAP_NS`)
+            let held = now.saturating_sub(ro.hold.map_or(now, |h| h.since));
+            ro.hold = None;
+            (pump.precut, pump.spot_answered) = (false, false);
+            log!("DEFECT stream {s}: the renderer's latency not measured, held {:.0} ms: the content goes on unmeasured ({why})", held as f64 / 1e6);
+            pump.step(&inp, ro, target);
         } else if ro.hold.is_some() {
             // held: latches still apply, no content goes; silence keeps the
             // renderer's output running so its latency can be measured
             if let Some(why) = ro.hold_report(now) {
                 log!("stream {s}: the renderer's latency still not measured: {why}");
             }
+            pump.spot_placed_by_hold = true;
             pump.step(&inp, ro, 0);
+            pump.spot_placed_by_hold = false;
+            // a SPOT the step applied moves the promise in the same tick (its insertion no
+            // longer pending, the told delay does not dip)
+            if let Some(ms) = spot_on_hold(ro, pump, &inp) {
+                log!("stream {s}: the timed start's first frame {ms:.2} ms later on the hold's promise");
+            }
             let f = crate::pump::Output::fill(ro);
             if f < target {
                 pump.write_silence((target - f) as usize, ro);
@@ -800,10 +921,70 @@ impl Engine {
         } else {
             // a deepening's frames and the release's lead still owed, past the target
             let owed = ro.extra_owed() + ro.lead_owed() + target;
-            pump.step(&inp, ro, target.max(c.keep_fill.filter(|k| k.1 == pump.stats.cuts).map_or(0, |k| k.0)).max(owed));
+            let mut t = c.keep_fill.target(target, pump.stats.cuts).max(owed);
+            // the release waits for the player's clock (`Stood`): its frames taken at the
+            // real-time pace and kept, as in the pause hold, the plugin's pointer moving as a
+            // device's does
+            if let Some((t_stop, _, _)) = clock_stop
+                && !ro.release_running()
+            {
+                let mut h = match ro.stood {
+                    Some(h) => h,
+                    None => {
+                        log!(
+                            "stream {s}: held until the player's clock runs (stopped {:.1} ms ago; its release not started: {} frames in the ring, {} in its own): its frames taken at the real-time pace, nothing released",
+                            now.saturating_sub(t_stop) as f64 / 1e6,
+                            crate::pump::Output::fill(ro),
+                            inp.wpos().saturating_sub(pump.rd)
+                        );
+                        render::Stood { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) }
+                    }
+                };
+                match h.paced.step(now, rate, period, t, &mut c.keep_fill, pump, &inp, ro) {
+                    crate::pump::Paced::Take(p) | crate::pump::Paced::Over(p) => t = p,
+                    crate::pump::Paced::Overflowed(p) => {
+                        log!(
+                            "stream {s}: HELD UNTIL THE CLOCK RUNS, OVERFLOW (renderer route): the clock stopped {:.0} ms ago; the player's content does not fit the ring: released from the hold point (nothing dropped)",
+                            now.saturating_sub(h.t_stop) as f64 / 1e6
+                        );
+                        t = p;
+                    }
+                }
+                ro.stood = Some(h);
+            }
+            pump.step(&inp, ro, t);
         }
-        if c.keep_fill.is_some_and(|k| k.1 != pump.stats.cuts) {
-            c.keep_fill = None;
+        // a landing the pump applied: its record, before a frame from its mark is released
+        if let Some((mark, count, vs)) = super::reland::note_landed(pump, ro, &inp, self.delta.get(mode)) {
+            log!("stream {s}: landed at ring frame {mark} ({count} frames in the programme), the content fed early by {:.3} ms from there", vs as f64 / 1e6);
+        }
+        // the user's lip-sync change, live (engine/reland.rs)
+        if c.reland_want {
+            match super::reland::live(pump, ro, &inp, super::reland::delta_used(&c.landing), vs_offset, renderer_proto) {
+                super::reland::Live::Done { dh, mark, fade, h_was, h_now } => {
+                    c.reland_want = false;
+                    // the trim's drift is measured from what its displacement moved by: a
+                    // derivative across the cut is never taken (the mapping does not move with the
+                    // content; a renderer's that did would restart the fit, FIT_JUMP_NS)
+                    self.trim.reanchor();
+                    ro.speed.reanchor_drift();
+                    log!(
+                        "stream {s}: re-landed live for the Virtual Sound offset {:.3} ms: H {h_was} -> {h_now}, {} {} frames at ring frame {mark} after a {fade}-frame fade; the told delay unmoved (hide_shift {})",
+                        vs_offset as f64 / 1e6,
+                        if dh >= 0 { "silence of" } else { "the player's next" },
+                        dh.abs(),
+                        pump.hide_shift
+                    );
+                    if dh < 0 {
+                        log!("stream {s}: (the {} frames dropped are taken as the player writes them)", -dh);
+                    }
+                }
+                super::reland::Live::Wait(_) => {}
+                super::reland::Live::None(why) => {
+                    c.reland_want = false;
+                    log!("stream {s}: no live re-land: {why}");
+                }
+            }
         }
         // The release clock starts at the first content after a cut, never while the player's
         // clock stands: a seek in the pause hold cut it there, and the cut's H and floor (the
@@ -811,7 +992,19 @@ impl Engine {
         // them and then starving until the restart, 300 ms of silence routed into what it
         // took for the programme, and the H that belonged before the first frame played out
         // in the pause (the rig, cap_seek_paused with δ_prev 12 ms). It starts at the restart
-        if ro.vs.is_none() && (ro.release_running() || !clock_stopped) {
+        // (a timed start's hold runs it at once: the renderer reads the hold's silence so its
+        // latency is measured before the answer, and the landing puts the first frame on the
+        // instant answered whatever silence played before it)
+        if ro.vs.is_none() && (ro.release_running() || !clock_stopped || ro.hold.is_some_and(|h| h.spot) || ro.stood.is_some_and(|h| h.paced.overflow)) {
+            if let Some(h) = ro.stood.take() {
+                log!(
+                    "stream {s}: {}: released, {:.1} ms after the clock's stop ({} frames in the ring, {} of silence dropped)",
+                    if h.paced.overflow { "its content past the ring" } else { "the player's clock runs" },
+                    now.saturating_sub(h.t_stop) as f64 / 1e6,
+                    crate::pump::Output::fill(ro),
+                    h.paced.dropped
+                );
+            }
             // `rel` moves at the next tick, a tick and the worst lateness measured away at worst
             ro.set_release_ahead(target_ns);
             ro.release(now);
@@ -833,17 +1026,31 @@ impl Engine {
                 self.trim.reanchor();
             }
             let d = ro.displacement_ns();
-            ro.speed.set_applied(ro.rate_applied());
+            // (what the renderer applies less the repay's part: the law's own, from which it
+            // reads the output clock's drift)
+            ro.speed.set_applied(ro.law_applied());
             if by_trim {
                 c.landing.sample_measured(&mut self.delta, now, &p, self.trim.as_mut(), d);
             } else {
                 c.landing.sample_measured(&mut self.delta, now, &p, &mut ro.speed, d);
-                ro.ask_rate(ro.speed.ask);
+                // One owner of the renderer's ask a tick: the HDMI copy's once it leads (a
+                // bitstream on a clock no trim reaches, engine/beside.rs `hdmi_leads`, later in
+                // this tick). The law asked its own here before it, and the renderer took either
+                // (the rig with the player's page: -100 ppm between the copy's +205, a dozen
+                // times in 30 s). The law still measures: it is told what is applied, whoever
+                // asked it, so its clock stays the output's for when it asks again
+                if c.beside.as_ref().is_some_and(|b| b.asks_rate()) {
+                    ro.rate_asked_elsewhere(now);
+                } else {
+                    let law = ro.speed.ask;
+                    let extra = ro.owed_ask(now, law);
+                    ro.ask_rate(law + extra);
+                }
             }
         }
         // a GEN or FLUSH latch's second half: once the renderer took the cut,
         // real frames make up the floor (2 ms) if its latency does not
-        if pump.pending_fill.is_some() && !ro.cut_pending {
+        if pump.pending_fill.is_some() && !ro.cut_blocks() {
             let ahead = match ro.heard_at(now) {
                 Some(x) => (ro.core_w as f64 - x).max(0.0),
                 None => ro.core_w as f64 - ro.told_at(now).0,
@@ -852,6 +1059,9 @@ impl Engine {
             let w0 = ro.core_w;
             let seek = pump.pending_fill.is_some_and(|(_, l)| l.kind == latch::FLUSH);
             pump.finish_fill(need, ro);
+            if let Some((mark, _, vs)) = super::reland::note_landed(pump, ro, &inp, self.delta.get(mode)) {
+                log!("stream {s}: landed at ring frame {mark}, the content fed early by {:.3} ms from there", vs as f64 / 1e6);
+            }
             // The renderer starts over from the cut (its output dropped and
             // started again): when it plays is not known until its mapping
             // settles again. The player is told its next frame plays where
@@ -859,16 +1069,46 @@ impl Engine {
             // inserted), a promise; the renderer is fed silence and the
             // content lands on the promise once measured, as at On, so every
             // delay told after the seek is when that frame is heard
-            if seek && !renderer_gone && ro.hold.is_none() && ro.settled_off.is_none() && pump.pending_fill.is_none() {
+            // (a renderer that keeps its latency across the cut: its fit stands, and the hold
+            // feeds it silence at the release clock until the content is there, so it never runs
+            // dry and starts over while Kodi caches; it lands at once on the fit kept)
+            // (Kodi's flush is a prepare, a GEN: for such a renderer its cut is the seek's too)
+            let kept = ro.keeps && ro.settled_off.is_some();
+            // A hold whose latch this one replaced is gone here, in the tick that applied it, as
+            // the tick after says (its promise was for the frames this cut dropped): the seek's
+            // own hold takes its place. Left to the next tick, the seek had none: the release
+            // ran on over the empty ring past the cut, the renderer read all of it and the clock
+            // stopped as for a stream run dry, and the next cut found no clock to keep: the
+            // next timed start started the renderer over (the box, soak14 12-10: a seek 2 ms
+            // after a timed start's answer, before its first frame)
+            if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
+                ro.hold = None;
+                log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
+            }
+            if (seek || kept) && !renderer_gone && ro.hold.is_none() && (ro.settled_off.is_none() || pump.precut || kept) && pump.pending_fill.is_none() {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
-                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false });
-                log!("stream {s}: on the renderer, a seek: held on its promise until the renderer's latency is measured again");
+                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since: now });
+                if kept && pump.precut {
+                    log!("stream {s}: on the renderer, a timed start: the renderer keeps its latency, fed silence until the first frame, on the instant answered");
+                } else if kept {
+                    log!("stream {s}: on the renderer, a seek: the renderer keeps its latency, fed silence until the content is there");
+                } else if pump.precut {
+                    log!("stream {s}: on the renderer, a timed start: held until the renderer's latency is measured again, then on the instant answered");
+                } else {
+                    log!("stream {s}: on the renderer, a seek: held on its promise until the renderer's latency is measured again");
+                }
             }
         }
-        if tl_owned {
+        // (the HDMI copy leading, engine/beside.rs `hdmi_leads`: it publishes the timeline from its
+        // own clock in this tick, outside the pause hold and the latency hold; never one of the
+        // renderer's first, which a player's delay read between the two would take)
+        let leads = c.beside.as_ref().is_some_and(|b| b.leads()) && ro.vs.is_none() && ro.hold.is_none();
+        if tl_owned && !leads {
             // SAFETY: `st` is the stream's page, mapped by its Ctx (`_map`) for as
             // long as the stream is in `streams`; the core is its timeline's only writer
             unsafe { render::publish_timeline(st, ro, now) };
+        }
+        if tl_owned {
             let g = unsafe { (*st).generation.load(Ordering::Acquire) };
             if unsafe { (*st).ack_gen.load(Ordering::Acquire) } != g && pump.generation == g && pump.pending_fill.is_none() && ro.generation == g {
                 unsafe { (*st).ack_gen.store(g, Ordering::Release) };
@@ -877,7 +1117,8 @@ impl Engine {
         if pump.latch_applied != c.last_applied {
             c.last_applied = pump.latch_applied;
             let l = inp.latch(pump.latch_applied);
-            if l.kind != latch::DROP {
+            // (a SPOT is the timed start's carrier ahead of the first frame: no landing)
+            if l.kind != latch::DROP && l.kind != latch::SPOT {
                 // as on a backend (`service`): a generation without a flush in the same display
                 // mode is a pause, resume or trick play, whose δ is that speed change's (never
                 // learned); the plugin keeps H at such a LAND
@@ -905,6 +1146,8 @@ impl Engine {
             unsafe { libc::write(c.evfd.as_raw_fd(), &one as *const u64 as *const libc::c_void, 8) };
         }
         pump.pad_dirty = false;
+        // HDMI alongside: fed to its instant from the timeline just published
+        self.beside_feed(s, now);
     }
 
     /// a stream claimed for the renderer whose renderer left before it started:
@@ -924,38 +1167,83 @@ impl Engine {
 
     /// the route wanted against the route taken, for an owned stream
     pub(super) fn reconcile(&mut self, s: usize, now: u64) {
+        let r = self.reconcile_in(s, now);
+        // an Off the stream has not followed: why, said once it waited a second
+        self.off_refused(s, now, r.err());
+    }
+
+    /// A stream on the renderer route that Virtual Sound Off wants direct and is still there
+    /// after a second (`refused`: why, this tick): said once as a DEFECT with the step that held
+    /// it, as the player's stall bound fires a second later (on the box 12-10, 6 of 64 Offs left
+    /// the stream on the renderer route with no renderer, nothing read, the plugin's EPIPE
+    /// every 2.25 s)
+    fn off_refused(&mut self, s: usize, now: u64, refused: Option<&'static str>) {
+        let gone = self.renderer_gone();
+        let Some(c) = self.streams.get_mut(&s) else { return };
+        let Some(why) = refused else {
+            (c.off_since, c.off_said) = (0, false);
+            return;
+        };
+        if c.off_since == 0 {
+            c.off_since = now;
+        } else if !c.off_said && now - c.off_since > super::IDLE_SAY_NS {
+            c.off_said = true;
+            log!(
+                "DEFECT stream {s}: Virtual Sound Off not followed for {:.0} ms: {why} (the renderer gone {gone})",
+                (now - c.off_since) as f64 / 1e6
+            );
+        }
+    }
+
+    /// Ok: the route is the one wanted, or a step towards it was taken; Err: an Off wanted and
+    /// not followed this tick, and why
+    fn reconcile_in(&mut self, s: usize, now: u64) -> Result<(), &'static str> {
         let want = self.wants_render(s);
         let c = &self.streams[&s];
-        let Some(p) = c.pump.as_ref() else { return };
+        let off = !want && c.rout.is_some();
+        let wait = |why| if off { Err(why) } else { Ok(()) };
+        let Some(p) = c.pump.as_ref() else { return wait("no pump yet") };
         // a placement or a route change posted to the holder finishes first
         if c.switching.is_some() || (c.placing.is_some() && c.rout.is_none()) {
-            return;
+            return wait("a placement or a route change posted to the holder finishes first");
         }
         // under the pause hold the stream stays where it is until the clock
         // runs again (Off then replays from the timeline moved by the hold),
         // unless the hold ended with its renderer gone: then Off replays from
         // the first frame not heard (`vs_gone`)
         if c.rout.as_ref().is_some_and(|r| r.vs.is_some()) && (want || self.vs.as_ref().is_some_and(|h| h.players.iter().any(|p| p.0 == s))) {
-            return;
+            return wait("under the pause hold until the clock runs again");
         }
         if p.pending_fill.is_some() {
-            return; // a landing in progress finishes on its route
+            return wait("a landing in progress finishes on its route");
         }
         // On, make before break (engine/mbb.rs): the player stays direct meanwhile
         if c.pre.is_some() {
             if !want {
                 self.cancel_pre(s, "the renderer went before its output carried the stream");
             }
-            return;
+            return Ok(());
         }
         if want && c.rout.is_none() && c.out.is_some() {
+            // On while the backend holds the stream at the clock's stop: the held frames are
+            // that backend's to place (as a route change waits, `switch_route`); the stream goes
+            // once the clock runs again. Write-closed while held, the backend never played out
+            // (only this stream's tick releases its hold): it stayed open, carrying nothing, for
+            // all of Virtual Sound On, its PCM taken from HDMI alongside and the Off's move
+            // waiting on it (the box 12-10, 03:35:44 to 03:37:27)
+            if c.soft.is_some() {
+                return Ok(());
+            }
             if self.mbb_eligible(s) && !c.no_mbb {
                 self.start_pre(s, now);
             } else {
                 self.to_render(s, now);
             }
-        } else if !want && c.rout.is_some() {
-            self.to_backend(s, now);
+            Ok(())
+        } else if off {
+            self.to_backend(s)
+        } else {
+            Ok(())
         }
     }
 }

@@ -48,6 +48,11 @@ pub struct Fake {
     pub fifo: u32,
 }
 
+/// The PCMs of the rig's configuration (`Rig::new`) that are the engine's own devices (the
+/// plugin, or a plug over it); every other is a card (a fake). The stand-in renderer is told
+/// which its output is (`--out-engine`)
+pub const ENGINE_PCMS: &[&str] = &["yse", "yse_direct", "yse_render", "yse_render_plug", "yse_hdmi"];
+
 pub struct Rig {
     pub dir: PathBuf,
     pub sock: String,
@@ -65,6 +70,8 @@ pub struct Rig {
     pub renderer_file: PathBuf,
     /// the holder and the core run at SCHED_FIFO, as on the box (rtkit)
     pub rt: bool,
+    /// real-time grants the test holds back (`hold_rt`): the tag, how long
+    rt_hold: std::cell::RefCell<Vec<(String, u64)>>,
     test: String,
     _guard: MutexGuard<'static, ()>,
 }
@@ -88,7 +95,6 @@ impl Rig {
              ctl.yse_codec {{ type yfake file \"{codec}\" }}\n\
              pcm_type.yse {{ lib \"{b}/libasound_module_pcm_yse.so\" }}\n\
              pcm.yse {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" }}\n\
-             pcm.yse_bounded {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" stall_bound true }}\n\
              pcm.yse_direct {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" direct_hdmi \"direct_file\" direct_surround71 \"direct_file\" direct_family 41 }}\n\
              pcm.direct_file {{ type file slave.pcm \"null\" file \"{direct}\" format \"raw\" }}\n\
              pcm.yse_render {{ type yse holder \"{sock}\" ctl \"yse_codec\" page \"{page}\" role \"render\" }}\n\
@@ -105,13 +111,23 @@ impl Rig {
             b = b.display(),
             page = page.display(),
             codec = dir.join("codec").display(),
-            direct = dir.join("direct.raw").display()
+            direct = run.join("direct.raw").display()
         );
+        // the fakes' files (what each played, its meta) on tmpfs, as the writers' files
+        // (`writer_file`) and the direct PCM's (the player's thread writes it): each fake
+        // writes them as it plays, on a thread of the process that plays it (the holder's, the
+        // stand-in renderer's), and its meta in that process's calls. On the rig's disk such
+        // a write waited behind the machine's other writes (548 ms measured on this host with
+        // 3.3 GB dirty, 12-10): a fake's sink thread fell more
+        // than its 2 s buffer behind the DMA in a full suite run (12-10, soft_hold.rs: it took
+        // nothing from 1.9 s into an instance to its end, 8 s later, and its file held the
+        // buffer's last 2 s four times over in place of what played: 5 bursts read out of
+        // order). Copied into the rig's directory when it is kept (`Drop`)
         for f in fakes {
             conf += &format!(
                 "pcm.{} {{ type yfake sink \"{}\" ppm {} fifo_frames {} }}\n",
                 f.name,
-                dir.join(f.name).display(),
+                run.join(f.name).display(),
                 f.ppm,
                 f.fifo
             );
@@ -132,6 +148,7 @@ impl Rig {
             render_sock: format!("@yse-test-render-{}-{}", std::process::id(), test),
             renderer_file: renderer_file.clone(),
             rt: true,
+            rt_hold: Default::default(),
             test: test.to_string(),
             _guard: guard,
         };
@@ -167,8 +184,11 @@ impl Rig {
     pub fn start_holder_with(&mut self, env: &[(&str, &str)], stderr: Stdio) {
         let go = self.go_file("holder");
         let _ = fs::remove_file(&go);
+        // YSE_RIG_HOLDER_ARGS in `env`: more arguments for the holder, space-separated (the test's)
+        let extra: Vec<String> = env.iter().find(|(k, _)| *k == "YSE_RIG_HOLDER_ARGS").map(|(_, v)| v.split_whitespace().map(String::from).collect()).unwrap_or_default();
         let c = Command::new(build_dir().join("yse-holder"))
             .args(["--sock", &self.sock, "--verbose"])
+            .args(&extra)
             .envs(rig_gated().then(|| ("YSE_RIG_GO", go.clone())))
             .envs(env.iter().copied())
             .env("ALSA_CONFIG_PATH", self.alsa_path())
@@ -302,6 +322,13 @@ impl Rig {
 
     /// the client with extra environment (fault injection in the player alone)
     pub fn client_env(&self, tag: &str, args: &[&str], env: &[(&str, &str)]) -> (Output, ClientLog) {
+        self.client_go_after(tag, args, env, &|| {})
+    }
+
+    /// `client_env`, its go given only once `before_go` returns (it is real-time
+    /// by then): a test that places the player's start against the core's own
+    /// timing waits there
+    pub fn client_go_after(&self, tag: &str, args: &[&str], env: &[(&str, &str)], before_go: &dyn Fn()) -> (Output, ClientLog) {
         let log = self.writer_file(&format!("{tag}.client"));
         let c = client_command()
             .args(args)
@@ -316,7 +343,7 @@ impl Rig {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        self.client_rt(&c, tag);
+        self.client_rt_with(&c, tag, before_go);
         let out = c.wait_with_output().unwrap();
         fs::write(self.dir.join(format!("{tag}.stderr")), &out.stderr).unwrap();
         (out, ClientLog::parse(&fs::read_to_string(&log).unwrap_or_default()))
@@ -342,6 +369,25 @@ impl Rig {
         let _ = fs::remove_file(&link);
         std::os::unix::fs::symlink(&at, &link).unwrap();
         at
+    }
+
+    /// A test tool of build/ (`exe`) run to its end as a client is: under `timeout`, real-time
+    /// and gated, with the rig's alsa configuration; its stdout and stderr returned
+    pub fn tool(&self, tag: &str, exe: &str, args: &[&str]) -> Output {
+        let mut c = Command::new("timeout");
+        c.args(["--kill-after=5", &CLIENT_LIMIT_S.to_string()]).arg(build_dir().join(exe)).args(args);
+        c.die_with_parent();
+        let c = c
+            .env("ALSA_CONFIG_PATH", self.alsa_path())
+            .envs(self.go_env(tag))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        self.client_rt(&c, tag);
+        let out = c.wait_with_output().unwrap();
+        fs::write(self.dir.join(format!("{tag}.stderr")), &out.stderr).unwrap();
+        out
     }
 
     /// the client in the background, under `timeout`; killed when the guard
@@ -375,18 +421,54 @@ impl Rig {
         rt_waited_in(&fs::read_to_string(self.dir.join(format!("{tag}.rt"))).unwrap_or_default())
     }
 
+    /// The real-time grant of the client or stub `tag` started next held `ms` before it is asked,
+    /// as rtkit's burst limit holds one in a full suite (6.7 s measured, 12-06): what the test
+    /// times must not count it (a renderer's BYE timed from its own start came before the player
+    /// it was meant to follow existed)
+    #[allow(dead_code)]
+    pub fn hold_rt(&self, tag: &str, ms: u64) {
+        self.rt_hold.borrow_mut().push((tag.to_string(), ms));
+    }
+
+    /// a grant held for `tag` (`hold_rt`, or YSE_RIG_HOLD_RT="tag:ms,..." for any test, a tag
+    /// ending in `*` a prefix: the forced check of a test's own timing), waited out and said in
+    /// its log
+    fn rt_held(&self, tag: &str, log: &Path) {
+        let env: Vec<(String, u64)> = std::env::var("YSE_RIG_HOLD_RT")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|e| e.split_once(':').and_then(|(t, ms)| Some((t.to_string(), ms.parse().ok()?))))
+            .collect();
+        let matches = |t: &str| t == tag || t.strip_suffix('*').is_some_and(|p| tag.starts_with(p));
+        let ms = self.rt_hold.borrow().iter().chain(env.iter()).find(|h| matches(&h.0)).map(|h| h.1);
+        if let Some(ms) = ms {
+            std::thread::sleep(Duration::from_millis(ms));
+            if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(log) {
+                use std::io::Write;
+                let _ = writeln!(f, "rig: the real-time grant held {ms} ms by the test");
+            }
+        }
+    }
+
     fn client_rt(&self, c: &Child, tag: &str) {
+        self.client_rt_with(c, tag, &|| {})
+    }
+
+    fn client_rt_with(&self, c: &Child, tag: &str, before_go: &dyn Fn()) {
         if std::env::var_os("YSE_RIG_CLIENT_NORT").is_some() {
+            before_go();
             return;
         }
         match child_of(c.id()) {
             Some(p) => {
+                self.rt_held(tag, &self.dir.join(format!("{tag}.rt")));
                 realtime_pid(p, 1, &self.dir.join(format!("{tag}.rt")));
             }
             None => {
                 let _ = fs::write(self.dir.join(format!("{tag}.rt")), "rig: not real-time (its process never appeared under timeout)\n");
             }
         }
+        before_go();
         self.go(tag);
     }
 
@@ -430,9 +512,16 @@ impl Rig {
             self.read("holder.log").lines().find(|l| l.starts_with("rig:")).unwrap_or(""),
             self.read("core.log").lines().find(|l| l.starts_with("rig:")).map(|l| format!(", {l}")).unwrap_or_default()
         );
-        // the rig is kept (Drop, panicking) for its logs
-        assert!(std::env::var_os("YSE_RIG_REQUIRE_RT").is_none(), "YSE_RIG_REQUIRE_RT: {why}");
-        eprintln!("SKIPPED {why}");
+        // With YSE_RIG_REQUIRE_RT every rig without real time fails, whatever kept it from it:
+        // rtkit's D-Bus call not carried (`busctl`: "Call failed: Connection timed out", or "No
+        // buffer space available", a host loaded by other work) as much as rtkit's own answer
+        // ("Access denied", its burst limit or its policy). Skipped there, the run passed with
+        // tests that tested nothing (cap_pause, cap_grown, told_in_write, lead_sync and no_pad
+        // all skipped in one green run, 12-11). The rig is kept (Drop, panicking, for its logs)
+        let not_carried = why.contains("Call failed: Connection timed out") || why.contains("Call failed: No buffer space available");
+        let load = if not_carried { " (rtkit's call not carried: the host's load)" } else { "" };
+        assert!(std::env::var_os("YSE_RIG_REQUIRE_RT").is_none(), "YSE_RIG_REQUIRE_RT: {why}{load}");
+        eprintln!("SKIPPED {why}{load}");
         self.stop();
         None
     }
@@ -458,12 +547,15 @@ impl Rig {
     /// renderer meant to come back after a second came after 5.1 s: its
     /// grant waited 4.1 s)
     pub fn stub_spawn_gated(&self, tag: &str, args: &[&str]) -> ClientGuard {
+        // the output it is given last; the engine's own device (`ENGINE_PCMS`) said so
+        let out = args.windows(2).filter(|w| w[0] == "--out").next_back().map_or("yse_render", |w| w[1]);
         let c = Command::new("timeout")
             .arg("120")
             .arg(build_dir().join("yse-render-stub"))
             .args(["--sock", &self.render_sock, "--out", "yse_render", "--log"])
             .arg(self.writer_file(&format!("{tag}.stub")))
             .args(args)
+            .args(ENGINE_PCMS.contains(&out).then_some("--out-engine"))
             .env("ALSA_CONFIG_PATH", self.alsa_path())
             .env("YSE_RIG_GO", {
                 let _ = fs::remove_file(self.go_file(tag));
@@ -475,6 +567,7 @@ impl Rig {
             .unwrap();
         // the stub is timeout's child: its pid once timeout has forked it
         if let Some(p) = child_of(c.id()) {
+            self.rt_held(tag, &self.dir.join(format!("{tag}.stub.stderr")));
             realtime_pid(p, 1, &self.dir.join(format!("{tag}.stub.stderr")));
         }
         ClientGuard(Some(c))
@@ -490,7 +583,7 @@ impl Rig {
         assert!(self.holder.is_none(), "stop the rig before reading what it played");
         let mut v = Vec::new();
         for f in &self.fakes {
-            v.extend(Instance::load(&self.dir, f));
+            v.extend(Instance::load(&self.run, f));
         }
         v.retain(|i| i.t_start > 0);
         v.sort_by_key(|i| i.t_start);
@@ -801,14 +894,21 @@ impl Drop for ClientGuard {
 impl Drop for Rig {
     fn drop(&mut self) {
         self.stop();
-        // the /run/yse files go with the rig: into it when it is kept. The
-        // writers' files (`writer_file`) always: the rig's directory reads
-        // them through its links, and keeps a passing rig until the next run
+        // the /run/yse files go with the rig: all of them into one that is kept (failed, or
+        // YSE_RIG_KEEP); the writers' files (`writer_file`) always, the rig's directory
+        // reading them through its links until the next run. A passing rig's other files
+        // (what the fakes played: megabytes a test) are not copied onto the disk, whose
+        // writes the rig keeps them off (`new_with_holder_env`)
+        // a failed test keeps its rig (logs, client log, what the fakes
+        // played) beside the next run's, which starts by clearing its own:
+        // a failure is never lost to a re-run
+        // YSE_RIG_KEEP: a passing one too (`.kept-<time>`), its traces read after
+        let keep = std::env::var_os("YSE_RIG_KEEP").is_some();
         if let Ok(rd) = fs::read_dir(&self.run) {
             for e in rd.flatten() {
                 let to = self.dir.join(e.file_name());
                 let linked = fs::symlink_metadata(&to).is_ok_and(|m| m.file_type().is_symlink());
-                if linked || std::thread::panicking() {
+                if linked || keep || std::thread::panicking() {
                     // a link removed first: a copy through it truncates its source
                     let _ = fs::remove_file(&to);
                     let _ = fs::copy(e.path(), &to);
@@ -816,11 +916,6 @@ impl Drop for Rig {
             }
         }
         let _ = fs::remove_dir_all(&self.run);
-        // a failed test keeps its rig (logs, client log, what the fakes
-        // played) beside the next run's, which starts by clearing its own:
-        // a failure is never lost to a re-run
-        // YSE_RIG_KEEP: a passing one too (`.kept-<time>`), its traces read after
-        let keep = std::env::var_os("YSE_RIG_KEEP").is_some();
         if std::thread::panicking() || keep {
             let t = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs());
             let kept = rig_base().join(format!("{}.{}-{t}", self.test, if std::thread::panicking() { "failed" } else { "kept" }));
@@ -846,6 +941,8 @@ pub struct Instance {
     pub underrun: u64,
     /// (first frame, frames) where the fake played silence fill
     pub under: Vec<(u64, u64)>,
+    /// (frame, ns) each snd_pcm_pause stood at: the frames from it that much later
+    pub pauses: Vec<(u64, u64)>,
     pub path: PathBuf,
 }
 
@@ -873,6 +970,7 @@ impl Instance {
                             frames: 0,
                             underrun: 0,
                             under: Vec::new(),
+                            pauses: Vec::new(),
                             path: dir.join(format!("{fake}.{n}.raw")),
                         },
                     );
@@ -887,6 +985,26 @@ impl Instance {
                         i.under.push((w[2].parse().unwrap(), w[3].parse().unwrap()));
                     }
                 }
+                Some(&"pause") => {
+                    if let Some(i) = by.get_mut(&w[1].parse().unwrap()) {
+                        let (k, t): (u64, u64) = (w[2].parse().unwrap(), w[3].parse().unwrap());
+                        i.pauses.push((k, t));
+                    }
+                }
+                Some(&"resume") => {
+                    if let Some(i) = by.get_mut(&w[1].parse().unwrap())
+                        && let Some(p) = i.pauses.last_mut()
+                    {
+                        // the pause's length, in place of its instant
+                        p.1 = w[2].parse::<u64>().unwrap().saturating_sub(p.1);
+                    }
+                }
+                // the fake's own defect: what it played is not in its file (pcm_yfake.c)
+                Some(&"lost") => panic!(
+                    "{fake} instance {}: {} frames written over in the fake's buffer before its sink took them (its thread more than the buffer behind the DMA): the reference is void, a rig defect, not the engine's",
+                    w[1],
+                    w[2]
+                ),
                 Some(&"stop") => {
                     if let Some(i) = by.get_mut(&w[1].parse().unwrap()) {
                         i.frames = w[3].parse().unwrap();
@@ -912,7 +1030,8 @@ impl Instance {
 
     /// when frame k reached the driver point (CLOCK_MONOTONIC_RAW)
     pub fn time_of(&self, k: u64) -> f64 {
-        self.t_start as f64 + k as f64 * 1e9 / self.real_rate()
+        let stood: u64 = self.pauses.iter().filter(|p| p.0 <= k).map(|p| p.1).sum();
+        self.t_start as f64 + stood as f64 + k as f64 * 1e9 / self.real_rate()
     }
 }
 
@@ -983,16 +1102,162 @@ impl ClientLog {
     }
 }
 
-/// the PCM content index the client writes: (seg, index) or None (silence, pad)
+/// the PCM content index the client writes: (seg, index) or None (silence, pad). Channel 1
+/// (a frame with room for it) carries the tag's complement, or the client's ramp (`--ramp`:
+/// [`ramp_of`]); a frame read between two (the HDMI copy's speed) is neither, to the bit
 pub fn content(frame: &[u8]) -> Option<(u32, u32)> {
     let v = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
     if v & 0x8000_0000 == 0 {
         return None;
     }
-    if frame.len() >= 8 && u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) != !v {
-        return None;
+    if frame.len() >= 8 {
+        let w = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        if w != !v && w as i32 != ramp_of(v & 0xff_ffff) {
+            return None;
+        }
     }
     Some(((v >> 24) & 0x7f, v & 0xff_ffff))
+}
+
+/// The ramp's period, frames (`--ramp`, test/yse_kodi_client.c RAMP_PERIOD)
+pub const RAMP_PERIOD: u32 = 4096;
+/// The ramp's step, a frame (test/yse_kodi_client.c RAMP_STEP)
+pub const RAMP_STEP: i32 = 256;
+
+/// The client's ramp for content index `idx` (`--ramp`, S32 with 2 channels or more, on channel
+/// 1 in place of the tag's complement): the index's place in its period of `RAMP_PERIOD` frames,
+/// `RAMP_STEP` a frame, centred on 0. A stream read between its frames (the HDMI copy's sinc)
+/// reads a ramp as the place it read at, where the tag, its 32 bits read as one sample near full
+/// scale, comes out anywhere in the index (the sinc's gain at 0 Hz is 1 to 5.8e-6 a row, which
+/// at full scale is some 12 000 of the tag's steps, its segment bits included:
+/// `a_ramp_read_between_its_frames_says_where` measures both). Small, the ramp keeps that to a
+/// small part of a frame, and its step keeps the output's own rounding (half a step) as small
+pub fn ramp_of(idx: u32) -> i32 {
+    (idx % RAMP_PERIOD) as i32 * RAMP_STEP - (RAMP_PERIOD as i32 / 2) * RAMP_STEP
+}
+
+/// How far from the ramp's wrap a frame read between two is read as a place: the sinc reads
+/// `HALF` frames each side (resample.rs), so within them of the wrap it reads across it
+pub const RAMP_EDGE: f64 = yse_core::resample::HALF as f64 + 1.0;
+
+/// The most a place read off a ramp is off where it was read, frames: 0.0135 measured at the
+/// copy's speeds (`a_ramp_read_between_its_frames_says_where`), the sinc's gain at 0 Hz times the
+/// ramp's half period its most
+pub const RAMP_READ_OFF: f64 = 0.05;
+
+/// What one frame played is, before the frames around it are read (`places`)
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Read {
+    /// a frame of the content as written (seg, index): its tag's complement in channel 1 (no
+    /// `--ramp`), or its ramp (`ramp_form`)
+    Written(u32, u32, bool),
+    /// a frame read between two, its ramp's phase in its period (frames), and the place its tag
+    /// names where the tag agrees with the ramp to within a frame (seg, place): a frame read
+    /// linearly between two (the stand-in renderer's resampler) reads its tag as the nearer
+    /// frame's, so it names its own period; under the HDMI copy's sinc the tag is thousands of
+    /// frames off (`ramp_of`) and names none
+    Ramp(f64, Option<(u32, f64)>),
+    /// silence to the bit (pads, a placement's silence)
+    Silence,
+    /// anything else (a fade, a frame read across the ramp's wrap, no content)
+    Other,
+}
+
+pub fn read_of(frame: &[u8]) -> Read {
+    if let Some((s, i)) = content(frame) {
+        let ramp_form = frame.len() >= 8 && u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) != !u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+        return Read::Written(s, i, ramp_form);
+    }
+    if frame.iter().all(|&b| b == 0) {
+        return Read::Silence;
+    }
+    if frame.len() < 8 || u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) & 0x8000_0000 == 0 {
+        return Read::Other;
+    }
+    let r = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+    let period = RAMP_PERIOD as f64;
+    let f = (r as f64 + period / 2.0 * RAMP_STEP as f64) / RAMP_STEP as f64;
+    if !(RAMP_EDGE..=period - RAMP_EDGE).contains(&f) {
+        return Read::Other;
+    }
+    let v = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let (s, i) = ((v >> 24) & 0x7f, v & 0xff_ffff);
+    let mut d = f - (i % RAMP_PERIOD) as f64;
+    d -= (d / period).round() * period;
+    Read::Ramp(f, (d.abs() < 1.0).then_some((s, i as f64 + d)))
+}
+
+/// A ramp phase `f` read `since` frames after the place `at`: the place, where the frames
+/// since moved it by one each to the speed's most (`resample::MOST`)
+fn on_track(at: f64, since: u64, f: f64) -> Option<f64> {
+    let period = RAMP_PERIOD as f64;
+    let guess = at + since as f64;
+    let mut d = f - guess.rem_euclid(period);
+    d -= (d / period).round() * period;
+    (d.abs() <= since as f64 * yse_core::resample::MOST + RAMP_READ_OFF).then_some(guess + d)
+}
+
+/// Where the frames a device played one after another were read (`reads`, in order): each
+/// (seg, place, as written) or None. A frame as written is its index; a ramp frame read between
+/// two (`--ramp`, the HDMI copy's speed) is the place its ramp says, in the period of the place
+/// read before it (a tag read between two cannot name the period: `ramp_of`). Each frame played
+/// moves the place by one to the speed's most, silence by none.
+///
+/// A frame read between two can pass for one as written: its tag is anywhere, and where the
+/// sinc reads across the ramp's wrap its ramp is anything, now and then the very ramp of that
+/// tag (one in some 125 000 frames of a stall's catch-up). So a ramp frame as written that
+/// is not where the place read before says counts only if the frames after it are read on
+/// from it (a placement: the copy's first frame is one as written, the next ones on from it);
+/// one the frames after it do not follow is no place
+pub fn places(reads: &[Read]) -> Vec<Option<(u32, f64, bool)>> {
+    let next_follows = |k: usize, s: u32, i: f64| {
+        let mut since = 0u64;
+        for r in &reads[k + 1..] {
+            match *r {
+                Read::Silence => {}
+                Read::Other => since += 1,
+                Read::Ramp(f, _) => return on_track(i, since + 1, f).is_some(),
+                Read::Written(s2, i2, _) => return s2 == s && (i2 as f64 - (i + (since + 1) as f64)).abs() <= (since + 1) as f64 * yse_core::resample::MOST + RAMP_READ_OFF,
+            }
+        }
+        false
+    };
+    let mut out = vec![None; reads.len()];
+    let mut track: Option<(u32, f64, u64)> = None;
+    for (k, r) in reads.iter().enumerate() {
+        if *r == Read::Silence {
+            continue;
+        }
+        if let Some(t) = track.as_mut() {
+            t.2 += 1;
+        }
+        match *r {
+            Read::Ramp(f, named) => {
+                if let Some(t) = track.as_mut()
+                    && let Some(x) = on_track(t.1, t.2, f)
+                {
+                    *t = (t.0, x, 0);
+                    out[k] = Some((t.0, x, false));
+                } else if let Some((s, x)) = named
+                    && next_follows(k, s, x)
+                {
+                    // (a frame that names its place where the track does not reach: after a
+                    // gap, a cut, a hold, as a frame as written would)
+                    track = Some((s, x, 0));
+                    out[k] = Some((s, x, false));
+                }
+            }
+            Read::Written(s, i, ramp_form) => {
+                let agrees = track.is_some_and(|t| t.0 == s && ((i as f64) - (t.1 + t.2 as f64)).abs() <= t.2 as f64 * yse_core::resample::MOST + RAMP_READ_OFF);
+                if !ramp_form || agrees || next_follows(k, s, i as f64) {
+                    track = Some((s, i as f64, 0));
+                    out[k] = Some((s, i as f64, true));
+                }
+            }
+            _ => {}
+        }
+    }
+    out
 }
 
 /// The output as one sequence of written frames across instances (route
@@ -1002,8 +1267,13 @@ pub fn content(frame: &[u8]) -> Option<(u32, u32)> {
 pub struct Played {
     /// (time of the piece's first frame, global index of it, frames, real rate)
     pub inst: Vec<(f64, u64, u64, f64)>,
-    /// runs (seg, idx_start, global_start, len) of consecutive content
+    /// runs (seg, idx_start, global_start, len) of consecutive content, a frame read between
+    /// two as the content frame nearest its place
     pub runs: Vec<(u32, u32, u64, u64)>,
+    /// runs of places (seg, first place, last place, first global, last global): frame after
+    /// frame, each moving the place by one to the speed's most (`resample::MOST`), a frame as
+    /// written or read between two (a renderer's resampler, the HDMI copy's speed) alike
+    pub place_runs: Vec<(u32, f64, f64, u64, u64)>,
     pub underrun: u64,
     /// silence fill before an instance's last client frame (an underrun
     /// inside the stream; after its last frame it is the stream's end)
@@ -1013,14 +1283,20 @@ pub struct Played {
     pub pad_frames: u64,
     /// (global start, frames) of every run of written frames that are not the client's
     pub pad_runs: Vec<(u64, u64)>,
+    /// every frame read as a place of the content ([`position`]): (global, seg, place)
+    pub pos: Vec<(u64, u32, f64)>,
+    /// (global start, frames) of every run of written frames that are silence to the bit (the
+    /// holder's pads, a placement's silence): not frames read between two of the content
+    pub zero_runs: Vec<(u64, u64)>,
     pub total: u64,
 }
 
 impl Played {
     pub fn new(out: &[Instance]) -> Played {
-        let mut p = Played { inst: Vec::new(), runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), total: 0 };
+        let mut p = Played { inst: Vec::new(), runs: Vec::new(), place_runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), pos: Vec::new(), zero_runs: Vec::new(), total: 0 };
         let mut cum = 0u64;
         let mut pads = 0u64;
+        let mut reads: Vec<(u64, Read)> = Vec::new();
         for i in out {
             let d = i.data();
             let n = (d.len() / i.fb) as u64;
@@ -1036,6 +1312,14 @@ impl Played {
             }
             if n > at {
                 pieces.push((at, n - at));
+            }
+            // and at each pause (snd_pcm_pause): the frames from it that much later
+            for &(kp, _) in &i.pauses {
+                if let Some(j) = pieces.iter().position(|&(a, l)| kp > a && kp < a + l) {
+                    let (a, l) = pieces[j];
+                    pieces[j] = (a, kp - a);
+                    pieces.insert(j + 1, (kp, a + l - kp));
+                }
             }
             // the instance's last client frame
             let mut last_content = 0u64;
@@ -1063,9 +1347,17 @@ impl Played {
                 for k in k0..k0 + len {
                     let f = &d[k as usize * i.fb..(k as usize + 1) * i.fb];
                     let c = content(f);
+                    let g = cum + (k - k0);
+                    let r = read_of(f);
+                    if r == Read::Silence {
+                        match p.zero_runs.last_mut() {
+                            Some(z) if z.0 + z.1 == g => z.1 += 1,
+                            _ => p.zero_runs.push((g, 1)),
+                        }
+                    }
+                    reads.push((g, r));
                     if c.is_none() {
                         pads += 1;
-                        let g = cum + (k - k0);
                         match p.pad_runs.last_mut() {
                             Some(r) if r.0 + r.1 == g => r.1 += 1,
                             _ => p.pad_runs.push((g, 1)),
@@ -1073,15 +1365,36 @@ impl Played {
                     } else {
                         p.pad_frames = pads;
                     }
-                    if let Some((seg, idx)) = c {
-                        let g = cum + (k - k0);
-                        match p.runs.last_mut() {
-                            Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
-                            _ => p.runs.push((seg, idx, g, 1)),
-                        }
-                    }
                 }
                 cum += len;
+            }
+        }
+        // the content's places, read over the whole sequence: its frames as written (`runs`),
+        // and every place read (`pos`)
+        let at = places(&reads.iter().map(|x| x.1).collect::<Vec<_>>());
+        let zero_runs = p.zero_runs.clone();
+        let zeros = |a: u64, b: u64| zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
+        for (&(g, _), place) in reads.iter().zip(at) {
+            let Some((seg, x, _)) = place else { continue };
+            p.pos.push((g, seg, x));
+            // (frames between two places not read as one, a frame read across the ramp's wrap,
+            // were read at the speed: the run goes on over them; silence to the bit is no frame
+            // read, as in `content_steps`)
+            match p.place_runs.last_mut() {
+                Some(r) if r.0 == seg && g > r.4 && {
+                    let read = (g - r.4 - zeros(r.4 + 1, g)) as f64;
+                    (x - (r.2 + read)).abs() <= read * yse_core::resample::MOST + RAMP_READ_OFF
+                } => (r.2, r.4) = (x, g),
+                _ => p.place_runs.push((seg, x, x, g, g)),
+            }
+            // (a frame read between two, by a renderer's resampler or the HDMI copy's speed,
+            // counts as the content frame nearest its place: frame for frame in its run while
+            // the place moves by one, a run of its own where the speed has moved it a whole
+            // frame; `place_runs` and `content_holes` judge what was left out or said twice)
+            let idx = x.round() as u32;
+            match p.runs.last_mut() {
+                Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
+                _ => p.runs.push((seg, idx, g, 1)),
             }
         }
         p.total = cum;
@@ -1111,8 +1424,102 @@ impl Played {
             .find(|&g| self.time_of(g).is_some_and(|t| t >= after))
     }
 
+    /// Between each two runs of places of one content (`place_runs`): the content's frames more
+    /// than the frames read between them (positive: left out, negative: said again). Silence to
+    /// the bit is no frame read ([`Played::zero_runs`]); any other frame not read as a place was
+    /// read at the speed: a frame read between the content and silence (a resampler's at the
+    /// edge of a hold) is that content's, partly heard
+    pub fn run_steps(&self) -> Vec<f64> {
+        let zeros = |a: u64, b: u64| self.zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
+        let mut v = Vec::new();
+        for w in self.place_runs.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a.0 != b.0 {
+                continue;
+            }
+            let read = (b.3 - a.4 - zeros(a.4 + 1, b.3)) as f64;
+            let off = (b.1 - a.2) - read;
+            if off.abs() > read * yse_core::resample::MOST + RAMP_READ_OFF {
+                v.push(off);
+            }
+        }
+        v
+    }
+
+    /// where the content went back (said again), by how many frames each time (`run_steps`)
+    pub fn back(&self) -> Vec<u64> {
+        self.run_steps().into_iter().filter(|&o| o < 0.0).map(|o| (-o).round() as u64).collect()
+    }
+
     pub fn global_of(&self, seg: u32, idx: u32) -> Option<u64> {
         self.global_of_after(seg, idx, f64::MIN)
+    }
+
+    /// When content (seg, idx) played, the first time at or after `after`: between the two
+    /// frames read on either side of its place, next to each other in one instance and one frame
+    /// of content apart to the speed's most (`resample::MOST`): a frame as written is heard at
+    /// its own frame, one read between two (a renderer's resampler, the HDMI copy's speed:
+    /// `--ramp`, [`position`]) where its place fell. Found by the frame nearest it
+    /// ([`global_of_after`]), else looked for among every place read
+    pub fn time_of_content(&self, seg: u32, idx: u32, after: f64) -> Option<f64> {
+        let x = idx as f64;
+        let between = |w: &[(u64, u32, f64)]| {
+            let ((g0, s0, p0), (g1, s1, p1)) = (w[0], w[1]);
+            if s0 != seg || s1 != seg || g1 != g0 + 1 || x < p0 || x >= p1 || (p1 - p0 - 1.0).abs() > yse_core::resample::MOST {
+                return None;
+            }
+            let i = self.inst.iter().find(|i| g0 >= i.1 && g1 < i.1 + i.2)?;
+            let t = i.0 + ((g0 - i.1) as f64 + (x - p0) / (p1 - p0)) * 1e9 / i.3;
+            (t >= after).then_some(t)
+        };
+        if let Some(g) = self.global_of_after(seg, idx, after) {
+            let k = self.pos.partition_point(|e| e.0 < g);
+            let near = &self.pos[k.saturating_sub(2)..(k + 2).min(self.pos.len())];
+            return near.windows(2).find_map(between).or_else(|| self.time_of(g));
+        }
+        self.pos.windows(2).find_map(between)
+    }
+
+    /// Where content (seg, idx) was read, as a global frame and its fraction: between the two
+    /// frames read on either side of its place, as [`time_of_content`] finds them (the first)
+    pub fn global_of_content(&self, seg: u32, idx: u32) -> Option<f64> {
+        let x = idx as f64;
+        let between = |w: &[(u64, u32, f64)]| {
+            let ((g0, s0, p0), (g1, s1, p1)) = (w[0], w[1]);
+            (s0 == seg && s1 == seg && g1 == g0 + 1 && x >= p0 && x < p1 && (p1 - p0 - 1.0).abs() <= yse_core::resample::MOST).then(|| g0 as f64 + (x - p0) / (p1 - p0))
+        };
+        if let Some(g) = self.global_of(seg, idx) {
+            let k = self.pos.partition_point(|e| e.0 < g);
+            let near = &self.pos[k.saturating_sub(2)..(k + 2).min(self.pos.len())];
+            if let Some(v) = near.windows(2).find_map(between) {
+                return Some(v);
+            }
+        }
+        self.pos.windows(2).find_map(between)
+    }
+
+    /// Where the content read stepped other than one frame of content a frame read, to the
+    /// speed's most (`resample::MOST`), over the frames from `g_from` to `g_to`: each (global
+    /// frame, frames of content more than read: positive left out, negative played again).
+    /// Between two places read, silence to the bit (the holder's pads, [`Played::zero_runs`])
+    /// is no frame read; anything else not read as a place (a frame read across the ramp's wrap)
+    /// was read at the speed
+    pub fn content_steps(&self, g_from: u64, g_to: u64) -> Vec<(u64, f64)> {
+        let zeros = |a: u64, b: u64| self.zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
+        let mut v = Vec::new();
+        let in_range: Vec<&(u64, u32, f64)> = self.pos.iter().filter(|x| x.0 >= g_from && x.0 < g_to).collect();
+        for w in in_range.windows(2) {
+            let ((g0, s0, p0), (g1, s1, p1)) = (*w[0], *w[1]);
+            if s0 != s1 {
+                continue;
+            }
+            let read = (g1 - g0 - zeros(g0 + 1, g1)) as f64;
+            let off = (p1 - p0) - read;
+            if off.abs() > read * yse_core::resample::MOST + RAMP_READ_OFF {
+                v.push((g1, off));
+            }
+        }
+        v
     }
 
     /// the time a global frame reached the driver point
@@ -1299,24 +1706,22 @@ pub fn silence_explained(silence: u64, late: HolderLate, rate: u32) -> bool {
     silence <= per * late.over
 }
 
+/// The holes (`content_holes`) are the silence written and nothing else: no frame said twice,
+/// and the frames left out that silence's, to its two edges. Silence the player wrote counts as
+/// a hole (its frames play nothing of the content's ramp), and a renderer's resampler reads one
+/// frame across each of its edges, part content, part silence: that frame names no place, so
+/// each edge reads up to a frame either way (the rig 12-11: 191998.8 places for 192000 frames
+/// of silence, the content's last place read 47998.75 and its first after it 240000.54)
+pub fn holes_are_the_silence(holes: (u64, u64), silence: u64) -> bool {
+    holes.1 == 0 && holes.0.abs_diff(silence) <= 2
+}
+
 /// frames missing between consecutive runs of one client run's content, and
 /// runs that go back (played twice or out of order); the last frames of a run
 /// (drained, then dropped) are not counted
 pub fn content_holes(p: &Played) -> (u64, u64) {
-    let (mut lost, mut dup) = (0u64, 0u64);
-    for w in p.runs.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if a.0 != b.0 {
-            continue;
-        }
-        let end = a.1 as u64 + a.3;
-        if (b.1 as u64) > end {
-            lost += b.1 as u64 - end;
-        } else if (b.1 as u64) < end {
-            dup += 1;
-        }
-    }
-    (lost, dup)
+    let steps = p.run_steps();
+    (steps.iter().filter(|&&o| o > 0.0).map(|o| o.round() as u64).sum(), steps.iter().filter(|&&o| o < 0.0).count() as u64)
 }
 
 /// A stderr that stalls as the journal's socket does when journald is slow:

@@ -13,7 +13,12 @@
  *   open <inst> rate <r> ch <c> fb <bytes> ppm <p> fifo <f>
  *   start <inst> <t_start_ns>
  *   under <inst> <first frame> <frames>      (nothing written there: silence fill)
+ *   lost <inst> <frames>                     (written over before the sink took them: its thread
+ *                                            more than the 2 s buffer behind; the file is void)
  *   stop <inst> frames <n> underrun <u>
+ *   pause <inst> <frame> <t_ns> / resume <inst> <t_ns>  (snd_pcm_pause: the DMA stands at
+ *                                            that frame from t_ns until the resume, its
+ *                                            frames after it that much later)
  * That is the tests' independent reference: when each frame left, and what it
  * was, without any figure of the engine's.
  */
@@ -42,9 +47,13 @@ struct fake {
 	uint64_t priv_frames;
 	_Atomic uint64_t valid_end; /* end of the last write (absolute) */
 	uint64_t appl_last, appl_abs;
-	_Atomic uint64_t t_start;   /* 0 until started */
+	_Atomic uint64_t t_start;   /* 0 until started; moved on by each pause's length */
+	_Atomic uint64_t paused_at; /* snd_pcm_pause(1)'s instant, 0 while it plays */
 	_Atomic int running;
-	uint64_t out;               /* frames written to the sink */
+	_Atomic uint64_t out;       /* frames written to the sink (its thread's; read by a transfer) */
+	/* frames a transfer wrote over in the buffer before the sink took them: the sink more
+	 * than the buffer behind the DMA, the reference void (said in the meta: `lost`) */
+	uint64_t lost;
 	uint64_t underrun;
 	uint64_t under_start, under_len;
 	/* frames a forward skipped (appl moved without a write): the silence the
@@ -65,6 +74,9 @@ static uint64_t now_raw(void)
 static uint64_t consumed_at(struct fake *f, uint64_t t)
 {
 	uint64_t t0 = atomic_load(&f->t_start);
+	uint64_t p = atomic_load(&f->paused_at);
+	if (p && t > p)
+		t = p; /* paused: the DMA stands where it was */
 	if (!t0 || t <= t0)
 		return 0;
 	return (uint64_t)((double)(t - t0) * f->io.rate * (1.0 + f->ppm * 1e-6) / 1e9);
@@ -141,6 +153,8 @@ static void instance_end(struct fake *f)
 	if (f->raw) {
 		fclose(f->raw);
 		f->raw = NULL;
+		if (f->lost)
+			fprintf(f->meta, "lost %d %llu\n", f->inst, (unsigned long long)f->lost);
 		fprintf(f->meta, "stop %d frames %llu underrun %llu\n", f->inst, (unsigned long long)f->out,
 			(unsigned long long)f->underrun);
 		fflush(f->meta);
@@ -186,6 +200,14 @@ static snd_pcm_sframes_t fk_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channel
 		f->appl_abs -= f->appl_last - a; /* rewound */
 	f->appl_last = a;
 	uint64_t valid = atomic_load(&f->valid_end);
+	/* the places from valid_end on (written here, or filled with silence up to appl) held
+	 * frames priv_frames back; one the sink has not taken yet (the DMA read it long since)
+	 * is lost to the reference. Below valid_end a place holds its own frame, rewritten (a
+	 * rewind) */
+	uint64_t end = f->appl_abs + size, keep = atomic_load(&f->out) + f->priv_frames;
+	uint64_t from = valid > keep ? valid : keep;
+	if (end > from)
+		f->lost += end - from;
 	if (f->appl_abs > valid) { /* forwarded over: silence */
 		for (uint64_t k = valid; k < f->appl_abs; k++)
 			memset(f->priv + (k % f->priv_frames) * f->fb, 0, f->fb);
@@ -282,7 +304,8 @@ static int fk_prepare(snd_pcm_ioplug_t *io)
 	fprintf(f->meta, "open %d rate %u ch %u fb %u ppm %.3f fifo %u t %llu\n", f->inst, io->rate, io->channels, f->fb, f->ppm,
 		f->fifo, (unsigned long long)now_raw());
 	fflush(f->meta);
-	f->out = f->underrun = 0;
+	atomic_store(&f->out, 0);
+	f->underrun = f->lost = 0;
 	f->under_start = f->under_len = 0;
 	f->appl_last = io->appl_ptr;
 	f->appl_abs = 0;
@@ -351,8 +374,29 @@ static int fk_set_chmap(snd_pcm_ioplug_t *io, const snd_pcm_chmap_t *map)
 	return 0;
 }
 
+/* snd_pcm_pause: the DMA stands where it is, what was written kept, and goes on from there */
+static int fk_pause(snd_pcm_ioplug_t *io, int enable)
+{
+	struct fake *f = io->private_data;
+	uint64_t t = now_raw();
+	if (enable && !atomic_load(&f->paused_at)) {
+		uint64_t k = consumed_at(f, t);
+		atomic_store(&f->paused_at, t);
+		fprintf(f->meta, "pause %d %llu %llu\n", f->inst, (unsigned long long)k, (unsigned long long)t);
+		fflush(f->meta);
+	} else if (!enable && atomic_load(&f->paused_at)) {
+		uint64_t p = atomic_load(&f->paused_at);
+		atomic_store(&f->t_start, atomic_load(&f->t_start) + (t - p));
+		atomic_store(&f->paused_at, 0);
+		fprintf(f->meta, "resume %d %llu\n", f->inst, (unsigned long long)t);
+		fflush(f->meta);
+	}
+	return 0;
+}
+
 static const snd_pcm_ioplug_callback_t fk_cb = {
 	.start = fk_start,
+	.pause = fk_pause,
 	.stop = fk_stop,
 	.pointer = fk_pointer,
 	.transfer = fk_transfer,

@@ -44,6 +44,9 @@ pub struct Config {
     /// at 1 ms each streams ran into silence fill. To be measured on the box.
     pub core_late_ns: u64,
     pub holder_late_ns: u64,
+    /// the holder's tick, as its session says it (`attach`): what lands within one is sized
+    /// from it (the default: yse-holder's --tick-us default, until attached)
+    pub holder_tick_ns: u64,
     /// test only: move every stream to the other role's PCM at random intervals (ms)
     pub switch_every_ms: Option<(u64, u64)>,
     pub seed: u64,
@@ -53,10 +56,14 @@ pub struct Config {
     /// where the settled picture delta per display mode is kept across boots (δ_prev, a measured
     /// value, written again whenever it is learned anew); None: the session's memory only
     pub delta_file: Option<PathBuf>,
-    /// the timed start: the lead-in an un-pause replays (YSE_LEADIN_MS), and
-    /// the file the answers go to (None: no timed start)
+    /// the timed start: the lead-in a start from a saved spot plays ahead of
+    /// it (YSE_LEADIN_MS, told to the player in every answer; an un-pause
+    /// replays nothing), and the file the answers go to (None: no timed start)
     pub lead_in_ms: u32,
     pub start_file: Option<PathBuf>,
+    /// the timed start of a stream (SPOT): what the player's path from the answer to its
+    /// first write may take, on top of where that frame would go now (--spot-margin-ms)
+    pub spot_margin_ns: u64,
     /// tests (--test-deepen-untold): a renderer's deepening never said in
     /// the hold, as a grant that would come after the restart
     pub test_deepen_untold: bool,
@@ -84,6 +91,7 @@ impl Default for Config {
             verbose: false,
             core_late_ns: 4_000_000,
             holder_late_ns: 4_000_000,
+            holder_tick_ns: 1_000_000,
             switch_every_ms: None,
             seed: 1,
             render_sock: None,
@@ -91,6 +99,7 @@ impl Default for Config {
             delta_file: None,
             lead_in_ms: 500,
             start_file: None,
+            spot_margin_ns: 40_000_000,
             test_deepen_untold: false,
             trace_reads: 0,
         }
@@ -102,8 +111,9 @@ const FLOOR_MARGIN_NS: u64 = 2_000_000;
 /// a landing's second half waiting longer than this for its cut is a defect
 /// (a cut is taken within a holder or renderer tick)
 const FILL_WAIT_DEFECT_NS: u64 = 2_000_000_000;
-/// the holder's tick (yse-holder --tick-us default)
-const HOLDER_TICK_NS: u64 = 1_000_000;
+/// a stream on a backend nothing is taken of this long, its frames waiting, is said with its
+/// state (`Ctx::idle_since`): a second before the plugin's stall bound (2 s and more) fires
+const IDLE_SAY_NS: u64 = 1_000_000_000;
 
 /// SIGTERM: the loop ends at its next tick, the log written out (main)
 pub static QUIT: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -252,52 +262,26 @@ struct BeOut {
     rate: u32,
     /// the last consistent (pointer, instant) the holder published
     hw_last: std::cell::Cell<(u64, u64)>,
+    /// the writer's frames in another channel layout than the backend's (a stream handed over
+    /// from its HDMI copy at Virtual Sound Off, engine/beside.rs): each frame put in the
+    /// backend's as it is written
+    perm: Option<Box<Perm>>,
+}
+
+/// A frame of the writer's in the backend's channels: for each backend channel the writer's
+/// that goes there (None: silence)
+pub(crate) struct Perm {
+    pub from: Vec<Option<usize>>,
+    pub fb_in: usize,
+    pub sb: usize,
+    pub buf: Vec<u8>,
 }
 
 impl BeOut {
-    /// core frames [at, at + frames) of the core ring into dst
-    fn read_at(&self, at: u64, frames: usize, dst: &mut [u8]) {
-        let mut done = 0usize;
-        while done < frames {
-            let pos = (at + done as u64) % self.ring_frames;
-            let k = (frames - done).min((self.ring_frames - pos) as usize);
-            unsafe { std::ptr::copy_nonoverlapping(self.ring.add(pos as usize * self.fb), dst.as_mut_ptr().add(done * self.fb), k * self.fb) };
-            done += k;
-        }
-    }
-
-    /// a TrueHD data burst at core frame `u` whose MAT frame carries a major
-    /// sync, in any of its access units (on the box the first unit of a frame
-    /// seldom has one: read only there, a lead-in went back 998 ms)
-    fn major_sync_at(&self, u: u64, buf: &mut Vec<u8>) -> bool {
-        let fb = self.fb.max(1);
-        let mut head = [0u8; 64];
-        let hf = head.len() / fb;
-        if hf == 0 {
-            return false;
-        }
-        self.read_at(u, hf, &mut head[..hf * fb]);
-        let Some(h) = crate::iec::Header::parse(&head) else { return false };
-        if h.data_type() != crate::iec::T_TRUEHD {
-            return false;
-        }
-        let frames = (8 + h.payload_bytes()).div_ceil(fb);
-        // within what was reserved off the tick (`SCAN_BYTES`): never grown here
-        if frames * fb > buf.capacity() {
-            return false;
-        }
-        buf.resize(frames * fb, 0);
-        self.read_at(u, frames, buf);
-        // the payload is little-endian words of big-endian data
-        let p = &buf[8..(8 + h.payload_bytes()).min(frames * fb)];
-        let byte = |i: usize| p.get(i ^ 1).copied();
-        (0..p.len().saturating_sub(4)).any(|i| byte(i) == Some(0xF8) && byte(i + 1) == Some(0x72) && byte(i + 2) == Some(0x6F) && byte(i + 3) == Some(0xBA))
-    }
-
     fn new(sess: *mut u8, be: *mut Backend, fb: usize) -> BeOut {
         let ring_off = rd!(be, ring_off) as usize;
         let ring_frames = rd!(be, ring_frames) as u64;
-        BeOut { be, ring: unsafe { sess.add(ring_off) }, ring_frames, fb, core_w: rd!(be, core_w), rate: rd!(be, rate), hw_last: std::cell::Cell::new((0, 0)) }
+        BeOut { be, ring: unsafe { sess.add(ring_off) }, ring_frames, fb, core_w: rd!(be, core_w), rate: rd!(be, rate), hw_last: std::cell::Cell::new((0, 0)), perm: None }
     }
 }
 
@@ -315,6 +299,32 @@ pub(crate) fn hw_pair(be: *mut Backend) -> (u64, u64) {
         std::hint::spin_loop();
     }
     (0, 0)
+}
+
+/// a backend's pointer at its instant as the holder's driver line puts it, to a fraction of a
+/// frame (the integer pointer and its line's fraction past it), and that instant: 0 while
+/// stopped (hw_pair's)
+pub(crate) fn hw_line(be: *mut Backend) -> (f64, u64) {
+    let be = unsafe { &*be };
+    for _ in 0..64 {
+        let q = be.hw_seq.load(Ordering::Acquire);
+        let hw = be.hw_total.load(Ordering::Acquire);
+        let ns = be.hw_ns.load(Ordering::Acquire);
+        let m = be.hw_frac_mframes.load(Ordering::Acquire);
+        if q & 1 == 0 && be.hw_seq.load(Ordering::Acquire) == q {
+            return (hw as f64 + m as f64 / 1000.0, ns);
+        }
+        std::hint::spin_loop();
+    }
+    (0.0, 0)
+}
+
+/// a backend's last placement while the holder has not taken its frame yet (`r`, its core
+/// read position, at or before it): (the core frame placed, the DMA frame it goes at). The
+/// fields are the core's own (written under cseq by this thread)
+pub(crate) fn placement(be: *mut Backend, r: u64) -> Option<(u64, u64)> {
+    let (from, at) = (rd!(be, place_from), rd!(be, place_at));
+    (at != 0 && r <= from).then_some((from, at))
 }
 
 /// a backend's core read position and the DMA position after its last core frame, the pair
@@ -368,6 +378,12 @@ impl Output for BeOut {
         // go in, or were told (and then are in the delay, not the pipeline)
         let appl = be.hw_core_end.load(Ordering::Acquire);
         let moved = if ns != 0 { (now_raw_ns().saturating_sub(ns) as u128 * self.rate as u128 / 1_000_000_000) as u64 } else { 0 };
+        // a placement the holder has not taken yet: the frames from it end where it put them
+        if let Some((from, at)) = placement(self.be, be.core_r.load(Ordering::Acquire))
+            && self.core_w >= from
+        {
+            return (at + (self.core_w - from)).saturating_sub(hw + moved);
+        }
         let dma = appl.saturating_sub(hw + moved);
         ring + dma
     }
@@ -378,6 +394,29 @@ impl Output for BeOut {
         self.core_w
     }
     fn write(&mut self, b: &[u8]) {
+        if let Some(mut p) = self.perm.take() {
+            let n = b.len() / p.fb_in;
+            let mut buf = std::mem::take(&mut p.buf);
+            buf.clear();
+            buf.resize(n * self.fb, 0);
+            for k in 0..n {
+                beside::remap(&b[k * p.fb_in..(k + 1) * p.fb_in], &mut buf[k * self.fb..(k + 1) * self.fb], &p.from, p.sb);
+            }
+            self.write_frames(&buf);
+            p.buf = buf;
+            self.perm = Some(p);
+            return;
+        }
+        self.write_frames(b);
+    }
+    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
+        self.commit_frames(c_e, generation, applied, cut_from, hide_shift, None);
+    }
+}
+
+impl BeOut {
+    /// frames already in the backend's layout
+    fn write_frames(&mut self, b: &[u8]) {
         let frames = (b.len() / self.fb) as u64;
         let be = unsafe { &*self.be };
         let w = be.ub_w.load(Ordering::Relaxed);
@@ -398,19 +437,35 @@ impl Output for BeOut {
         }
         self.core_w += frames;
     }
-    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>) {
+    /// a commit that places: the core frame written next goes at DMA frame `at` (yse_shm.h
+    /// place_at), whatever the holder adds before it sees this commit; with a cut, what the
+    /// backend holds past its driver point goes first
+    pub(crate) fn commit_placed(&mut self, c_e: u64, generation: u32, cut: bool, at: u64) {
+        let w = self.core_w;
+        self.commit_frames(c_e, generation, 0, cut.then_some(w), 0, Some((w, at)));
+    }
+    fn commit_frames(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64, place: Option<(u64, u64)>) {
         let be = self.be;
         let w = self.core_w;
         seq_write(unsafe { &(*be).cseq }, || {
+            if let Some((from, at)) = place {
+                wr!(be, from, place_from);
+                wr!(be, at.max(1), place_at);
+                let q = rd!(be, place_seq).wrapping_add(1);
+                wr!(be, q, place_seq);
+            }
             wr!(be, w, core_w);
             fault_die_in_commit();
             wr!(be, c_e, c_e);
             wr!(be, generation, c_gen);
             wr!(be, applied, latch_applied);
+            wr!(be, hide_shift, hide_shift);
             if let Some(f) = cut_from {
                 wr!(be, f, cut_from);
                 let next = rd!(be, cut_seq).wrapping_add(1);
                 wr!(be, next, cut_seq);
+                // kept for the DEFECT a cut left undone says (`cutlog`)
+                crate::cutlog::note(crate::cutlog::To::Backend, be as *const u8, next, f, w, unsafe { (*be).hstate.load(Ordering::Acquire) });
             }
         });
     }
@@ -420,10 +475,17 @@ impl Output for BeOut {
 /// what the player has written into the core ring, what the renderer has read). Off unless
 /// set; handed to a writer thread as `notify_trace` does (never a file write in the tick)
 pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
+    if let Some(tx) = release_trace_q() {
+        let _ = tx.try_send((now, rel, w, r));
+    }
+}
+
+/// `release_trace`'s writer, made once (`read_test_hooks`, before the first tick)
+fn release_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(u64, u64, u64, u64)>> {
     use std::io::Write;
     type Tx = std::sync::mpsc::SyncSender<(u64, u64, u64, u64)>;
     static Q: std::sync::OnceLock<Option<Tx>> = std::sync::OnceLock::new();
-    let q = Q.get_or_init(|| {
+    Q.get_or_init(|| {
         let path = std::env::var_os("YSE_CORE_RELEASE_TRACE")?;
         let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64, u64, u64)>(1 << 16);
@@ -439,10 +501,7 @@ pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
             })
             .ok()?;
         Some(tx)
-    });
-    if let Some(tx) = q {
-        let _ = tx.try_send((now, rel, w, r));
-    }
+    })
 }
 
 /// YSE_CORE_NOTIFY_TRACE: every wakeup the core gives a writer (stream slot,
@@ -450,9 +509,16 @@ pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
 /// line to a writer thread (a bounded queue, never waiting, a full queue
 /// drops the line): a file write in the real-time tick ran it 26 ms on the box
 fn notify_trace(slot: usize, r: u64, t: u64) {
+    if let Some(tx) = notify_trace_q() {
+        let _ = tx.try_send((slot, r, t));
+    }
+}
+
+/// `notify_trace`'s writer, made once (`read_test_hooks`, before the first tick)
+fn notify_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(usize, u64, u64)>> {
     use std::io::Write;
     static Q: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<(usize, u64, u64)>>> = std::sync::OnceLock::new();
-    let q = Q.get_or_init(|| {
+    Q.get_or_init(|| {
         let path = std::env::var_os("YSE_CORE_NOTIFY_TRACE")?;
         let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u64, u64)>(1 << 16);
@@ -468,10 +534,60 @@ fn notify_trace(slot: usize, r: u64, t: u64) {
             })
             .ok()?;
         Some(tx)
-    });
-    if let Some(tx) = q {
-        let _ = tx.try_send((slot, r, t));
+    })
+}
+
+/// YSE_CORE_MAP_TRACE: every renderer mapping the core reads, the first time it reads it (the
+/// mapping's sequence, the stream slot, the raw instant of the read). Off unless set; handed to
+/// a writer thread as `release_trace` does. capture_paced tells by it when the core read the
+/// renderer's first mapping made after a run dry
+pub(crate) fn map_trace_on() -> bool {
+    map_trace_q().is_some()
+}
+
+pub(crate) fn map_trace(slot: u32, seq: u32, t: u64) {
+    if let Some(tx) = map_trace_q() {
+        let _ = tx.try_send((slot, seq, t));
     }
+}
+
+/// `map_trace`'s writer, made once (`read_test_hooks`, before the first tick)
+fn map_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(u32, u32, u64)>> {
+    use std::io::Write;
+    type Tx = std::sync::mpsc::SyncSender<(u32, u32, u64)>;
+    static Q: std::sync::OnceLock<Option<Tx>> = std::sync::OnceLock::new();
+    Q.get_or_init(|| {
+        let path = std::env::var_os("YSE_CORE_MAP_TRACE")?;
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, u32, u64)>(1 << 16);
+        std::thread::Builder::new()
+            .name("yse-trace".into())
+            .spawn(move || {
+                while let Ok((s, q, t)) = rx.recv() {
+                    let _ = writeln!(f, "map {q} read at {t} slot {s}");
+                    if rx.try_recv().is_err() {
+                        let _ = f.flush();
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+}
+
+/// The test hooks' environment (YSE_CORE_FAULT, YSE_CORE_SWITCH, the trace files), read once
+/// before the first tick (main): unset, a hook costs a load; no environment read, allocation,
+/// file open or thread made in a tick. Never read (unit tests), every hook is off
+static HOOKS: std::sync::OnceLock<(Option<String>, Vec<String>)> = std::sync::OnceLock::new();
+
+pub fn read_test_hooks() {
+    HOOKS.get_or_init(|| (std::env::var("YSE_CORE_FAULT").ok(), std::env::var("YSE_CORE_SWITCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default()));
+    let _ = (release_trace_q(), notify_trace_q(), map_trace_q());
+}
+
+/// YSE_CORE_FAULT as read at the start (`read_test_hooks`)
+pub(crate) fn core_fault() -> Option<&'static str> {
+    HOOKS.get().and_then(|h| h.0.as_deref())
 }
 
 /// the holder acts on a soft-hold request in this wakeup (YSE_MSG_KICK);
@@ -515,68 +631,6 @@ pub(crate) enum Reaped {
     Map(Map),
 }
 
-/// A MAT frame's IEC burst at most (its 16-bit length in bytes and the 8-byte preamble),
-/// rounded up: what `major_sync_at` reads into
-const SCAN_BYTES: usize = 65536 + 64;
-
-thread_local! {
-    /// `lead_in_from`'s frame buffer, reserved once by `scan_reserve` off the tick (P4: a
-    /// 61 KB buffer was allocated, and a Vec of units collected, at every timed start)
-    static SCAN: std::cell::RefCell<Vec<u8>> = const { std::cell::RefCell::new(Vec::new()) };
-}
-
-/// `lead_in_from`'s buffer reserved and touched, on the thread that runs the ticks, before
-/// they run
-pub(crate) fn scan_reserve() {
-    SCAN.with_borrow_mut(|b| {
-        b.reserve_exact(SCAN_BYTES);
-        b.resize(SCAN_BYTES, 0);
-        b.clear();
-    });
-}
-
-fn lead_in_from(out: &BeOut, first: u64, want: u64, lo: u64, iec: bool, codec: u32) -> u64 {
-    let target = first.saturating_sub(want);
-    if !iec {
-        return target.max(lo).min(first);
-    }
-    let be = unsafe { &*out.be };
-    let w = be.ub_w.load(Ordering::Acquire);
-    let oldest = w.saturating_sub(crate::shm::UB as u64);
-    let truehd = codec == crate::shm::codec::TRUEHD;
-    // the unit starts on the stack (UB of them at most), no Vec on the tick
-    let mut all = [0u64; crate::shm::UB];
-    let mut n = 0;
-    for k in oldest..w {
-        let u = rd!(be, ub[(k % crate::shm::UB as u64) as usize]);
-        if u >= lo && u < first {
-            all[n] = u;
-            n += 1;
-        }
-    }
-    let units = &mut all[..n];
-    units.sort_unstable();
-    let mut m = 0;
-    for i in 0..units.len() {
-        if i == 0 || units[i] != units[m - 1] {
-            units[m] = units[i];
-            m += 1;
-        }
-    }
-    let units = &units[..m];
-    // nearest the target first: the last at or before it, else the first after
-    let before = units.iter().rev().copied().filter(|&u| u <= target);
-    let after = units.iter().copied().filter(|&u| u > target);
-    SCAN.with_borrow_mut(|buf| {
-        for u in before.chain(after) {
-            if !truehd || out.major_sync_at(u, buf) {
-                return u;
-            }
-        }
-        first
-    })
-}
-
 // ---- fault injection (tests) ----------------------------------------------------
 
 /// YSE_CORE_FAULT, off-box reproductions of two failures (tests/takeover.rs):
@@ -588,7 +642,7 @@ fn fault_die_in_commit() {
     static AT: std::sync::OnceLock<(u64, u64, bool)> = std::sync::OnceLock::new();
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (at, ms, die) = *AT.get_or_init(|| {
-        let v = std::env::var("YSE_CORE_FAULT").unwrap_or_default();
+        let v = core_fault().unwrap_or("");
         if let Some(n) = v.strip_prefix("die-in-commit:") {
             return (n.parse().unwrap_or(0), 0, true);
         }
@@ -605,15 +659,34 @@ fn fault_die_in_commit() {
     }
 }
 
+/// YSE_CORE_FAULT=drop-after-close (tests): a stream's DROP latch (its PCM's drop, as its close
+/// drops) held while its backend is open, applied once the holder has closed it. The order the
+/// rig and the box met by chance (12-05, 12-06: a renderer's output closed with no player
+/// session, its DROP applied in the tick that saw its slot let go, the backend's CLOSE posted in
+/// that tick and taken by the holder before its service): the cut asked of a backend the holder
+/// has closed, every time
+fn fault_drop_after_close() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| core_fault() == Some("drop-after-close"))
+}
+
+/// YSE_CORE_FAULT=late-restart:MS (tests): the core's tick that releases a pause hold (the player's
+/// clock restart seen, or a timed un-pause answered) runs MS late from there (preempted after it
+/// read the clock), as the rig's under load 12-07: a tick 4.157 ms late at a restart, the release
+/// taking effect 4.56 ms later than asked
+pub(crate) fn fault_late_restart_ns() -> u64 {
+    static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *NS.get_or_init(|| {
+        core_fault().and_then(|v| v.strip_prefix("late-restart:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
+    })
+}
+
 /// YSE_CORE_SWITCH=claim,ack,data (tests): a route change posted at a
 /// defined point of each stream's life, once: in the tick its pump starts
 /// (before its generation is acknowledged), the tick its generation is
 /// acknowledged, the first tick its pump took client frames
 fn test_switch_at(point: &str) -> bool {
-    static AT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    AT.get_or_init(|| std::env::var("YSE_CORE_SWITCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default())
-        .iter()
-        .any(|x| x == point)
+    HOOKS.get().is_some_and(|h| h.1.iter().any(|x| x == point))
 }
 
 fn test_switch_at_claim() -> bool {
@@ -673,10 +746,10 @@ struct Ctx {
     soft: Option<Soft>,
     /// the clock stop the last soft hold was for: one hold per stop
     soft_stop: u64,
-    /// a soft hold that overflowed with the player's content: the pipeline
-    /// keeps the fill it ended at, so the player's pointer goes on at the
-    /// real-time rate, until the next cut (fill, the cut count then)
-    keep_fill: Option<(u64, u64)>,
+    /// a paced hold (soft, pause, stood) that overflowed with the player's content: the
+    /// pipeline keeps the fill it ended at, so the player's pointer goes on at the real-time
+    /// rate, until the next cut
+    keep_fill: crate::pump::KeepFill,
     /// the engine's history (the timed start's lead-in): core frames from
     /// here on are this stream's content since its last cut
     hist_from: u64,
@@ -699,6 +772,21 @@ struct Ctx {
     shadow: Option<mbb::Shadow>,
     /// the renderer's output came in another format: this stream switches as before
     no_mbb: bool,
+    /// a SET changed the Virtual Sound offset while this stream was on the renderer route:
+    /// it re-lands live (engine/reland.rs) at the first tick it can
+    reland_want: bool,
+    /// `fault_drop_after_close`: when its DROP was first held (0: none)
+    drop_held_ns: u64,
+    /// on a backend: since when nothing was taken of it with its frames waiting (0: taken),
+    /// and whether that was said (`idle_say`)
+    idle_since: u64,
+    idle_said: bool,
+    /// Virtual Sound Off wanted for this stream on the renderer route and not done: since when
+    /// (`off_since`), whether that was said (`engine/vs.rs` `off_refused`)
+    off_since: u64,
+    off_said: bool,
+    /// on the renderer route with HDMI alongside it: the stream's copy on the card (engine/beside.rs)
+    beside: Option<beside::Beside>,
 }
 
 /// --trace-reads: the target, its backend's pad and xrun counts at a stream's last tick
@@ -728,11 +816,8 @@ fn wall_ms() -> String {
 #[derive(Clone, Copy, Debug)]
 struct Soft {
     t_stop: u64,
-    /// the real-time pace counts from here (the hold, or the last cut in it)
-    pace_from: u64,
-    cuts: u64,
-    /// silence dropped at that pace since (the core ring full)
-    dropped: u64,
+    /// the player's frames taken at the real-time pace (the core ring)
+    paced: crate::pump::PacedHold,
 }
 
 impl Ctx {
@@ -777,6 +862,11 @@ pub struct Engine {
     start_req: Option<(u32, u32)>,
     /// the request's display grid (G raw ns, P ns), page proto 3
     start_grid: Option<(i64, i64)>,
+    /// the SPOT request's first-frame offset (page proto 4, ns)
+    start_offset: i64,
+    /// a SPOT request waiting for the renderer's latency, measured again after the core's
+    /// cut (`spot_start`, `spot_wait_tick`)
+    spot_wait: Option<SpotWait>,
     start_answer: Option<crate::shm::StartAnswer>,
     last_page: Option<Sample>,
     trim: Box<dyn Trim>,
@@ -800,6 +890,8 @@ pub struct Engine {
     /// the backend a renderer's output stream was on when it went this tick (its process gone:
     /// `fast_takeover` once the renderer is seen lost)
     dead_out: Option<(usize, u64)>,
+    /// the renderer route's programme has ended (`publish_render_input_ended`)
+    render_ended: bool,
     /// deepenings read with the renderer's messages in a stream's service (`render_out_drops`)
     late_deepens: Vec<(usize, u32, u64)>,
     /// the driver's picture starts (verbose: the δ_drv diagnostic)
@@ -864,17 +956,37 @@ pub struct Engine {
     pub(crate) vs_stop: u64,
     /// its release waiting to take effect
     pub(crate) vs_gate: Option<vshold::VsGate>,
+    /// the release taken effect: where it placed the stop's frame, measured again until it plays
+    pub(crate) vs_place: Option<vshold::VsPlace>,
     /// what is advertised is the renderer's (engine/vscaps.rs)
     advertised_vs: bool,
+    /// what was advertised was for HDMI alongside the renderer (engine/beside.rs)
+    advertised_beside: bool,
+    /// each backend an HDMI copy let go, by the stream (slot, id) whose copy it was
+    /// (engine/beside.rs `beside_leave`): its move to a backend waits for that one to close.
+    /// Set where the copy lets it go, cleared where the backend opens for anything again and
+    /// where it is seen closed
+    beside_let_go: [Option<(usize, u32)>; MAX_BACKENDS],
 }
 
 /// The first line of `delta_file`: its version (a file without it is not read).
 const DELTA_FILE_HEADER: &str = "yse-delta-prev 1";
 
+/// A timed start (SPOT) waiting for the renderer route: its player streams cut by the core at
+/// the request, the renderer started over, the answer once its latency is measured again
+#[derive(Clone, Copy, Debug)]
+struct SpotWait {
+    seq: u32,
+    since: u64,
+    offset: u64,
+    /// the earliest instant of the direct route's streams (0: none)
+    direct_ready: u64,
+    takers: [usize; crate::shm::MAX_STREAMS],
+    n: usize,
+}
+
 impl Engine {
     pub fn attach(cfg: Config) -> io::Result<Engine> {
-        // the timed start's scan buffer, on this thread (the ticks') before they run
-        scan_reserve();
         let sock = loop {
             match connect_seqpacket(&cfg.holder) {
                 Ok(s) => break s,
@@ -899,6 +1011,7 @@ impl Engine {
             return Err(io::Error::new(io::ErrorKind::InvalidData, "session magic/proto"));
         }
         let mut cfg = cfg;
+        cfg.holder_tick_ns = rd!(sess, holder_tick_ns);
         // no PCMs given: the AML card's, as the holder resolved them through
         // the card's alsa configuration (and the SoC family it read)
         if cfg.pcms.hdmi.is_none() && cfg.pcms.surround71.is_none() {
@@ -958,6 +1071,8 @@ impl Engine {
             start_prior: None,
             start_req: None,
             start_grid: None,
+            start_offset: 0,
+            spot_wait: None,
             start_answer: None,
             last_page: None,
             trim,
@@ -969,6 +1084,7 @@ impl Engine {
             render_by_trim: None,
             render_out_away: None,
             dead_out: None,
+            render_ended: false,
             late_deepens: Vec::new(),
             pic: None,
             posted: [None; MAX_BACKENDS],
@@ -1013,9 +1129,12 @@ impl Engine {
             ticks: 0,
             renderer,
             advertised_vs: false,
+            advertised_beside: false,
+            beside_let_go: [None; MAX_BACKENDS],
             vs: None,
             vs_stop: 0,
             vs_gate: None,
+            vs_place: None,
         };
         e.beat();
         let mut e = e;
@@ -1153,7 +1272,7 @@ impl Engine {
     /// intervals. A bitstream moves whole bursts, so it sits between this and
     /// one burst more.
     fn target_frames(cfg: &Config, rate: u32) -> u64 {
-        let ns = cfg.tick_ns + cfg.core_late_ns + HOLDER_TICK_NS + cfg.holder_late_ns;
+        let ns = cfg.tick_ns + cfg.core_late_ns + cfg.holder_tick_ns + cfg.holder_late_ns;
         (ns * rate as u64).div_ceil(1_000_000_000)
     }
 
@@ -1209,6 +1328,14 @@ impl Engine {
             0 => Ok(()),
             e => Err(e),
         })
+    }
+
+    /// Backend `i` given to stream slot `s` (opened, reused, taken over): the one place its
+    /// stream_slot is written, so no record of an HDMI copy's let-go backend outlives the
+    /// backend's next owner (`beside_let_go`)
+    fn set_stream_slot(&mut self, i: usize, s: usize) {
+        wr!(self.be(i), s as u32, stream_slot);
+        self.beside_let_go[i] = None;
     }
 
     /// close backend i when nothing is pending on it, else once it is answered
@@ -1438,8 +1565,10 @@ impl Engine {
         (name_str(&rd!(be, pcm)), rd!(be, format), rd!(be, rate), rd!(be, channels), rd!(be, codec), rd!(be, iec))
     }
 
+    /// the stream backend i carries: its route's, or its HDMI copy's (engine/beside.rs: never a
+    /// held carrier another placement may close or take)
     fn carriers(&self, i: usize) -> Option<usize> {
-        (0..MAX_STREAMS).find(|&s| self.slot(s).used.load(Ordering::Acquire) != 0 && self.slot(s).backend.load(Ordering::Acquire) == i as u32)
+        (0..MAX_STREAMS).find(|&s| self.slot(s).used.load(Ordering::Acquire) != 0 && self.slot(s).backend.load(Ordering::Acquire) == i as u32).or_else(|| self.beside_on(i))
     }
 
     /// write the pad pattern for a backend into the half not in use
@@ -1508,10 +1637,10 @@ impl Engine {
         // the core ring (a start fill past it would never be reached)
         let dma = (period * self.cfg.periods) as u64;
         wr!(be, Self::target_frames(&self.cfg, rate).min(dma) as u32, start_frames);
-        wr!(be, ((HOLDER_TICK_NS + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
+        wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
         wr!(be, class.codec, codec);
         wr!(be, class.iec as u32, iec);
-        wr!(be, s as u32, stream_slot);
+        self.set_stream_slot(i, s);
         wr!(be, prev.map(|p| p as u32).unwrap_or(u32::MAX), prev_backend);
         let fifo = self.cfg.fifo_by_role.iter().find(|(r, _)| *r == class.role).map(|x| x.1).unwrap_or(self.cfg.fifo_frames);
         wr!(be, fifo, fifo_frames_cfg);
@@ -1533,6 +1662,7 @@ impl Engine {
         wr!(be, (YSE_RING_BYTES as usize / fb) as u32, ring_frames);
         seq_write(unsafe { &(*be).cseq }, || {
             wr!(be, 0u64, core_w);
+            wr!(be, 0u64, place_at);
             wr!(be, 0u32, write_closed);
             wr!(be, (!class.iec) as u32, any_boundary);
         });
@@ -1542,6 +1672,37 @@ impl Engine {
             log!("backend {i}: opening {} {} Hz x {} codec {} (after {:?})", class.pcm, rate, class.channels, class.codec, prev);
         }
         Some(i)
+    }
+
+    /// `fault_drop_after_close`: the stream's next latch a DROP held. Up to 50 ms while its slot
+    /// is used (a PCM's close drops, then its socket closes and the holder lets the stream go
+    /// within that: a drop that is no close goes on after it), then, the slot let go, until the
+    /// holder has closed its backend
+    fn drop_held(&mut self, s: usize) -> bool {
+        let used = self.slot(s).used.load(Ordering::Acquire) != 0;
+        let c = &self.streams[&s];
+        let (Some(p), Some(o)) = (c.pump.as_ref(), c.out.as_ref()) else { return false };
+        let inp = c.input();
+        let drop = inp.latch_seq() != p.latch_done && inp.latch(p.latch_done.wrapping_add(1)).kind == latch::DROP;
+        let i = (o.be as usize - self.be(0) as usize) / std::mem::size_of::<Backend>();
+        let open = matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING);
+        let now = now_raw_ns();
+        let c = self.streams.get_mut(&s).unwrap();
+        if !drop {
+            c.drop_held_ns = 0;
+            return false;
+        }
+        if c.drop_held_ns == 0 {
+            c.drop_held_ns = now;
+        }
+        if used {
+            return now - c.drop_held_ns < 50_000_000;
+        }
+        if !open {
+            log!("stream {s}: fault: its DROP applied after backend {i} closed ({:.1} ms held)", (now - c.drop_held_ns) as f64 / 1e6);
+            c.drop_held_ns = 0;
+        }
+        open
     }
 
     /// a backend another one follows (a route change still playing out), when that one carries a stream
@@ -1610,7 +1771,7 @@ impl Engine {
         let pump = Pump::new(fb, class.iec, class.format, class.channels as usize, class.rate, class.codec);
         let i = match reuse {
             Some(i) => {
-                wr!(self.be(i), s as u32, stream_slot);
+                self.set_stream_slot(i, s);
                 wr!(self.be(i), u32::MAX, prev_backend);
                 self.post(i, op::ASSIGN);
                 if self.cfg.verbose {
@@ -1664,7 +1825,7 @@ impl Engine {
         self.page_tried_ns = 0;
         self.streams.insert(
             slot,
-            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: None, hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false },
+            Ctx { slot, id, _map: Some(map), st, ring, evfd, pump: None, out: None, claim_asked: false, landing: Landing::new(Settle::default()), next_switch_ns, cut_seen_ns: 0, last_applied: 0, placing: None, switching: None, retry_ns: 0, start_wait_ns: 0, start_wait_said: false, test_switched: 0, rout: None, role: rd!(st, role), born_ns: now_raw_ns(), stops_at_land: self.clock_stops, soft: None, soft_stop: 0, keep_fill: Default::default(), hist_from: 0, hist_cuts: u64::MAX, start_answer: None, vs_soft: false, fill_wait_ns: 0, trace: ReadTrace::default(), left: false, pre: None, shadow: None, no_mbb: false, reland_want: false, drop_held_ns: 0, idle_since: 0, idle_said: false, off_since: 0, off_said: false, beside: None },
         );
     }
 
@@ -1694,7 +1855,7 @@ impl Engine {
                         if c.soft.take().is_some()
                             && let (Some(p), Some(out)) = (c.pump.as_mut(), c.out.as_mut())
                         {
-                            out.commit(p.c_e, p.generation, p.latch_applied, Some(out.written()));
+                            out.commit(p.c_e, p.generation, p.latch_applied, Some(out.written()), p.hide_shift);
                             post_hold(out.be, false, now_raw_ns(), 0);
                             kick(self.sock.as_raw_fd());
                             log!("stream {} closed soft-held: what was held is cut", c.slot);
@@ -1707,6 +1868,11 @@ impl Engine {
                                 r.send_resume(c.slot as u32, c.id, now_raw_ns(), 0, true);
                             }
                             r.send_gone(c.slot as u32, c.id);
+                        }
+                        // its HDMI copy (engine/beside.rs): the stream ended, it plays out what it
+                        // holds and closes
+                        if let Some(b) = c.beside.take() {
+                            self.beside_gone(c.slot, b);
                         }
                         // a backend opened for it that never started holds no carrier: it goes,
                         // and so does one still opening or being assigned for it
@@ -1803,7 +1969,7 @@ impl Engine {
         let mut o = BeOut::new(self.sess_map.ptr, self.be(i), fb);
         {
             let pump = self.streams[&s].pump.as_ref().unwrap();
-            o.commit(pump.c_e, pump.generation, pump.latch_applied, None);
+            o.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         }
         if self.slot(s).backend.compare_exchange(cur as u32, i as u32, Ordering::AcqRel, Ordering::Acquire).is_err() {
             seq_write(unsafe { &(*old_be).cseq }, || wr!(old_be, 0u32, write_closed));
@@ -1852,6 +2018,9 @@ impl Engine {
         if self.streams[&s].left {
             return self.service_left(s);
         }
+        if fault_drop_after_close() && self.drop_held(s) {
+            return;
+        }
         if self.streams[&s].shadow.is_some() {
             return self.service_shadow(s, now);
         }
@@ -1890,10 +2059,9 @@ impl Engine {
         let kick_fd = self.sock.as_raw_fd();
         // what a release takes to land at the most: a core and a holder tick
         // and the lateness each is allowed (the floor's pipeline target)
-        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let release_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         let start_req = self.start_req.filter(|r| r.1 == crate::shm::start::UNPAUSE);
         let start_blank = self.start_blank(start_req.map_or(0, |r| r.0));
-        let lead_in_ms = self.cfg.lead_in_ms;
         let grid = self.grid();
         let session_end = page.is_some_and(|p| !p.session_active);
         let trace_n = self.cfg.trace_reads;
@@ -1914,13 +2082,7 @@ impl Engine {
             && unsafe { (*stp).ack_gen.load(Ordering::Acquire) } == pump.generation;
         let period = rd!(c.st, period_frames) as u64;
         let mut target = Self::target_frames(&self.cfg, rate);
-        if let Some((f, cuts)) = c.keep_fill {
-            if pump.stats.cuts != cuts {
-                c.keep_fill = None;
-            } else {
-                target = target.max(f);
-            }
-        }
+        target = c.keep_fill.target(target, pump.stats.cuts);
         // the soft hold: the clock stopped while this stream played
         let ps = inp.state();
         if c.soft.is_none()
@@ -1936,7 +2098,7 @@ impl Engine {
             && (ps == state::RUNNING || ps == state::PAUSED)
         {
             c.soft_stop = t_stop;
-            c.soft = Some(Soft { t_stop, pace_from: now, cuts: pump.stats.cuts, dropped: 0 });
+            c.soft = Some(Soft { t_stop, paced: crate::pump::PacedHold::new(now, pump.stats.cuts) });
             post_hold(out.be, true, t_stop, (release_ns * rate as u64).div_ceil(1_000_000_000) as u32);
             kick(kick_fd);
             log!("stream {s}: held at the clock's stop, {:.1} ms after it", now.saturating_sub(t_stop) as f64 / 1e6);
@@ -1946,9 +2108,10 @@ impl Engine {
             c.hist_cuts = pump.stats.cuts;
             c.hist_from = out.written();
         }
-        // the timed start, un-pause: the lead-in (the engine's history before
-        // the first held frame) plays from the release, the held frames after
-        // it; the player's clock is told when to read its stop (at_ns)
+        // the timed start, un-pause: the sound goes on from the first held
+        // frame (the sample the pause stopped at), nothing played again; the
+        // release is placed on the display's grid and the player's clock is
+        // told when to read its stop (at_ns, the release itself)
         if c.soft.is_some()
             && !c.vs_soft
             && let Some((seq, _)) = start_req
@@ -1957,27 +2120,18 @@ impl Engine {
             let be = out.be;
             let acted = unsafe { (*be).hold_done.load(Ordering::Acquire) == (*be).hold_seq.load(Ordering::Acquire) };
             if acted {
-                let first = unsafe { (*be).core_r.load(Ordering::Acquire) };
-                let want = lead_in_ms as u64 * rate as u64 / 1000;
-                // what the core writes until the holder took it back stays clear of it
-                let keep = 2 * (release_ns * rate as u64).div_ceil(1_000_000_000) + period;
-                let lo = c.hist_from.max(out.written().saturating_sub(out.ring_frames.saturating_sub(keep)));
-                let from = lead_in_from(out, first, want, lo, pump.iec, pump.codec);
-                let n = first - from;
                 // the release later by less than a refresh so the clock's stop
-                // lands on the display's grid (the lead-in whole, the hold
-                // longer by that: nothing cut, no gap inside)
-                let lead_ns = (n as u128 * 1_000_000_000 / rate as u128) as u64;
+                // lands on the display's grid (the hold longer by that, under
+                // the carrier: nothing cut, no gap inside the programme)
                 let mut t_p = now + release_ns;
                 if let (Some(g), Some(p)) = grid {
-                    t_p += Self::to_grid(t_p + lead_ns, g, p);
+                    t_p += Self::to_grid(t_p, g, p);
                 }
-                post_hold_replay(be, false, t_p, 0, n);
+                post_hold_replay(be, false, t_p, 0, 0);
                 kick(kick_fd);
                 c.soft = None;
-                let at = t_p + lead_ns;
-                c.start_answer = Some(crate::shm::StartAnswer { leadin: n as u32, at_ns: at as i64, leadin_ms: (n * 1000 / rate as u64) as u32, ..start_blank });
-                log!("stream {s}: timed start {seq}: {:.1} ms of lead-in from the release in {:.1} ms; the clock reads its stop at +{:.1} ms", n as f64 * 1e3 / rate as f64, (t_p - now) as f64 / 1e6, (at - now) as f64 / 1e6);
+                c.start_answer = Some(crate::shm::StartAnswer { leadin: 0, at_ns: t_p as i64, leadin_ms: 0, ..start_blank });
+                log!("stream {s}: timed start {seq}: un-pause, nothing replayed: the first held frame from the release in {:.1} ms, where the clock reads its stop", (t_p - now) as f64 / 1e6);
             }
         }
         if let Some(h) = c.soft {
@@ -1997,7 +2151,7 @@ impl Engine {
             if let Some((why, t)) = release {
                 if session_end {
                     // what was held goes with the session
-                    out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()));
+                    out.commit(pump.c_e, pump.generation, pump.latch_applied, Some(out.written()), pump.hide_shift);
                     pump.stats.cuts += 1;
                 }
                 post_hold(out.be, false, t, 0);
@@ -2005,28 +2159,16 @@ impl Engine {
                 c.soft = None;
                 log!("stream {s}: released, {why} ({:.1} ms after it)", now.saturating_sub(t) as f64 / 1e6);
             } else {
+                // the player's pointer moves at the real-time rate: what the output would have
+                // taken since the hold (or its last cut) goes into the core ring; verified silence
+                // past it is dropped at that pace, the player's content never is (the hold ends)
                 let mut h = h;
-                if pump.stats.cuts != h.cuts {
-                    h.cuts = pump.stats.cuts;
-                    h.pace_from = now;
-                    h.dropped = 0;
-                }
-                // the player's pointer moves at the real-time rate: what the
-                // output would have taken since the hold (or its last cut),
-                // less the silence dropped at that pace
-                let paced = ((now - h.pace_from) as u128 * rate as u128 / 1_000_000_000) as u64;
-                target += paced.saturating_sub(h.dropped);
-                // the core ring full: a verified silence is dropped at that
-                // pace, the player's content never is (the hold ends instead)
-                let w = inp.wpos();
-                let due = target.saturating_sub(out.fill()).min(w.saturating_sub(pump.rd));
-                if ps == state::RUNNING && out.room() < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
-                    let n = due as usize;
-                    // through the pump's own buffer, not a Vec per tick (Y6)
-                    if pump.due_is_silence(&inp, n) {
-                        pump.drop_silence(n as u64, out);
-                        h.dropped += n as u64;
-                    } else {
+                match h.paced.step(now, rate, period, target, &mut c.keep_fill, pump, &inp, out) {
+                    crate::pump::Paced::Take(t) => {
+                        target = t;
+                        c.soft = Some(h);
+                    }
+                    crate::pump::Paced::Overflowed(t) => {
                         log!(
                             "stream {s}: SOFT HOLD OVERFLOW: the clock stopped {:.0} ms ago and no pause came; the player's content does not fit the core ring: the hold ends and it plays from the hold point (nothing dropped)",
                             (now - h.t_stop) as f64 / 1e6
@@ -2035,21 +2177,56 @@ impl Engine {
                         kick(kick_fd);
                         c.soft = None;
                         c.vs_soft = false;
-                        c.keep_fill = Some((out.fill(), pump.stats.cuts));
+                        target = t;
                     }
-                }
-                if c.soft.is_some() {
-                    c.soft = Some(h);
+                    // (a soft hold ends at its overflow: never met)
+                    crate::pump::Paced::Over(t) => {
+                        target = t;
+                        c.soft = None;
+                    }
                 }
             }
         }
         // a promise the holder can still cut back to: a holder tick and its
-        // millisecond's margin ahead of the driver point, else the plugin makes
+        // cut margin ahead of the driver point, else the plugin makes
         // a new one from the timeline it reads
-        wr!(stp, ((HOLDER_TICK_NS + 1_000_000) * rate as u64).div_ceil(1_000_000_000) as u32, promise_keep);
+        wr!(stp, crate::shm::promise_frames(self.cfg.holder_tick_ns, rate), promise_keep);
         let before_applied = pump.latch_applied;
         let traced = (trace_n > 0).then(|| (pump.rd, inp.wpos(), out.fill(), out.core_w - unsafe { (*out.be).core_r.load(Ordering::Acquire) }));
+        let rd_before = pump.rd;
         let step = pump.step(&inp, out, target);
+        // A running stream on a backend whose frames wait and of which nothing is taken for a
+        // second, its core ring under the target: its state said once, as the plugin's stall
+        // bound fires a second later (on the box 12-09, with Virtual Sound off, 121 of 129 timed
+        // starts on a backend were followed by nothing taken for 2.2 s, the plugin's EPIPE, and
+        // nothing in this log). (A ring over the target is the stream playing what the core
+        // holds: a soft hold's release plays out what it held first)
+        if pump.rd != rd_before || inp.wpos() <= pump.rd || inp.state() != state::RUNNING || out.fill() >= target {
+            (c.idle_since, c.idle_said) = (0, false);
+        } else if c.idle_since == 0 {
+            c.idle_since = now;
+        } else if !c.idle_said && now - c.idle_since > IDLE_SAY_NS {
+            c.idle_said = true;
+            let be = unsafe { &*out.be };
+            log!(
+                "DEFECT stream {s}: nothing taken for {:.0} ms on backend {be_idx}, {} frames waiting: latches {}/{} (applied {}), a fill pending {:?}, soft-held {}{}, a start answer {}, its carrier running {} (backend state {}, ack_gen {} of {}), the core ring {} of the target {target} (room {})",
+                (now - c.idle_since) as f64 / 1e6,
+                inp.wpos() - pump.rd,
+                pump.latch_done,
+                inp.latch_seq(),
+                pump.latch_applied,
+                pump.pending_fill.map(|(d, l)| (d, l.kind, l.wpos)),
+                c.soft.is_some(),
+                if c.vs_soft { " (Virtual Sound's)" } else { "" },
+                c.start_answer.is_some(),
+                inp.carrier_running,
+                be.hstate.load(Ordering::Acquire),
+                unsafe { (*stp).ack_gen.load(Ordering::Acquire) },
+                pump.generation,
+                out.fill(),
+                out.room()
+            );
+        }
         if let Some((rd0, w0, fill0, ring0)) = traced {
             let t = now_raw_ns();
             let took = pump.rd - rd0;
@@ -2075,7 +2252,7 @@ impl Engine {
                 if target != c.trace.target {
                     let why = if c.soft.is_some() {
                         "the soft hold's real-time pace"
-                    } else if c.keep_fill.is_some() {
+                    } else if c.keep_fill.is_kept() {
                         "the fill a soft hold's overflow kept"
                     } else {
                         "a core tick's lateness"
@@ -2110,21 +2287,24 @@ impl Engine {
         // the safety net: a landing's second half that waits for its cut
         // longer than any cut takes is a defect (said as one); it finishes on
         // the floor alone, so the player's prepare is acknowledged and nothing
-        // waits for ever behind it
+        // waits for ever behind it. Said with the cuts asked of its backend last
+        // (`cutlog`: when each was asked, its cut_from against what was written,
+        // the holder's state then): which one the holder did not do, and when
         if pump.pending_fill.is_some() {
             if c.fill_wait_ns == 0 {
                 c.fill_wait_ns = now;
             } else if now - c.fill_wait_ns > FILL_WAIT_DEFECT_NS {
                 let be = out.be;
                 log!(
-                    "DEFECT stream {s}: a landing waited {:.0} ms for its cut (cut_seq {} done {}, backend state {}, cut seen {}): finished on the floor alone",
+                    "DEFECT stream {s}: a landing waited {:.0} ms for its cut (cut_seq {} done {}, backend state {}, cut seen {}): finished on the floor alone; the cuts asked of its backend last: {}",
                     (now - c.fill_wait_ns) as f64 / 1e6,
                     rd!(be, cut_seq),
                     unsafe { (*be).cut_done.load(Ordering::Acquire) },
                     unsafe { (*be).hstate.load(Ordering::Acquire) },
-                    c.cut_seen_ns != 0
+                    c.cut_seen_ns != 0,
+                    crate::cutlog::said(be as *const u8, now_raw_ns())
                 );
-                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
                 pump.finish_fill(((FLOOR_MARGIN_NS + target_ns) * rate as u64).div_ceil(1_000_000_000), out);
                 c.cut_seen_ns = 0;
                 c.fill_wait_ns = 0;
@@ -2149,7 +2329,7 @@ impl Engine {
                 // holder tick and their lateness, and the promise told at this
                 // fill must still be ahead of the driver point then, by the
                 // holder's cut margin (the carrier holds the same)
-                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+                let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
                 let ns = FLOOR_MARGIN_NS + if tl.running { target_ns } else { 0 };
                 let need = (ns as f64 * rate as f64 / 1e9 - ahead).ceil().max(0.0) as u64;
                 pump.finish_fill(need, out);
@@ -2176,7 +2356,8 @@ impl Engine {
         if pump.latch_applied != c.last_applied {
             c.last_applied = pump.latch_applied;
             let l = inp.latch(pump.latch_applied);
-            if l.kind != latch::DROP {
+            // (a SPOT is the timed start's carrier ahead of the first frame: no landing)
+            if l.kind != latch::DROP && l.kind != latch::SPOT {
                 // a generation without a flush in the same display mode is
                 // Kodi's pause, resume or trick play: the picture's δ after it
                 // is that speed change's (on the box +20.7 ms after a resume,
@@ -2261,6 +2442,26 @@ impl Engine {
         }
     }
 
+    /// What each stream the core takes is waited on for, on purpose (`Stream::core_waits`,
+    /// yse_shm.h): the player's plugin bounds a stream nothing reads only while it is 0.
+    /// Written every tick from the state the streams' service left, so a wait that ends
+    /// is 0 at the same tick
+    fn publish_waits(&self) {
+        for c in self.streams.values() {
+            let mut w = 0;
+            // the renderer route held until the renderer's latency is measured: no content
+            // taken meanwhile (`service_render`), for as long as the renderer takes to say
+            // when it plays (on the box 3.0 s at a Virtual Sound On)
+            if c.rout.as_ref().is_some_and(|r| r.hold.is_some()) {
+                w |= crate::shm::wait::RENDER_LATENCY;
+            }
+            let st = unsafe { &*c.st };
+            if st.core_waits.load(Ordering::Relaxed) != w {
+                st.core_waits.store(w, Ordering::Release);
+            }
+        }
+    }
+
     /// the holder handed the stream over: continue where it is
     fn start_pump(&mut self, s: usize) {
         let be_i = self.slot(s).backend.load(Ordering::Acquire) as usize;
@@ -2275,7 +2476,7 @@ impl Engine {
         // where the holder left the stream, consistent, or not yet: the pump
         // starts at the next tick (defaults would put the live generation's
         // latches behind it and tell c_e 0)
-        let Some((c_e, generation, applied)) = seq_read(unsafe { &(*be).cseq }, || (rd!(be, c_e), rd!(be, c_gen), rd!(be, latch_applied)))
+        let Some((c_e, generation, applied, shift)) = seq_read(unsafe { &(*be).cseq }, || (rd!(be, c_e), rd!(be, c_gen), rd!(be, latch_applied), rd!(be, hide_shift)))
         else {
             let now = now_raw_ns();
             if c.start_wait_ns == 0 {
@@ -2294,6 +2495,9 @@ impl Engine {
         p.generation = generation;
         p.latch_done = unsafe { (*c.st).latch_done.load(Ordering::Acquire) };
         p.latch_applied = applied;
+        // the live re-lands' shift in force where the holder left it (a core restarted
+        // mid-stream): the told delay goes on counting it until the next landing
+        p.hide_shift = shift;
         let mut out = BeOut::new(self.sess_map.ptr, be, fb);
         // insertions the holder left pending (it does not land): before the first audible sample
         let inp = c.input();
@@ -2306,8 +2510,8 @@ impl Engine {
         let resuming = p.rd > 0 && matches!(inp.state(), state::RUNNING | state::DRAINING);
         // the outstanding insertions, and the floor for a fresh stream, go in
         // through the same second half as a GEN latch, before the first sample
-        out.commit(p.c_e, p.generation, p.latch_applied, None);
-        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum }));
+        out.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
+        p.pending_fill = Some((p.latch_done, Latch { kind: latch::GEN, generation: p.generation, wpos: p.rd, hide: 0, insert: sum, ..Default::default() }));
         if sum != 0 {
             c.stops_at_land = self.clock_stops;
             c.landing.landed_learning(&self.delta, self.last_page.map(|p| p.display_mode).unwrap_or(Landing::MODE_UNKNOWN), !self.route_switched);
@@ -2340,7 +2544,23 @@ impl Engine {
             let rate = rd!(be, rate);
             let dma = rd!(be, buffer_frames) as u64;
             wr!(be, Self::target_frames(&self.cfg, rate).min(dma) as u32, start_frames);
-            wr!(be, ((HOLDER_TICK_NS + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
+            wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
+        }
+    }
+
+    /// The player's session open and its clock standing (`yse_render.stood`), on every render
+    /// ring, from the page as it is now: a ring the player opens while paused has nothing
+    /// written, as a sink kept open after a stop does, and only this tells the renderer which
+    /// (the box 12-10, soak14: 13 rings opened inside Kodi's pauses handed the output to the
+    /// TV's input). The page itself, not the clock's stop the core tracks (`clock_track`, which
+    /// needs the clock to have run in the session): opened paused and not started yet, the
+    /// player's stream waits for its clock all the same
+    fn publish_stood(&self) {
+        let stood = self.last_page.is_some_and(|p| p.session_active && p.picture.clock_speed == 0.0);
+        for c in self.streams.values() {
+            if let Some(ro) = c.rout.as_ref() {
+                ro.set_stood(stood);
+            }
         }
     }
 
@@ -2354,7 +2574,7 @@ impl Engine {
         let rate = rd!(be, rate).max(1) as f64;
         let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
         let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
-        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         let floor_us = (fifo * 1e6 / rate + target_ns as f64 / 1e3).ceil() as u32;
         for c in self.streams.values() {
             if let Some(ro) = c.rout.as_ref() {
@@ -2435,6 +2655,45 @@ impl Engine {
     }
 
     /// a held carrier ends with the player session (page), never on a timer
+    /// The renderer route's programme has ended: a player stream on it drained (draining, all
+    /// its frames taken, released to the renderer and read by it), and none plays since. It
+    /// stays ended through the drained stream's stop, prepare (nothing written) and close, and
+    /// with no stream on the route; a stream on it running, paused, or prepared with frames
+    /// written (a new programme) is not the end, nor a seek's drop and prepare from playing (it
+    /// was not ended then). The holder then says the renderer's output running
+    /// dry as the programme's end, not as a defect: the rig (12-06), the vs_pause deepen tests'
+    /// stand-in, which writes what it reads, read the player's last frame (168000 of 168000),
+    /// every frame of it played, and its output ran dry after the last one, a DEFECT in every run
+    fn publish_render_input_ended(&mut self) {
+        for c in self.streams.values().filter(|c| c.rout.is_some()) {
+            let inp = c.input();
+            match inp.state() {
+                state::DRAINING => {
+                    let (Some(p), Some(ro)) = (c.pump.as_ref(), c.rout.as_ref()) else {
+                        self.render_ended = false;
+                        break;
+                    };
+                    let drained = p.rd == inp.wpos() && ro.released() == ro.core_w && ro.read_pos() >= ro.released();
+                    // one still draining holds the programme open
+                    self.render_ended = drained;
+                    if !drained {
+                        break;
+                    }
+                }
+                // stopped, closed, or prepared again with nothing written (the drained
+                // player's prepare after its drain, the rig 12-06 under load: the next dry run
+                // said as a DEFECT): no programme since
+                state::SETUP | state::CLOSED => {}
+                state::PREPARED if inp.wpos() == 0 => {}
+                _ => {
+                    self.render_ended = false;
+                    break;
+                }
+            }
+        }
+        unsafe { (*self.sess).render_input_ended.store(self.render_ended as u32, Ordering::Release) };
+    }
+
     fn carriers_housekeeping(&mut self) {
         let Some(p) = self.last_page else { return };
         if p.session_active {
@@ -2450,12 +2709,13 @@ impl Engine {
             if (self.cfg.core_late_ns, self.cfg.holder_late_ns) != (self.late_allowed0, self.holder_late0) {
                 log!(
                     "the player session ended: the lead back to its configured {:.3} ms (was {:.3})",
-                    (self.cfg.tick_ns + self.late_allowed0 + HOLDER_TICK_NS + self.holder_late0) as f64 / 1e6,
-                    (self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns) as f64 / 1e6
+                    (self.cfg.tick_ns + self.late_allowed0 + self.cfg.holder_tick_ns + self.holder_late0) as f64 / 1e6,
+                    (self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as f64 / 1e6
                 );
                 (self.cfg.core_late_ns, self.cfg.holder_late_ns) = (self.late_allowed0, self.holder_late0);
                 self.relead();
             }
+            unsafe { (*self.sess).core_late_play_ns.store(0, Ordering::Relaxed) };
             unsafe { (*self.sess).late_play_reset.fetch_add(1, Ordering::Release) };
         }
         for i in 0..MAX_BACKENDS {
@@ -2492,7 +2752,7 @@ impl Engine {
                     }
                 }
             }
-            if let Some((seq, _, _, _)) = p.start()
+            if let Some((seq, _, _, _, _)) = p.start()
                 && !self.start_primed
             {
                 // a fresh core (a restart) sees the player's last request: one
@@ -2504,13 +2764,14 @@ impl Engine {
                     log!("timed start {seq}: answered before this core started: not taken again");
                 }
             }
-            if let Some((seq, kind, _frame, grid)) = p.start()
+            if let Some((seq, kind, _frame, grid, offset)) = p.start()
                 && seq != 0
                 && seq != self.start_seen
             {
                 self.start_seen = seq;
                 self.start_req = Some((seq, kind));
                 self.start_grid = grid;
+                self.start_offset = offset;
             }
         }
         self.clock_track();
@@ -2597,9 +2858,240 @@ impl Engine {
         crate::shm::StartAnswer { magic: crate::shm::START_MAGIC, proto: crate::shm::START_PROTO, seq, leadin_cfg_ms: self.cfg.lead_in_ms, ..Default::default() }
     }
 
+    /// The timed start of a stream (SPOT: a film's start, a seek, a saved spot): the player
+    /// asks with its clock stopped, before it writes the new content; the engine answers the
+    /// instant its clock is to read its start value (at_ns), on the display's grid when the
+    /// player gives one, and tells each player stream to play its next content start (its
+    /// generation's first write, or the first after the page's flush mark) at at_ns plus the
+    /// request's offset (yse_stream spot_*): the plugin puts the carrier ahead of it up to
+    /// there (a SPOT latch), so nothing of the programme moves and the player fills nothing.
+    /// The earliest such instant: where a frame written now goes (the stream's timeline: e
+    /// less the driver point, the latches not yet in it, the next cut's H) and the player's
+    /// path to its first write (`spot_margin_ns`). No player stream open: no answer, the
+    /// player starts as it would
+    fn spot_start(&mut self, seq: u32, now: u64) {
+        // a request before the last one was answered replaces it
+        if let Some(w) = self.spot_wait.take() {
+            log!("timed start {}: replaced by {seq} before it was answered", w.seq);
+        }
+        // (the first frame before the clock's start is not one the player can be asked for: its
+        // clock reads the start value at at_ns, before which it shows nothing; played from the
+        // clock's start, and said)
+        if self.start_offset < 0 {
+            log!("timed start {seq}: its offset {:.3} ms is before the clock's start: the first frame at the clock's start", self.start_offset as f64 / 1e6);
+        }
+        let offset = self.start_offset.max(0) as u64;
+        let mut ready = 0u64;
+        let mut takers = [0usize; crate::shm::MAX_STREAMS];
+        let mut n = 0;
+        let mut on_renderer = 0;
+        let mut kept = 0;
+        for (&s, c) in self.streams.iter_mut() {
+            if c.role != role::PLAYER || n == takers.len() {
+                continue;
+            }
+            let st = unsafe { &*c.st };
+            let ps = st.state.load(Ordering::Acquire);
+            if !matches!(ps, state::PREPARED | state::RUNNING | state::PAUSED) {
+                continue;
+            }
+            takers[n] = s;
+            n += 1;
+            // On the renderer route the renderer plays from where its latency puts it, known
+            // only once it reads again after a cut: the core cuts the stream now (what it
+            // held goes, the renderer starts over) and answers once that latency is measured
+            // (`spot_wait_tick`); the player's own cut before its first frame then cuts
+            // nothing more (`Pump::precut`)
+            if Self::spot_precut(s, c) {
+                on_renderer += 1;
+                kept += c.rout.as_ref().is_some_and(|r| r.kept_cut) as usize;
+                continue;
+            }
+            // where a frame written now goes: the timeline (e less the driver point), the
+            // latches not yet in it, and the H the next cut lands (the player's sink may
+            // start its content with one: its prepare after the stream ran dry, or the
+            // page's flush mark)
+            let mut ahead = 0.0;
+            let mut npf = 1e9 / rd!(c.st, rate).max(1) as f64;
+            if let Some(tl) = crate::timeline::Snapshot::read(st) {
+                let inp = c.input();
+                let mut pending = 0i64;
+                let mut q = tl.latch_applied.wrapping_add(1);
+                while (inp.latch_seq().wrapping_sub(q) as i32) >= 0 {
+                    pending += inp.latch(q).insert;
+                    q = q.wrapping_add(1);
+                }
+                ahead = (tl.e as f64 - tl.x_at(now)).max(0.0) + pending.max(0) as f64;
+                npf = tl.ns_per_frame;
+            }
+            ahead += st.hide_next.load(Ordering::Acquire).max(0) as f64;
+            ready = ready.max(now + (ahead * npf) as u64 + self.cfg.spot_margin_ns);
+        }
+        if n == 0 {
+            log!("timed start {seq}: a start with no player stream open on the engine: no answer, the player starts as it would");
+            return;
+        }
+        let w = SpotWait { seq, since: now, offset, direct_ready: ready, takers, n };
+        if on_renderer > 0 && kept == on_renderer {
+            log!("timed start {seq}: a start on the renderer route: cut there, the renderer keeping its latency: answered once the cut's hold is in place");
+            self.spot_wait = Some(w);
+            return;
+        }
+        if on_renderer > 0 {
+            log!("timed start {seq}: a start on the renderer route: cut there, answered once the renderer's latency is measured again");
+            self.spot_wait = Some(w);
+            return;
+        }
+        self.spot_answer(w, ready, now);
+    }
+
+    /// The core's cut of a player stream on the renderer route for a timed start: as the
+    /// player's FLUSH at its client frame now, what it had written and not released goes,
+    /// the renderer starts over and lands the H in force; the hold that follows the cut is
+    /// the timed start's (`Hold::spot`). False for a stream not on the renderer route
+    fn spot_precut(s: usize, c: &mut Ctx) -> bool {
+        let inp = c.input();
+        let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut()) else { return false };
+        if ro.orphan {
+            return false;
+        }
+        if !pump.precut {
+            let w = inp.wpos();
+            let h = inp.latch(pump.latch_applied).hide;
+            pump.skip_to = None;
+            if w > pump.rd {
+                pump.apply_insert(-((w - pump.rd) as i64), ro);
+            }
+            pump.rd = pump.rd.max(w);
+            pump.c_e = pump.rd;
+            pump.hide_shift = 0;
+            crate::pump::Output::commit(ro, pump.c_e, pump.generation, pump.latch_applied, Some(crate::pump::Output::written(ro)), 0);
+            pump.stats.cuts += 1;
+            pump.pending_fill = Some((pump.latch_done, Latch { kind: latch::FLUSH, generation: pump.generation, wpos: pump.rd, hide: h, insert: h, ..Default::default() }));
+            pump.precut = true;
+            // a seek's hold still waiting for its content (a renderer keeping its latency: fed
+            // silence while Kodi caches) gives way to the timed start's own, made after this cut
+            if ro.hold.is_some_and(|h| !h.spot) {
+                ro.hold = None;
+            }
+            if ro.kept_cut {
+                log!("stream {s}: the timed start's cut at client frame {}: the renderer keeps its latency", pump.rd);
+            } else {
+                log!("stream {s}: the timed start's cut at client frame {}: the renderer starts over", pump.rd);
+            }
+        }
+        pump.spot_answered = false;
+        true
+    }
+
+    /// A SPOT waiting for the renderer route: answered once every renderer-route player
+    /// stream's hold has the renderer's latency measured again; given up (no answer, the
+    /// player starts as it would) past the player's wait for an answer
+    fn spot_wait_tick(&mut self, now: u64) {
+        let Some(w) = self.spot_wait else { return };
+        let mut ready = w.direct_ready;
+        let mut measured = true;
+        for &s in &w.takers[..w.n] {
+            let Some(c) = self.streams.get(&s) else { continue };
+            let (Some(pump), Some(ro)) = (c.pump.as_ref(), c.rout.as_ref()) else { continue };
+            if !pump.precut {
+                continue;
+            }
+            match (ro.hold, ro.landing_off().filter(|_| !ro.cut_blocks())) {
+                // the next frame written to the ring is heard at off + k npf
+                (Some(h), Some(off)) if h.spot => {
+                    let heard = (off + ro.core_w as f64 * ro.npf).max(now as f64) as u64;
+                    ready = ready.max(heard + self.cfg.spot_margin_ns);
+                }
+                _ => measured = false,
+            }
+        }
+        let wait_ns = self.cfg.lead_in_ms as u64 * 1_000_000;
+        if !measured {
+            if now.saturating_sub(w.since) + self.cfg.spot_margin_ns > wait_ns {
+                log!(
+                    "DEFECT timed start {}: the renderer's latency not measured again within {:.0} ms of the request: no answer, the player starts as it would",
+                    w.seq,
+                    now.saturating_sub(w.since) as f64 / 1e6
+                );
+                // (its cut's hold made or not yet: one made after this from the cut it asked is no
+                // timed start's either, never waiting for an answer that does not come: on the box
+                // 12-09 01:07 a hold made 1.5 s later as one held Kodi's write 22 s)
+                for &s in &w.takers[..w.n] {
+                    if let Some(c) = self.streams.get_mut(&s)
+                        && let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut())
+                    {
+                        pump.precut = false;
+                        if let Some(h) = ro.hold.as_mut() {
+                            h.spot = false;
+                        }
+                    }
+                }
+                self.spot_wait = None;
+            }
+            return;
+        }
+        self.spot_wait = None;
+        self.spot_answer(w, ready, now);
+    }
+
+    /// The SPOT's answer: the clock's start instant no earlier than every stream's `ready`,
+    /// on the player's grid; every taker told its next content start plays at it plus the
+    /// offset (the renderer route's hold put on it)
+    fn spot_answer(&mut self, w: SpotWait, ready: u64, now: u64) {
+        let (seq, offset) = (w.seq, w.offset);
+        // the clock's start instant: the first frame `offset` after it, on the player's grid
+        let earliest = ready.saturating_sub(offset).max(now);
+        let at = match self.start_grid {
+            Some((g, p)) => earliest + Self::to_grid(earliest, g.max(0) as u64, p as f64),
+            None => earliest,
+        };
+        let first = at + offset;
+        for &s in &w.takers[..w.n] {
+            let Some(c) = self.streams.get_mut(&s) else { continue };
+            let st = c.st;
+            let inp = c.input();
+            if let (Some(pump), Some(ro)) = (c.pump.as_mut(), c.rout.as_mut())
+                && pump.precut
+                && let Some(h) = ro.hold.as_mut()
+            {
+                // told as heard: the H hidden (the plugin's told delay is H less than heard)
+                let hide = inp.latch(pump.latch_applied).hide.max(0) as f64;
+                h.t0 = (first as f64 + hide * ro.npf) as u64;
+                h.c_sw = pump.c_e;
+                h.applied = pump.latch_applied;
+                pump.spot_answered = true;
+            }
+            // (a seqlock, as the cut records: 0 while the fields change, the request's seq once
+            // they are whole; the plugin reads the seq again after them, `spot_armed`)
+            unsafe {
+                (*st).spot_seq.store(0, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
+                std::ptr::write_volatile(&mut (*st).spot_pub_ns, now);
+                std::ptr::write_volatile(&mut (*st).spot_at_ns, first as i64);
+                (*st).spot_seq.store(seq, Ordering::Release);
+            }
+        }
+        let a = crate::shm::StartAnswer { at_ns: at as i64, ..self.start_blank(seq) };
+        self.start_write(&a);
+        log!(
+            "timed start {seq}: a start: the clock's start in {:.2} ms{}, the first frame {:.2} ms after it, for {} stream(s) (where a frame goes now, and {:.1} ms for the player's first write; asked {:.1} ms ago)",
+            (at - now) as f64 / 1e6,
+            std::fmt::from_fn(|f| match self.start_grid {
+                Some((_, p)) => write!(f, " (on the display's grid, refresh {:.3} ms)", p as f64 / 1e6),
+                None => Ok(()),
+            }),
+            offset as f64 / 1e6,
+            w.n,
+            self.cfg.spot_margin_ns as f64 / 1e6,
+            now.saturating_sub(w.since) as f64 / 1e6
+        );
+    }
+
     /// after the streams' service: a request no held stream took is answered
     /// with no lead-in, its anchor now (the player un-pauses as it would)
     fn start_finish(&mut self, now: u64) {
+        self.spot_wait_tick(now);
         let taken = self.streams.values_mut().find_map(|c| c.start_answer.take());
         if let Some(a) = taken.or(self.start_answer.take()) {
             self.start_write(&a);
@@ -2616,6 +3108,8 @@ impl Engine {
                     ),
                     _ => log!("timed start {seq}: un-pause with no stream held: no lead-in, now (no display grid known)"),
                 }
+            } else if kind == crate::shm::start::SPOT {
+                self.spot_start(seq, now);
             } else {
                 log!("timed start {seq}: kind {kind} not taken: no answer, the player starts as it would");
             }
@@ -2710,6 +3204,9 @@ impl Engine {
         let by = if self.render_by_trim == Some(true) && self.trim.active() {
             let (rate, drift) = self.trim.state();
             format!("the clock trim: its output's clock {:+.1} ppm, the kernel at {:+.1} ppm", -drift * 1e6, rate * 1e6)
+        } else if c.beside.as_ref().is_some_and(|b| b.asks_rate()) {
+            let (applied, drift) = ro.speed.state();
+            format!("the renderer's rate, the HDMI copy's to ask: its output's clock {:+.1} ppm, applied {:+.1} ppm", -drift * 1e6, applied * 1e6)
         } else {
             let (applied, drift) = ro.speed.state();
             format!("the renderer's rate: its output's clock {:+.1} ppm, asked {:+.1} ppm, applied {:+.1} ppm", -drift * 1e6, ro.speed.ask * 1e6, applied * 1e6)
@@ -2735,8 +3232,8 @@ impl Engine {
                 defects += &format!("; backend {i}: ran dry {de} time(s), {df} frames, {cf} frames carried for a gone core");
             }
         }
-        let lead_ms = (self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns) as f64 / 1e6;
-        let base_ms = (self.cfg.tick_ns + self.late_allowed0 + HOLDER_TICK_NS + self.holder_late0) as f64 / 1e6;
+        let lead_ms = (self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as f64 / 1e6;
+        let base_ms = (self.cfg.tick_ns + self.late_allowed0 + self.cfg.holder_tick_ns + self.holder_late0) as f64 / 1e6;
         log!("lead {lead_ms:.3} ms ({:+.3} ms over the configured {base_ms:.3}); {}{}", lead_ms - base_ms, lines.join("; "), if defects.is_empty() { "; no defects".to_string() } else { defects.clone() });
         if let Some(dir) = self.cfg.renderer_file.as_ref().and_then(|f| f.parent()) {
             let body = format!(
@@ -2850,12 +3347,17 @@ impl Engine {
             // the lead is sized from what happens while a stream plays (a player's or the
             // renderer's, running): never a tick at the boot or with nothing playing
             let playing = self.streams.values().any(|c| c.input().state() == state::RUNNING);
+            // and a pause hold's release (the holder's hold_margin): its worst while playing
+            // SAFETY: as above
+            if playing && late > unsafe { (*self.sess).core_late_play_ns.load(Ordering::Relaxed) } {
+                unsafe { (*self.sess).core_late_play_ns.store(late, Ordering::Relaxed) };
+            }
             if late > self.cfg.core_late_ns && playing {
                 log!(
                     "a tick {:.3} ms late (the slowest tick's own work so far {:.3} ms): the pipeline target now allows for it, {:.3} ms",
                     late as f64 / 1e6,
                     self.tick_run_max_ns as f64 / 1e6,
-                    (self.cfg.tick_ns + late + HOLDER_TICK_NS + self.cfg.holder_late_ns) as f64 / 1e6
+                    (self.cfg.tick_ns + late + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as f64 / 1e6
                 );
                 self.cfg.core_late_ns = late;
                 self.relead();
@@ -2867,7 +3369,7 @@ impl Engine {
                 log!(
                     "the holder ticked {:.3} ms late: the pipeline target now allows for it, {:.3} ms",
                     holder_late as f64 / 1e6,
-                    (self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + holder_late) as f64 / 1e6
+                    (self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + holder_late) as f64 / 1e6
                 );
                 self.cfg.holder_late_ns = holder_late;
                 self.relead();
@@ -2894,7 +3396,7 @@ impl Engine {
                 self.vs_deepen(s, id, frames);
             }
             // Virtual Sound On or Off: what the device advertises follows
-            if self.advertised_vs != self.renders() {
+            if self.advertised_vs != self.renders() || self.advertised_beside != self.beside() {
                 self.advertise();
             }
             self.read_page(now);
@@ -2910,7 +3412,9 @@ impl Engine {
             for &s in &slots[..n] {
                 self.service(s, now);
             }
+            self.publish_waits();
             self.vs_deepen_tick();
+            self.publish_render_input_ended();
             self.start_finish(now);
             self.delta_save();
             self.reap_answers();
@@ -2918,6 +3422,7 @@ impl Engine {
             self.report(now);
             self.reprobe_maps(now);
             self.publish_floor();
+            self.publish_stood();
             let ran = now_mono_ns().saturating_sub(woke);
             unsafe { (*self.sess).core_run.add(ran) };
             self.tick_run_max_ns = self.tick_run_max_ns.max(ran);
@@ -2953,8 +3458,7 @@ impl Pump {
             self.write_silence(n as usize, out);
             self.stats.inserted_frames += n as u64;
         } else {
-            self.skip_to = Some(self.rd + (-n) as u64);
-            self.c_e = self.rd + (-n) as u64;
+            self.drop_more((-n) as u64);
         }
     }
 }
@@ -2984,7 +3488,7 @@ mod tests {
         let mut be: Box<Backend> = Box::new(unsafe { std::mem::zeroed() });
         be.hw_total.store(1000, Ordering::Relaxed);
         be.hw_core_end.store(1500, Ordering::Relaxed);
-        let out = BeOut { be: &mut *be, ring: std::ptr::null_mut(), ring_frames: 4096, fb: 4, core_w: 0, rate: 48000, hw_last: std::cell::Cell::new((0, 0)) };
+        let out = BeOut { be: &mut *be, ring: std::ptr::null_mut(), ring_frames: 4096, fb: 4, core_w: 0, rate: 48000, hw_last: std::cell::Cell::new((0, 0)), perm: None };
         assert_eq!(out.fill(), 500); // ns 0: stopped, the pointer as read
         be.hw_seq.store(7, Ordering::Relaxed);
         be.hw_total.store(1400, Ordering::Relaxed);
@@ -2995,7 +3499,9 @@ mod tests {
 }
 
 // the renderer route (Virtual Sound): after the macros above, which it uses
+mod beside;
 mod mbb;
+mod reland;
 mod vs;
 mod vscaps;
 pub(crate) mod vshold;

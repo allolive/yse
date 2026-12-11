@@ -21,7 +21,11 @@
  *            player wrote stays; Kodi's pause on a sink that can hold),
  *            holddrop:MS (paused MS, then a drop + prepare: a seek while held),
  *            holdclose:MS (paused MS, then the PCM closed and the client ends:
- *            Kodi's stop or device change while held)
+ *            Kodi's stop or device change while held),
+ *            spot:MS (a seek under the timed start: the clock stopped, drop +
+ *            prepare and the flush mark, MS with nothing written, the SPOT
+ *            request and its answer, --spot-kodi-ms, then new content;
+ *            --spot-offset-ms: the first frame that long after the clock's start)
  *   the clock stopped before the pause reaches the device (Kodi: the page's
  *   SetSpeed publish, then --late-ms of writes before snd_pcm_pause):
  *            stop:MS (paused MS, then the clock's restart and, --resume-gap-ms
@@ -30,7 +34,13 @@
  *            restart), stopclose:MS (paused MS, then closed: Kodi's stop),
  *            stopz:MS (no pause: silence written for MS with the clock
  *            stopped, then the restart), stopw:MS (no pause: content written
- *            for MS with the clock stopped, then the restart)
+ *            for MS with the clock stopped, then the restart),
+ *            stopreopen:MS (Kodi's display reset: the clock stopped, the PCM
+ *            closed and opened again, content written for MS with the clock
+ *            stopped, then the restart)
+ *   --delay-every-ms MS: while a write waits for room, the delay is asked every MS (Kodi's
+ *            sink asks it at every pass of its audio thread, not only after a write): a
+ *            delay told within MS of any instant, not only once a period
  *   --restart-late-ms MS: the restart's publish comes MS after the instant it
  *            stamps (a player that stalled between its SetSpeed and the publish)
  *
@@ -39,6 +49,11 @@
  *        then ~that u32 when the frame has room; the rest zero
  *   IEC: bursts with Pa Pb Pc Pd, payload = u32 seq, pseudo-random bytes,
  *        CRC-32 of the payload in its last 4 bytes
+ *   --ramp (PCM, S32, 2 channels or more): channel 1 of every content frame carries the
+ *        index's place in a period of RAMP_PERIOD frames, RAMP_STEP a frame, centred on 0,
+ *        in place of ~tag: a stream read between its frames (the HDMI copy's speed) reads
+ *        it as the place it read at, where the tag is read only to a few hundred frames
+ *        (core/tests/common ramp_of, position)
  *   --chtags (PCM, S32, 3 channels or more): channel c >= 2 of every content
  *        frame carries 0x7a000000 | position << 8 | c, position the
  *        SND_CHMAP_* the map set on the device gives channel c (0: none set)
@@ -234,6 +249,7 @@ static int64_t clock_at(uint64_t raw)
 
 /* a restart's publish this long after the instant it stamps (--restart-late-ms) */
 static double restart_late_ms;
+static double close_after_ms;
 
 /* Kodi's SetSpeed publish: the clock's speed, its value and the instant it
  * stamps, which it returns (what the log says: the engine is told that one) */
@@ -352,6 +368,72 @@ static int timed_restart(void)
 	return 0;
 }
 
+/* the timed start of a stream (Kodi's start, seek or saved spot under T): with
+ * the clock stopped and nothing of the new generation written, the request on
+ * the page (kind SPOT, the first frame --spot-offset-ms after the clock's
+ * start); the engine's answer: the instant the clock reads its start value,
+ * which the clock is then put on. -1: no answer within the configured lead-in */
+static double spot_offset_ms;
+/* the player's path from the answer to its first write (--spot-kodi-ms) */
+static double spot_kodi_ms = 5;
+static int timed_spot(void)
+{
+	struct yse_start_answer a = { 0 };
+	FILE *f = start_path ? fopen(start_path, "rb") : NULL;
+	if (!f || fread(&a, sizeof(a), 1, f) != 1 || a.magic != YSE_START_MAGIC || a.proto != YSE_START_PROTO) {
+		if (f)
+			fclose(f);
+		return -1;
+	}
+	fclose(f);
+	uint32_t wait_ms = a.leadin_cfg_ms;
+	uint32_t seq = atomic_load_explicit(&kp->start_seq, memory_order_relaxed) + 1;
+	if (!seq)
+		seq = 1;
+	kp->start_kind = YSE_START_SPOT;
+	kp->start_frame = 0;
+	/* the player's grid: here the display's refresh from now (--start-grid) */
+	uint64_t t0 = now_raw();
+	kp->start_grid_ns = start_grid ? (int64_t)t0 : 0;
+	kp->start_period_ns = start_grid && refresh_ms > 0 ? (int64_t)llround(refresh_ms * 1e6) : 0;
+	kp->start_offset_ns = (int64_t)llround(spot_offset_ms * 1e6);
+	if (kp->proto < YSE_KPAGE_PROTO_OFFSET)
+		kp->proto = YSE_KPAGE_PROTO_OFFSET;
+	atomic_store_explicit(&kp->start_seq, seq, memory_order_release);
+	for (;;) {
+		f = fopen(start_path, "rb");
+		if (f) {
+			int ok = fread(&a, sizeof(a), 1, f) == 1;
+			fclose(f);
+			if (ok && a.magic == YSE_START_MAGIC && a.seq == seq)
+				break;
+		}
+		if (now_raw() - t0 > (uint64_t)wait_ms * 1000000ull)
+			return -1;
+		struct timespec ts = { 0, 200000 };
+		nanosleep(&ts, NULL);
+	}
+	uint64_t at = (uint64_t)a.at_ns, raw = now_raw();
+	/* the clock reads its start value at at_ns */
+	if (clock_stop_raw) {
+		clock_paused_ns += at - clock_stop_raw;
+		clock_stop_raw = 0;
+	}
+	uint64_t mono = now_mono();
+	page_begin();
+	kp->gen++;
+	kp->pair_raw_ns = raw;
+	kp->pair_mono_ns = mono;
+	kp->clock_raw_ns = raw;
+	kp->clock_us = clock_at(raw);
+	kp->clock_speed = 1.0;
+	atomic_fetch_add_explicit(&kp->seq, 1, memory_order_release);
+	if (logfp)
+		fprintf(logfp, "# spotstart seq %u at %llu offset_ns %lld asked %llu answered %llu\n", seq, (unsigned long long)at,
+			(long long)kp->start_offset_ns, (unsigned long long)t0, (unsigned long long)raw);
+	return 0;
+}
+
 static void page_flush(void)
 {
 	page_begin();
@@ -413,6 +495,9 @@ static int log_avail;
  * chunks are not whole periods; more periods make that wait the rig's
  * every time: a ring moving by less than N periods never wakes it */
 static unsigned avail_min_periods = 1;
+/* --no-stop-threshold: the stop threshold at the boundary, a player that never takes an
+ * underrun (Kodi's: its buffer); its write waits for room for as long as none comes */
+static int no_stop_threshold;
 static unsigned fb;
 static FILE *logfp;
 static unsigned long negative_delays, write_errors;
@@ -447,6 +532,10 @@ static int set_codec(const char *card, unsigned codec)
 /* the channel map set at the open (--chtags), SND_CHMAP_* per channel */
 static unsigned set_map_n, set_map[8];
 static int chtags;
+/* --ramp: channel 1 a ramp (core/tests/common RAMP_PERIOD, RAMP_STEP, ramp_of) */
+static int ramp;
+#define RAMP_PERIOD 4096u
+#define RAMP_STEP 256
 
 static int initialize(const char *dev, unsigned rate, unsigned ch, snd_pcm_format_t fmt, int passthrough)
 {
@@ -498,6 +587,8 @@ static int initialize(const char *dev, unsigned rate, unsigned ch, snd_pcm_forma
 	snd_pcm_sw_params_get_boundary(sw, &boundary);
 	snd_pcm_sw_params_set_silence_size(pcm, sw, boundary);
 	snd_pcm_sw_params_set_avail_min(pcm, sw, period * avail_min_periods);
+	if (no_stop_threshold)
+		snd_pcm_sw_params_set_stop_threshold(pcm, sw, boundary);
 	if ((err = snd_pcm_sw_params(pcm, sw)) < 0) {
 		fprintf(stderr, "client: sw_params: %s\n", snd_strerror(err));
 		return err;
@@ -541,9 +632,21 @@ static void handle_error(int err)
 }
 
 static uint64_t written_gen;
+static void get_delay(void);
+/* --delay-every-ms: the delay asked at this pace while a write waits for room (0: off) */
+static double delay_every_ms;
+
 static unsigned add_packets(const uint8_t *data, unsigned frames)
 {
 	unsigned written = 0;
+	while (delay_every_ms > 0 && snd_pcm_state(pcm) == SND_PCM_STATE_RUNNING) {
+		snd_pcm_sframes_t room = snd_pcm_avail_update(pcm);
+		if (room < 0 || (snd_pcm_uframes_t)room >= frames)
+			break;
+		get_delay();
+		struct timespec ts = { 0, (long)(delay_every_ms * 1e6) };
+		nanosleep(&ts, NULL);
+	}
 	while (written < frames) {
 		int ret = snd_pcm_writei(pcm, data + written * fb, frames - written);
 		if (ret < 0 && ret == -EPIPE && starve_owed) {
@@ -656,8 +759,16 @@ int main(int argc, char **argv)
 			chtags = 1;
 			continue;
 		}
+		if (!strcmp(argv[i], "--ramp")) {
+			ramp = 1;
+			continue;
+		}
 		if (!strcmp(argv[i], "--log-avail")) {
 			log_avail = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--no-stop-threshold")) {
+			no_stop_threshold = 1;
 			continue;
 		}
 		if (!strcmp(argv[i], "--tone")) { /* constant 0x4000 in every 16-bit sample: a level to watch a fade on */
@@ -685,6 +796,8 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--start-file")) start_path = v;
 		else if (!strcmp(a, "--refresh-ms")) refresh_ms = atof(v);
 		else if (!strcmp(a, "--start-grid")) start_grid = atoi(v);
+		else if (!strcmp(a, "--spot-offset-ms")) spot_offset_ms = atof(v);
+		else if (!strcmp(a, "--spot-kodi-ms")) spot_kodi_ms = atof(v);
 		else if (!strcmp(a, "--truehd-sync-every")) truehd_sync_every = atoi(v) > 0 ? atoi(v) : 1;
 		else if (!strcmp(a, "--truehd-sync-at")) truehd_sync_at = (unsigned)atoi(v) & ~1u;
 		else if (!strcmp(a, "--delta-ms")) delta_ms = atof(v);
@@ -695,8 +808,10 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--late-ms")) late_ms = atof(v);
 		else if (!strcmp(a, "--buffer-ms")) buffer_ms = atof(v);
 		else if (!strcmp(a, "--avail-min-periods")) avail_min_periods = (unsigned)atoi(v);
+		else if (!strcmp(a, "--delay-every-ms")) delay_every_ms = atof(v);
 		else if (!strcmp(a, "--resume-gap-ms")) resume_gap_ms = atof(v);
 		else if (!strcmp(a, "--restart-late-ms")) restart_late_ms = atof(v);
+		else if (!strcmp(a, "--close-after-ms")) close_after_ms = atof(v);
 		else if (!strcmp(a, "--seg")) seg = atoi(v);
 		/* prepared, then the first write that much later (Kodi demuxing) */
 		else if (!strcmp(a, "--first-write-after-ms")) first_write_after_ms = atof(v);
@@ -818,6 +933,39 @@ int main(int argc, char **argv)
 				snd_pcm_prepare(pcm);
 				written_gen = 0;
 				seg++;
+			} else if (!strcmp(ev[k].what, "spot") || !strcmp(ev[k].what, "spotx")) {
+				/* spotx: Kodi's flush is no drop: the sink runs dry
+				 * through the caching (its stream in xrun), and its first
+				 * write gets -EPIPE and is prepared again then
+				 * (snd_pcm_recover): the generation comes after the answer */
+				int late_prepare = !strcmp(ev[k].what, "spotx");
+				/* Kodi's seek under the timed start: the clock stops, the sink
+				 * is flushed (drop + prepare, the page's flush mark), MS of
+				 * caching with nothing written, the request with the clock
+				 * still stopped, the answer, then the new content after the
+				 * player's path to its first write */
+				page_clock(1);
+				if (late_prepare) {
+					starve_owed = 1;
+				} else {
+					snd_pcm_drop(pcm);
+					snd_pcm_prepare(pcm);
+				}
+				if (page_path)
+					page_flush();
+				written_gen = 0;
+				seg++;
+				struct timespec ts = { (time_t)(ev[k].arg / 1000), (long)(fmod(ev[k].arg, 1000.0) * 1e6) };
+				nanosleep(&ts, NULL);
+				if (timed_spot() < 0) {
+					page_clock(0);
+					if (logfp)
+						fprintf(logfp, "# spotstart none\n");
+				}
+				struct timespec kt = { (time_t)(spot_kodi_ms / 1000), (long)(fmod(spot_kodi_ms, 1000.0) * 1e6) };
+				nanosleep(&kt, NULL);
+				settled = 0;
+				t_start = now_raw();
 			} else if (!strcmp(ev[k].what, "drain")) {
 				uint64_t t0 = now_raw();
 				drain_said();
@@ -866,6 +1014,22 @@ int main(int argc, char **argv)
 				}
 				if (logfp)
 					fprintf(logfp, "# resumed at %llu err %d\n", (unsigned long long)now_raw(), err);
+			} else if (!strcmp(ev[k].what, "stopreopen")) {
+				/* Kodi's display reset (an HDR mode switch): its clock stops,
+				 * its sink is closed and opened again while the player stands,
+				 * and the sink writes on with the clock stopped (stopw) for
+				 * MS, then the restart */
+				page_clock(1);
+				snd_pcm_close(pcm);
+				if (initialize(name, rate, ch, fmt, iec) < 0)
+					return 1;
+				written_gen = 0;
+				seg++;
+				snprintf(stop_kind, sizeof(stop_kind), "stopw");
+				stop_arg = ev[k].arg;
+				stop_due = now_raw() + (uint64_t)(stop_arg * 1e6);
+				if (logfp)
+					fprintf(logfp, "# clockstop %llu reopened seg %u\n", (unsigned long long)clock_stop_raw, seg);
 			} else if (!strncmp(ev[k].what, "stop", 4)) {
 				page_clock(1);
 				snprintf(stop_kind, sizeof(stop_kind), "%s", ev[k].what);
@@ -1028,7 +1192,11 @@ int main(int argc, char **argv)
 				memset(fr, 0, fb);
 				uint32_t v = 0x80000000u | (seg & 0x7f) << 24 | ((written_gen + f) & 0xffffff);
 				memcpy(fr, &v, 4);
-				if (fb >= 8) {
+				if (fb >= 8 && ramp && fmt == SND_PCM_FORMAT_S32_LE) {
+					uint32_t idx = v & 0xffffff;
+					int32_t r = (int32_t)(idx % RAMP_PERIOD) * RAMP_STEP - (int32_t)(RAMP_PERIOD / 2) * RAMP_STEP;
+					memcpy(fr + 4, &r, 4);
+				} else if (fb >= 8) {
 					uint32_t inv = ~v;
 					memcpy(fr + 4, &inv, 4);
 				}
@@ -1061,6 +1229,10 @@ int main(int argc, char **argv)
 	drain_said();
 	snd_pcm_prepare(pcm);
 	double drain_ms = (now_raw() - t0) / 1e6;
+	/* --close-after-ms N: the device kept open N ms after the drain, idle, before it is
+	 * closed (Kodi's sink idle after a stream's end until its Deinitialize) */
+	if (close_after_ms > 0)
+		usleep((useconds_t)(close_after_ms * 1000));
 	snd_pcm_drop(pcm);
 	snd_pcm_close(pcm);
 	if (end_session && kp) {

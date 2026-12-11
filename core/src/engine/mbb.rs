@@ -20,8 +20,8 @@
 //!   landing's first frame), at the direct backend's write end, DMA frame P: the renderer's
 //!   output from its frame P - m0 goes into the same
 //!   DMA, the renderer's output stream is that backend's from then, the player's stream goes to
-//!   the renderer route. No gap, no pad, no level ramp; the content steps by what the mapping is
-//!   exact to (a frame).
+//!   the renderer route. No gap, no pad, no level ramp, no content step: P is placed on the
+//!   pointer's line and corrected by the landing's own rounding (`Pre::land_err`).
 //!
 //! Anything else (another format, a bitstream, a latch on the player while it waits) keeps or
 //! falls back to the switch as before.
@@ -38,6 +38,11 @@ pub(super) struct Pre {
     tee: Option<Pump>,
     /// that first content frame
     j0: u64,
+    /// The landing's rounding: the ring carries client frame j where the direct timeline told
+    /// j - `land_err` (a fraction of a frame) for the instant the renderer's mapping puts that
+    /// ring frame at. The renderer's output carries the content that much late against the
+    /// direct backend's clock, which places the splice (`splice`)
+    land_err: f64,
     since: u64,
     said: bool,
 }
@@ -86,7 +91,7 @@ impl crate::pump::Output for Shadow {
         }
         self.w += n;
     }
-    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>) {
+    fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, _hide_shift: i64) {
         self.c_e = c_e;
         self.generation = generation;
         self.applied = applied;
@@ -113,14 +118,14 @@ impl Shadow {
 /// while it does not run. The clock the renderer's output is taken at until the splice:
 /// the hardware's, whatever the player writes (an idle player's timeline stands)
 fn dma_heard(be: *mut Backend, t: u64) -> Option<f64> {
-    let (hw, ns) = hw_pair(be);
+    let (hw, ns) = hw_line(be);
     if ns == 0 {
         return None;
     }
     let rate = rd!(be, rate) as f64;
     let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
     let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
-    Some(hw as f64 + (t as f64 - ns as f64) * rate / 1e9 - fifo)
+    Some(hw + (t as f64 - ns as f64) * rate / 1e9 - fifo)
 }
 
 /// the client frame a stream on a backend has at its driver point at `t`, now or ahead: its
@@ -135,6 +140,15 @@ fn client_at(st: *mut Stream, t: u64) -> Option<f64> {
     }
     let x = tl.x0 as f64 + (t as f64 - tl.t0_ns as f64) / tl.ns_per_frame;
     Some(tl.c_e as f64 - (tl.e as f64 - x))
+}
+
+/// YSE_CORE_FAULT=shadow-phase:F (tests): the renderer's output taken at the direct backend's
+/// clock with its frames F of a frame (0 to 1) past the DMA's frames (`Shadow::m0`'s fraction),
+/// as any phase the shadow's start can take; the landing's fraction follows it (the rig: to
+/// within 0.2 of a frame), so the splice's rounding is aimed at
+fn fault_shadow_phase() -> Option<f64> {
+    static F: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+    *F.get_or_init(|| crate::engine::core_fault().and_then(|v| v.strip_prefix("shadow-phase:").and_then(|f| f.parse().ok())))
 }
 
 impl Engine {
@@ -152,8 +166,8 @@ impl Engine {
         let Some(mut ro) = self.new_render(s) else { return };
         let c = self.streams.get_mut(&s).unwrap();
         let p = c.pump.as_ref().unwrap();
-        ro.commit(p.c_e, p.generation, p.latch_applied, None);
-        c.pre = Some(Pre { ro, tee: None, j0: 0, since: now, said: false });
+        ro.commit(p.c_e, p.generation, p.latch_applied, None, p.hide_shift);
+        c.pre = Some(Pre { ro, tee: None, j0: 0, land_err: 0.0, since: now, said: false });
         log!("stream {s}: to the renderer, make before break: it plays direct until the renderer's output carries it");
     }
 
@@ -217,14 +231,19 @@ impl Engine {
             sum += inp.latch(q).insert;
             q = q.wrapping_add(1);
         }
-        pm.pending_fill = Some((pm.latch_done, Latch { kind: latch::GEN, generation: pm.generation, wpos: pm.rd, hide: 0, insert: sum }));
+        pm.pending_fill = Some((pm.latch_done, Latch { kind: latch::GEN, generation: pm.generation, wpos: pm.rd, hide: 0, insert: sum, ..Default::default() }));
         // a second of the stream: what the backend's pipeline holds is a few ms, the rest is
         // what the splice may still need behind the play position
         let cap = rate as u64;
         // its frame 0 plays a pipeline's target after now, as a fresh backend's first frame
-        let x = -(target as f64);
+        let mut x = -(target as f64);
+        if let Some(f) = fault_shadow_phase() {
+            // (the fault: its frames' phase against the backend's DMA frames, m0's fraction, set)
+            let m0 = m_now - x;
+            x -= f - (m0 - m0.floor());
+        }
         let mut sh = Shadow { player: p, be, m0: m_now - x, buf: vec![0u8; cap as usize * fb], cap, fb, w: 0, x, npf: 1e9 / rate as f64, c_e: pm.c_e, generation: pm.generation, applied: pm.latch_applied, cut: None };
-        crate::pump::Output::commit(&mut sh, pm.c_e, pm.generation, pm.latch_applied, None);
+        crate::pump::Output::commit(&mut sh, pm.c_e, pm.generation, pm.latch_applied, None, pm.hide_shift);
         c.pump = Some(pm);
         c.shadow = Some(sh);
         c.claim_asked = false;
@@ -244,7 +263,7 @@ impl Engine {
             return self.service_left(r);
         }
         let be = self.streams[&r].shadow.as_ref().unwrap().be;
-        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + HOLDER_TICK_NS + self.cfg.holder_late_ns;
+        let target_ns = self.cfg.tick_ns + self.cfg.core_late_ns + self.cfg.holder_tick_ns + self.cfg.holder_late_ns;
         let tl_owned = self.slot(r).core_tl.load(Ordering::Acquire) == super::vs::CORE_TL_OWNED;
         let m = dma_heard(be, now);
         let c = self.streams.get_mut(&r).unwrap();
@@ -324,7 +343,7 @@ impl Engine {
         let inp = c.input();
         let st = c.st;
         let Some(main) = c.pump.as_ref() else { return false };
-        let (main_c_e, main_rd, main_gen, main_applied, main_done) = (main.c_e, main.rd, main.generation, main.latch_applied, main.latch_done);
+        let (main_c_e, main_rd, main_gen, main_applied, main_done, main_shift) = (main.c_e, main.rd, main.generation, main.latch_applied, main.latch_done, main.hide_shift);
         let quiet = inp.latch_seq() == main_done && main.pending_fill.is_none() && inp.state() == state::RUNNING && c.soft.is_none();
         let pre = c.pre.as_mut().unwrap();
         pre.ro.read_mapping(now);
@@ -337,11 +356,12 @@ impl Engine {
             if f < target {
                 main.write_silence((target - f) as usize, &mut pre.ro);
             }
-            pre.ro.commit(main_c_e, main_gen, main_applied, None);
+            pre.ro.commit(main_c_e, main_gen, main_applied, None, main_shift);
             if quiet
                 && let Some(off) = pre.ro.landing_off()
                 && let Some(j) = client_at(st, (off + pre.ro.core_w as f64 * pre.ro.npf) as u64)
             {
+                let told = j;
                 let j = j.round().max(0.0) as u64;
                 let mut t = Pump::new(main.fb, false, main.format, main.channels, main.rate, main.codec);
                 t.rd = j.max(main_rd);
@@ -349,12 +369,17 @@ impl Engine {
                 t.generation = main_gen;
                 t.latch_done = main_done;
                 t.latch_applied = main_applied;
+                t.hide_shift = main_shift;
                 if t.rd > j {
                     // the renderer's latency shorter than the direct pipeline: silence for the
                     // frames the player's own pump has taken already
                     main.write_silence((t.rd - j) as usize, &mut pre.ro);
                 }
                 pre.j0 = t.rd;
+                // (the rounding of j, not of j0: ring frame core_w carries frame j's place
+                // whether j or the silence standing for it is there, the frames to j0 after it
+                // in their own places)
+                pre.land_err = j as f64 - told;
                 pre.tee = Some(t);
                 pre.ro.reanchor();
                 log!("stream {s}: the renderer's latency measured while it plays direct: its ring carries client frame {} on", pre.j0);
@@ -398,11 +423,13 @@ impl Engine {
             // next frame goes where the holder writes next, at its pointer a tick on
             let be = self.streams[&s].out.as_ref().unwrap().be;
             let (hw, ns) = hw_pair(be);
-            let ahead = (now.saturating_sub(ns) + HOLDER_TICK_NS + self.cfg.holder_late_ns) as u128 * rate as u128 / 1_000_000_000;
+            let ahead = (now.saturating_sub(ns) + self.cfg.holder_tick_ns + self.cfg.holder_late_ns) as u128 * rate as u128 / 1_000_000_000;
             let appl = unsafe { (*be).hw_appl.load(Ordering::Acquire) };
             dma_p = dma_p.max(appl).max(hw + ahead as u64);
         }
         let m_now = self.streams[&r].shadow.as_ref().and_then(|h| dma_heard(h.be, now));
+        // (idle: no content landed in the ring, none carried late)
+        let land_err = if idle { 0.0 } else { self.streams[&s].pre.as_ref().map_or(0.0, |p| p.land_err) };
         // the renderer's output frame for the direct write end, and what it holds there
         let (n_p, ok) = {
             let rc = self.streams.get_mut(&r).unwrap();
@@ -411,7 +438,13 @@ impl Engine {
             if pm.pending_fill.is_some() || inp.latch_seq() != pm.latch_done {
                 return false;
             }
-            let n = (dma_p as f64 - sh.m0).round();
+            // the renderer's output frame heard with the direct DMA frame P is the one that
+            // carries content frame `main_c_e` less the landing's rounding: it carries the
+            // content `land_err` late. Taken as the clock has it alone, the splice stepped a
+            // frame whenever that and the shadow's own fraction passed half a frame between
+            // them (the rig: 2 runs in 4 with the integer pointer, "spliced at client frame
+            // 74494" with 74494 never heard)
+            let n = (dma_p as f64 - sh.m0 - land_err).round();
             if n < sh.oldest() as f64 {
                 return false;
             }
@@ -438,8 +471,8 @@ impl Engine {
             (b, sh.c_e, sh.generation, sh.applied)
         };
         crate::pump::Output::write(&mut out, &frames);
-        crate::pump::Output::commit(&mut out, c_e, g, a, None);
-        let be = out.be;
+        // (the renderer's own output's commit: no live re-land moves its content)
+        crate::pump::Output::commit(&mut out, c_e, g, a, None, 0);
         // the player's stream: the renderer route, its timeline the core's from now
         self.slot(s).core_tl.store(super::vs::CORE_TL_ASKED, Ordering::Release);
         let _ = self.slot(s).backend.compare_exchange(i, u32::MAX, Ordering::AcqRel, Ordering::Acquire);
@@ -448,7 +481,7 @@ impl Engine {
         match tee.filter(|_| !idle) {
             Some(tee) => {
                 unsafe { (*c.st).rpos.store(tee.rd, Ordering::Release) };
-                ro.commit(tee.c_e, tee.generation, tee.latch_applied, None);
+                ro.commit(tee.c_e, tee.generation, tee.latch_applied, None, tee.hide_shift);
                 c.pump = Some(tee);
             }
             None => {
@@ -456,7 +489,11 @@ impl Engine {
                 // frame is heard, landed when the renderer's mapping says (`service_render`)
                 let ahead = m_now.map_or(0.0, |m| (dma_p as f64 - m).max(0.0));
                 let t0 = now + (ahead * 1e9 / rate as f64) as u64;
-                ro.hold = Some(crate::render::Hold { t0, c_sw: main_c_e, applied: main_applied, woke: false });
+                ro.hold = Some(crate::render::Hold { t0, c_sw: main_c_e, applied: main_applied, woke: false, spot: false, since: crate::shm::now_raw_ns() });
+                // a landing made on the backend is no ring frame's (the START record says it)
+                if let Some(p) = c.pump.as_mut() {
+                    p.landed = None;
+                }
             }
         }
         ro.reanchor();
@@ -464,7 +501,7 @@ impl Engine {
         c.claim_asked = false;
         c.cut_seen_ns = 0;
         // the renderer's output: this backend's stream, its timeline the holder's again
-        wr!(be, r as u32, stream_slot);
+        self.set_stream_slot(i as usize, r);
         let rc = self.streams.get_mut(&r).unwrap();
         rc.shadow = None;
         rc.out = Some(out);

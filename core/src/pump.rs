@@ -43,9 +43,10 @@ pub trait Output {
     /// one unit (a unit boundary at its start)
     fn write(&mut self, bytes: &[u8]);
     /// publish: the client frame after everything written, its generation,
-    /// the newest latch applied, and a cut from `cut_from` back (unread
-    /// frames before it are dropped, then the DMA tail)
-    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>);
+    /// the newest latch applied, a cut from `cut_from` back (unread
+    /// frames before it are dropped, then the DMA tail), and the live re-lands' shift in
+    /// force with them (yse_shm.h: the timeline's hide_shift)
+    fn commit(&mut self, c_e: u64, generation: u32, latch_applied: u32, cut_from: Option<u64>, hide_shift: i64);
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -62,7 +63,22 @@ pub struct Stats {
     pub floor_frames: u64,
 }
 
+/// A latch that marks a position and cuts nothing: it applies once rd is at its wpos, never
+/// stops a bitstream unit short, and composes with a drop running (LAND, SPOT)
+fn positional(kind: u32) -> bool {
+    kind == latch::LAND || kind == latch::SPOT
+}
+
 pub struct Pump {
+    /// a SPOT latch (the timed start's carrier ahead of the first frame) applied with no pad:
+    /// a renderer route's hold places the first frame on its promise itself (engine/vs.rs)
+    pub spot_placed_by_hold: bool,
+    /// the core cut the stream itself for a timed start (engine.rs `spot_precut`): the
+    /// player's next GEN or FLUSH, before any of its frames, cuts nothing more (the
+    /// renderer is not started over again) and lands no H (it is in already)
+    pub precut: bool,
+    /// the timed start the precut was for was answered: its hold's promise is the instant
+    pub spot_answered: bool,
     pub fb: usize,
     pub iec: bool,
     pub format: i32,
@@ -95,6 +111,17 @@ pub struct Pump {
     /// measure what is left ahead of the boundary and hold the real fill at
     /// the floor ([`Pump::finish_fill`]), then its H goes in
     pub pending_fill: Option<(u32, Latch)>,
+    /// What the live re-lands (engine/reland.rs) moved the content by since the last landing,
+    /// frames (positive: later): the timeline's hide_shift (yse_shm.h), committed with every
+    /// commit so it changes in the same publish as the frames it accounts for. A GEN or
+    /// FLUSH's cut takes it to 0 (what the re-lands moved goes with the cut, the latch's H goes
+    /// in whole); a LAND into another display mode folds it into its insertion (the H it lands
+    /// is whole); a latch that keeps H keeps it
+    pub hide_shift: i64,
+    /// a landing applied since the engine last looked (`take_landed`): (its latch, the core
+    /// frame its content starts at, the frames it inserted in the programme (a LAND's; 0 for a
+    /// cut's, whose H lies after the cut))
+    pub landed: Option<(u32, u64, i64)>,
     buf: Vec<u8>,
 }
 
@@ -125,6 +152,11 @@ impl Pump {
             codec_rate: None,
             chunk: None,
             pending_fill: None,
+            spot_placed_by_hold: false,
+            precut: false,
+            spot_answered: false,
+            hide_shift: 0,
+            landed: None,
             buf: Vec::new(),
         }
         .with_kodi_default()
@@ -204,11 +236,20 @@ impl Pump {
         }
     }
 
+    /// `d` more client frames dropped from rd on, after any drop still running: drops compose,
+    /// so a latch applied while one runs moves the content exactly as it would at its end
+    pub(crate) fn drop_more(&mut self, d: u64) {
+        let to = self.skip_to.unwrap_or(self.rd) + d;
+        self.skip_to = Some(to);
+        self.c_e = to;
+    }
+
     /// the second half of a GEN or FLUSH latch: `fill` real frames (told, not
     /// hidden) that bring the frames ahead of the boundary up to the floor,
     /// then the latch's own insertion (hidden), then the latch is done
     pub fn finish_fill(&mut self, fill: u64, out: &mut dyn Output) {
         let Some((seq, l)) = self.pending_fill.take() else { return };
+        self.landed = Some((seq, out.written(), 0));
         if fill > 0 {
             self.pad(fill, out);
             self.stats.floor_frames += fill;
@@ -217,13 +258,11 @@ impl Pump {
             self.pad(l.insert as u64, out);
             self.stats.inserted_frames += l.insert as u64;
         } else if l.insert < 0 {
-            let d = (-l.insert) as u64;
-            self.skip_to = Some(self.rd + d);
-            self.c_e = self.rd + d;
+            self.drop_more((-l.insert) as u64);
         }
         self.latch_done = seq;
         self.latch_applied = seq;
-        out.commit(self.c_e, self.generation, self.latch_applied, None);
+        out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
     }
 
     /// a cut is queued after `seq`: a FLUSH or DROP of `generation`, or a GEN
@@ -276,26 +315,50 @@ impl Pump {
             // waits for the frames written before it, unless a prepare followed:
             // the plugin zeroes wpos before a GEN latch, so they never come
             latch::FLUSH | latch::DROP if current && wpos < l.wpos && !Self::gen_follows(inp, seq) => return None,
-            // a LAND whose frames a later cut takes does not wait for them
-            latch::LAND if current && self.rd < l.wpos && !cut_after => return None,
+            // a position latch (LAND, SPOT) applies once rd is at its wpos; not one whose
+            // frames a later cut takes
+            k if positional(k) && current && self.rd < l.wpos && !cut_after => return None,
             _ => {}
         }
-        // a drop still running: the next latch waits for it, unless that
-        // latch or one after it cuts what the drop waits for
+        // No latch waits for a drop still running: a position latch's own move composes with
+        // it (`drop_more`: its drop added to the one running, its pad written ahead of the
+        // frames after the drop, which the dropped ones never are), as when applied at the
+        // drop's end; a cut ends it. Latches waiting for drops deadlocked whenever a latch
+        // behind them bounded the drop short of its end: on the box (12-09, 12-10) a cut's
+        // negative H, then the timed start's SPOT, or the page's LAND and the SPOT: nothing
+        // taken, the plugin's stall bound, Kodi's EPIPE (183 times in a soak)
         let cuts = matches!(l.kind, latch::FLUSH | latch::DROP) || cut_after;
-        if self.skip_to.is_some() && current && !cuts {
-            return None;
-        }
         if cuts && current {
             self.skip_to = None;
         }
-        // a LAND a cut follows moves nothing: the cut's own landing (FLUSH,
-        // GEN) puts the whole H in again
-        if l.kind == latch::LAND && cut_after {
+        // a position latch a cut follows moves nothing: the cut's own landing (FLUSH, GEN)
+        // puts the whole H in again, and a timed start's carrier ahead of content the cut
+        // takes is no one's
+        if positional(l.kind) && cut_after {
             self.latch_done = seq;
             self.latch_applied = seq;
-            out.commit(self.c_e, self.generation, self.latch_applied, None);
+            out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
             return Some(None);
+        }
+        // the timed start's own cut came first: what this one would cut is the carrier the
+        // core put in since; the generation or the boundary is taken, nothing cut or landed
+        if self.precut && (l.kind == latch::GEN || (l.kind == latch::FLUSH && current)) {
+            let mut ack = None;
+            if l.kind == latch::GEN {
+                self.generation = l.generation;
+                self.rd = 0;
+                self.c_e = 0;
+                ack = Some(l.generation);
+            } else {
+                self.rd = l.wpos.max(self.rd);
+                self.c_e = self.rd;
+            }
+            self.skip_to = None;
+            self.hide_shift = 0;
+            self.latch_done = seq;
+            self.latch_applied = seq;
+            out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
+            return Some(ack);
         }
         let mut ack = None;
         let mut cut_from = None;
@@ -317,27 +380,48 @@ impl Pump {
         }
         if cut_from.is_some() {
             self.stats.cuts += 1;
+            // a cut of the player's own after the timed start's (a seek again before its first
+            // frame: Kodi's DROP): the timed start is over, its carrier cut with the rest. Its
+            // precut kept, the seek's FLUSH after it was taken for the start's own and made no
+            // hold, and the next timed start's cut was not made at all (the box, soak14 12-10:
+            // that start waited for a latency measured again, a DEFECT at 461 ms)
+            (self.precut, self.spot_answered) = (false, false);
         }
         // GEN and FLUSH: the cut goes out now; the fill to the floor and the
-        // insertion wait for the holder to have cut (finish_fill)
+        // insertion wait for the holder to have cut (finish_fill). What the live re-lands
+        // moved goes with the cut: the shift is 0 from the cut's own commit on, so the told
+        // delay counts the latch's whole H (pending) against what is left, once
         if l.kind == latch::GEN || (l.kind == latch::FLUSH && current) {
-            out.commit(self.c_e, self.generation, self.latch_applied, cut_from);
+            self.hide_shift = 0;
+            out.commit(self.c_e, self.generation, self.latch_applied, cut_from, self.hide_shift);
             self.pending_fill = Some((seq, l));
             return Some(ack);
         }
         if current || l.kind == latch::GEN {
-            if l.insert > 0 {
-                self.pad(l.insert as u64, out);
-                self.stats.inserted_frames += l.insert as u64;
-            } else if l.insert < 0 {
-                let d = (-l.insert) as u64;
-                self.skip_to = Some(self.rd + d);
-                self.c_e = self.rd + d;
+            // A LAND that lands H whole (into another display mode: the plugin's insertion is
+            // its H less the H it told before) lands it against the H in force, the shift of
+            // the live re-lands in it: that much less goes in, and the shift is 0 after it.
+            // The told delay is continuous across it (the plugin counts the latch's insertion
+            // pending, and the shift, until this commit). A LAND that keeps H keeps the shift
+            let mut insert = l.insert;
+            if (l.kind == latch::SPOT || (l.kind == latch::LAND && self.precut)) && self.spot_placed_by_hold {
+                insert = 0;
+            }
+            if l.kind == latch::LAND && l.keep == 0 {
+                insert -= self.hide_shift;
+                self.hide_shift = 0;
+                self.landed = Some((seq, out.written(), insert));
+            }
+            if insert > 0 {
+                self.pad(insert as u64, out);
+                self.stats.inserted_frames += insert as u64;
+            } else if insert < 0 {
+                self.drop_more((-insert) as u64);
             }
         }
         self.latch_done = seq;
         self.latch_applied = seq;
-        out.commit(self.c_e, self.generation, self.latch_applied, cut_from);
+        out.commit(self.c_e, self.generation, self.latch_applied, cut_from, self.hide_shift);
         Some(ack)
     }
 
@@ -364,31 +448,22 @@ impl Pump {
                 }
             }
             // never past an unapplied latch of this generation. A bitstream's
-            // unit that a LAND latch falls inside (the player's write was cut
-            // in two: the plugin latches at its wpos) is taken whole: a LAND
-            // cuts nothing and applies once rd is at or past it, and a unit
+            // unit that a position latch (LAND, SPOT) falls inside (the player's
+            // write was cut in two: the plugin latches at its wpos) is taken whole:
+            // it cuts nothing and applies once rd is at or past it, and a unit
             // never goes in part, so stopping inside it would wait for ever
-            // (on the box: TrueHD after a seek, Kodi's writes timed out)
-            // A LAND inside a drop still running bounds nothing short of the
-            // drop's end: it waits for the drop (try_latch), and the drop takes
-            // the frames it falls among, which never play. Bounded at its own
-            // boundary the drop never ended and the LAND never applied (on the
-            // box: a film start's GEN dropping H, Kodi's clock start moving the
-            // page's generation before the first write: no frame ever read)
+            // (on the box: TrueHD after a seek, Kodi's writes timed out). A drop
+            // running goes as far as the latch and on after it (`drop_more`)
             let mut limit = wpos;
             let mut hard = wpos;
             let ls = inp.latch_seq();
             let mut s = self.latch_done.wrapping_add(1);
             while (ls.wrapping_sub(s) as i32) >= 0 {
                 let l = inp.latch(s);
-                let bound = match self.skip_to {
-                    Some(to) if l.kind == latch::LAND => l.wpos.max(to),
-                    _ => l.wpos,
-                };
-                if l.generation == self.generation && bound < limit {
-                    limit = bound;
+                if l.generation == self.generation && l.wpos < limit {
+                    limit = l.wpos;
                 }
-                if l.generation == self.generation && l.kind != latch::LAND && l.wpos < hard {
+                if l.generation == self.generation && !positional(l.kind) && l.wpos < hard {
                     hard = l.wpos;
                 }
                 if l.kind == latch::GEN {
@@ -436,7 +511,7 @@ impl Pump {
                 self.c_e = self.rd;
                 // the drop's end published even when nothing follows it yet (as the
                 // bitstream's path does): the told delay never counts dropped frames
-                out.commit(self.c_e, self.generation, self.latch_applied, None);
+                out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
             }
             if self.rd >= limit {
                 return;
@@ -457,7 +532,7 @@ impl Pump {
         self.buf = b;
         self.rd += n as u64;
         self.c_e = self.rd;
-        out.commit(self.c_e, self.generation, self.latch_applied, None);
+        out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
     }
 
     /// frames that are verified silence: PCM all zero; a bitstream with no
@@ -470,26 +545,34 @@ impl Pump {
         (0..frames).all(|f| iec::Header::parse(&b[f * self.fb..]).is_none_or(|h| !h.is_data()))
     }
 
-    /// whether the player's next n frames (from `rd`) are verified silence, read through the
+    /// whether the player's next n frames (from `rd`, past a drop still running: `skip_to`) are
+    /// verified silence, read through the
     /// pump's own buffer: it grows to the largest n once and is reused, never allocated per
     /// tick (P5: the renderer route's pause hold allocated n frames at every tick once its
     /// ring was full)
     pub fn due_is_silence(&mut self, inp: &dyn Input, n: usize) -> bool {
         let mut b = std::mem::take(&mut self.buf);
         b.resize(n * self.fb, 0);
-        inp.read(self.rd, n, &mut b);
+        inp.read(self.skip_to.unwrap_or(self.rd), n, &mut b);
         let quiet = self.is_silence(&b);
         self.buf = b;
         quiet
     }
 
     /// n frames of verified silence the player wrote are dropped (a soft
-    /// hold's core ring is full): taken, never played, and not told
+    /// hold's core ring is full): taken, never played, and not told. A drop still running
+    /// (`skip_to`) takes them after its own (`due_is_silence` verified those): the read
+    /// position moved past it instead, the drop's end stood behind it and its c_e was lost
+    /// (the live re-land's give-back read `skip_to - rd` from it, engine/reland.rs)
     pub fn drop_silence(&mut self, n: u64, out: &mut dyn Output) {
+        if self.skip_to.is_some() {
+            self.drop_more(n);
+            return;
+        }
         self.rd += n;
         self.c_e = self.rd;
         self.stats.dropped_frames += n;
-        out.commit(self.c_e, self.generation, self.latch_applied, None);
+        out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
     }
 
     fn sync_in(&self, b: &[u8], frame: usize) -> bool {
@@ -550,7 +633,7 @@ impl Pump {
                         self.pad(r, out);
                     }
                     self.c_e = self.rd;
-                    out.commit(self.c_e, self.generation, self.latch_applied, None);
+                    out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
                 } else {
                     self.buf = b;
                 }
@@ -622,7 +705,7 @@ impl Pump {
             self.buf = b;
             self.rd += n as u64;
             self.c_e = self.rd;
-            out.commit(self.c_e, self.generation, self.latch_applied, None);
+            out.commit(self.c_e, self.generation, self.latch_applied, None, self.hide_shift);
         }
     }
 
@@ -692,6 +775,104 @@ impl Pump {
     }
 }
 
+/// A hold that takes the player's frames at the real-time pace and keeps them unheard: the
+/// soft hold (a backend's), the renderer route's pause hold (`render::Paused`) and its wait for
+/// the player's clock (`render::Stood`). The player's pointer moves as a device's does: what
+/// the output would have taken since the hold began (or the last cut in it) goes into the ring,
+/// less the silence dropped at that pace once the ring is full. Silence that does not fit is
+/// dropped (counted, never told); the player's content never is: it overflows the hold, which
+/// ends, and the fill it ended at is kept (`KeepFill`) so the pointer goes on at the same pace
+/// after it
+#[derive(Clone, Copy, Debug)]
+pub struct PacedHold {
+    /// the pump's cuts when the hold began (a hold a cut ends reads it)
+    pub since_cuts: u64,
+    /// the real-time pace counts from here (the hold, or the last cut in it)
+    pub pace_from: u64,
+    /// the pump's cuts when the pace last started
+    pub cuts: u64,
+    /// silence dropped at that pace since (the ring full)
+    pub dropped: u64,
+    /// the player's content did not fit the ring: the hold ends
+    pub overflow: bool,
+}
+
+/// one tick of a `PacedHold`: the fill the pump takes the player's frames up to this tick
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Paced {
+    /// the hold goes on
+    Take(u64),
+    /// the player's content overflowed the ring this tick: the hold ends (its fill kept)
+    Overflowed(u64),
+    /// overflowed before
+    Over(u64),
+}
+
+/// The fill a paced hold ended at when the player's content overflowed it, kept so the
+/// player's pointer goes on at the real-time pace after the hold, until the next cut (the fill,
+/// the pump's cuts then). Set by `PacedHold::step` alone; every output's target goes through
+/// `target`
+#[derive(Clone, Copy, Debug, Default)]
+pub struct KeepFill(Option<(u64, u64)>);
+
+impl KeepFill {
+    /// `target`, at least the fill kept while no cut came since it (`cuts`: the pump's now);
+    /// a cut lets it go
+    pub fn target(&mut self, target: u64, cuts: u64) -> u64 {
+        match self.0 {
+            Some((f, c)) if c == cuts => target.max(f),
+            Some(_) => {
+                self.0 = None;
+                target
+            }
+            None => target,
+        }
+    }
+
+    /// a fill is kept (as of the last `target`)
+    pub fn is_kept(&self) -> bool {
+        self.0.is_some()
+    }
+}
+
+impl PacedHold {
+    pub fn new(now: u64, cuts: u64) -> PacedHold {
+        PacedHold { since_cuts: cuts, pace_from: now, cuts, dropped: 0, overflow: false }
+    }
+
+    /// The fill the pump takes the player's frames up to at `now`: `base` (the output's own
+    /// target, at least the fill `keep` holds) plus what the real-time pace took since, less
+    /// the silence dropped. With the ring full (less than a `period` of room) and frames due,
+    /// verified silence is dropped, else the hold overflows and `keep` keeps the fill it ended
+    /// at
+    #[allow(clippy::too_many_arguments)]
+    pub fn step(&mut self, now: u64, rate: u32, period: u64, base: u64, keep: &mut KeepFill, pump: &mut Pump, inp: &dyn Input, out: &mut dyn Output) -> Paced {
+        let base = keep.target(base, pump.stats.cuts);
+        if self.overflow {
+            return Paced::Over(base);
+        }
+        if self.cuts != pump.stats.cuts {
+            (self.cuts, self.pace_from, self.dropped) = (pump.stats.cuts, now, 0);
+        }
+        let paced = (now.saturating_sub(self.pace_from) as u128 * rate as u128 / 1_000_000_000) as u64;
+        let t = base + paced.saturating_sub(self.dropped);
+        // (the frames due past a drop still running: those up to its end are not played)
+        let due = t.saturating_sub(out.fill()).min(inp.wpos().saturating_sub(pump.skip_to.unwrap_or(pump.rd)));
+        if inp.state() == state::RUNNING && out.room() < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
+            if pump.due_is_silence(inp, due as usize) {
+                pump.drop_silence(due, out);
+                self.dropped += due;
+            } else {
+                self.overflow = true;
+                let f = out.fill();
+                keep.0 = Some((f, pump.stats.cuts));
+                return Paced::Overflowed(base.max(f));
+            }
+        }
+        Paced::Take(t)
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 enum Unit {
     Data(Header),
@@ -723,7 +904,11 @@ pub mod mem {
             self.wpos = (self.data.len() / self.fb) as u64;
         }
         pub fn add_latch(&mut self, kind: u32, generation: u32, wpos: u64, hide: i64, insert: i64) {
-            self.latches.push(Latch { kind, generation, wpos, hide, insert });
+            self.latches.push(Latch { kind, generation, wpos, hide, insert, keep: (kind == latch::DROP) as u32, ..Default::default() });
+        }
+        /// a latch with the plugin's keep flag as given (a LAND that keeps H, or lands it whole)
+        pub fn add_latch_keep(&mut self, kind: u32, generation: u32, wpos: u64, hide: i64, insert: i64, keep: bool) {
+            self.latches.push(Latch { kind, generation, wpos, hide, insert, keep: keep as u32, ..Default::default() });
         }
     }
 
@@ -790,7 +975,7 @@ pub mod mem {
             self.units.push(self.written());
             self.bytes.extend_from_slice(b);
         }
-        fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut: Option<u64>) {
+        fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut: Option<u64>, _hide_shift: i64) {
             self.commits.push((self.written(), c_e, generation, applied, cut));
         }
     }
@@ -801,6 +986,74 @@ mod tests {
     use super::mem::*;
     use super::*;
     use crate::shm::{codec, fmt};
+
+    /// A paced hold's overflow keeps its fill for every target after it, until a cut: driven
+    /// through `PacedHold::step` as the pause hold drives it (its fill from what each tick
+    /// returns), the overflow's tick, the ticks after it (`Over`), and a cut. The pause hold's
+    /// `Over` took its own target before (the fill dropped back to it at the next tick), and its
+    /// kept fill was applied with no look at the cuts (held past one)
+    #[test]
+    fn a_paced_holds_overflow_keeps_its_fill_until_a_cut() {
+        let mut inp = MemIn::new(4);
+        gen1(&mut inp);
+        let data: Vec<u8> = (1..=4800u32).flat_map(|i| i.to_le_bytes()).collect();
+        inp.push(&data);
+        let mut out = MemOut::new(4);
+        let mut p = Pump::new(4, false, fmt::S16_LE, 2, 48000, codec::STEREO_PCM);
+        // the output holds 1000 frames as the hold begins, its own target 480
+        run(&mut p, &inp, &mut out, 1000);
+        assert_eq!(out.fill(), 1000);
+        let (target, ms) = (480, 1_000_000);
+        let mut hold = PacedHold::new(0, p.stats.cuts);
+        let mut keep = KeepFill::default();
+        // the ring full (less than a period of room) and the player's content due: it overflows
+        let full = 1 << 31;
+        let tick = |hold: &mut PacedHold, keep: &mut KeepFill, p: &mut Pump, out: &mut MemOut, now: u64| {
+            let r = hold.step(now, 48000, full, target, keep, p, &inp, out);
+            let (Paced::Take(t) | Paced::Overflowed(t) | Paced::Over(t)) = r;
+            run(p, &inp, out, t);
+            r
+        };
+        assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, 0), Paced::Take(480), "nothing paced yet");
+        assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, 20 * ms), Paced::Overflowed(1000), "overflowed at the fill");
+        for n in 1..=3 {
+            assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, (20 + n) * ms), Paced::Over(1000), "kept after it ({n})");
+            assert_eq!(out.fill(), 1000);
+        }
+        // a cut lets it go: the output's own target
+        p.stats.cuts += 1;
+        assert_eq!(tick(&mut hold, &mut keep, &mut p, &mut out, 30 * ms), Paced::Over(480), "let go at the cut");
+        assert!(!keep.is_kept());
+        p.stats.cuts -= 1;
+        assert_eq!(keep.target(target, p.stats.cuts), 480, "gone for good");
+    }
+
+    /// A paced hold dropping the player's silence while a drop runs (a live re-land's sooner,
+    /// `skip_to`): the silence is verified and dropped past the drop's end, which moves on by
+    /// it. The read position moved past the drop's end instead, its c_e lost with it, and the
+    /// re-land's give-back read `skip_to - rd` below zero (engine/reland.rs)
+    #[test]
+    fn a_paced_holds_silence_drop_goes_after_a_running_drop() {
+        let mut inp = MemIn::new(4);
+        gen1(&mut inp);
+        inp.push(&[0u8; 4800 * 4]);
+        let mut out = MemOut::new(4);
+        let mut p = Pump::new(4, false, fmt::S16_LE, 2, 48000, codec::STEREO_PCM);
+        run(&mut p, &inp, &mut out, 1000);
+        assert_eq!((p.rd, out.fill()), (1000, 1000));
+        p.drop_more(100);
+        let mut hold = PacedHold::new(0, p.stats.cuts);
+        let mut keep = KeepFill::default();
+        // 20 ms paced on the output's target of 480: 1440, the output holding 1000: 440 due
+        let r = hold.step(20_000_000, 48000, 1 << 31, 480, &mut keep, &mut p, &inp, &mut out);
+        assert_eq!(r, Paced::Take(1440));
+        assert_eq!((p.rd, p.skip_to, p.c_e), (1000, Some(1540), 1540), "the silence after the running drop");
+        let (Paced::Take(t) | Paced::Overflowed(t) | Paced::Over(t)) = r;
+        run(&mut p, &inp, &mut out, t);
+        // the drop and the silence taken (540), then the output filled to the target from there
+        assert_eq!((p.skip_to, p.stats.dropped_frames, p.rd - out.fill()), (None, 540, 1540 - 1000));
+        assert_eq!(p.c_e, p.rd);
+    }
 
     /// a step and, as the engine does once the holder cut, the latch's second half (no fill)
     fn run(p: &mut Pump, inp: &dyn Input, out: &mut dyn Output, target: u64) -> Step {
@@ -1026,6 +1279,123 @@ mod tests {
         assert_eq!(out.ahead(), -2000, "exactly H");
         let s = iec::check_structure(&out.bytes, fb, 3);
         assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{s:?}");
+    }
+
+    /// 9600 PCM frames of 8 bytes, each frame's index in its first word (and its complement)
+    fn tagged_frames() -> Vec<u8> {
+        (0..9600u32).flat_map(|i| [i.to_le_bytes(), (!i).to_le_bytes()].concat()).collect()
+    }
+
+    /// What `spot_in_drop_pcm` put out
+    struct SpotInDrop {
+        /// latches applied, and the last one latched
+        done: u32,
+        seq: u32,
+        /// what the pump read, and what the player wrote
+        rd: u64,
+        wpos: u64,
+        dropped: u64,
+        inserted: u64,
+        out: MemOut,
+        /// what was out before the cut's content: the frames before a FLUSH
+        before: u64,
+    }
+
+    /// A timed start at a content start whose cut drops H, PCM: the plugin's latches (the cut
+    /// dropping 300; at a prepare's first write the page's LAND, `land` its insertion; the SPOT
+    /// with 1696 of carrier, at the content start or at wpos 0), then the content after them
+    fn spot_in_drop_pcm(first: u32, land: Option<i64>, spot_at_start: bool) -> SpotInDrop {
+        let fb = 8;
+        let mut inp = MemIn::new(fb);
+        inp.add_latch(latch::GEN, 1, 0, 0, 0);
+        let mut out = MemOut::new(fb);
+        let mut p = Pump::new(fb, false, fmt::S32_LE, 2, 48000, codec::STEREO_PCM);
+        run(&mut p, &inp, &mut out, 1 << 30);
+        let data = tagged_frames();
+        let (at, g) = if first == latch::FLUSH {
+            inp.push(&data[..4800 * fb]);
+            run(&mut p, &inp, &mut out, 1 << 30);
+            inp.add_latch(latch::FLUSH, 1, 4800, -300, -300);
+            (4800u64, 1)
+        } else {
+            inp.add_latch(latch::GEN, 2, 0, -300, -300);
+            (0, 2)
+        };
+        if let Some(li) = land {
+            inp.add_latch_keep(latch::LAND, g, at, -300 + li, li, li == 0);
+        }
+        inp.add_latch(latch::SPOT, g, if spot_at_start { at } else { 0 }, -300 + land.unwrap_or(0), 1696);
+        let before = out.written();
+        inp.push(&data[at as usize * fb..]);
+        for _ in 0..3 {
+            run(&mut p, &inp, &mut out, 1 << 30);
+        }
+        SpotInDrop { done: p.latch_done, seq: inp.latch_seq(), rd: p.rd, wpos: inp.wpos(), dropped: p.stats.dropped_frames, inserted: p.stats.inserted_frames, out, before }
+    }
+
+    /// A timed start's SPOT applied inside the drop of its cut's negative H, with or without
+    /// the page's LAND between them (a prepare's first write), the SPOT at its content start
+    /// or at wpos 0 (the plugin before it said where): every latch applies, the drops add up
+    /// (the cut's and the LAND's), the pads go ahead of the frames after them, in order. On
+    /// the box the latches waited for the drop the SPOT bounded short of its end: "nothing
+    /// taken for 1001 ms ... latches 2/4" (12-10), 183 stalls in a soak (12-09), Kodi's EPIPE
+    #[test]
+    fn a_timed_start_inside_its_cuts_drop_takes_the_frames() {
+        let fb = 8;
+        let data = tagged_frames();
+        for first in [latch::GEN, latch::FLUSH] {
+            let lands: &[Option<i64>] = if first == latch::GEN { &[None, Some(0), Some(-100), Some(100)] } else { &[None] };
+            for &land in lands {
+                for spot_at_start in [true, false] {
+                    let case = format!("cut {first}, LAND {land:?}, SPOT at the start {spot_at_start}");
+                    let r = spot_in_drop_pcm(first, land, spot_at_start);
+                    assert_eq!(r.done, r.seq, "{case}: every latch applied");
+                    assert_eq!(r.rd, r.wpos, "{case}: everything written taken");
+                    let li = land.unwrap_or(0);
+                    let want_dropped = 300 + (-li).max(0) as u64;
+                    let want_pad = 1696 + li.max(0) as u64;
+                    assert_eq!(r.dropped, want_dropped, "{case}: the drops added, once each");
+                    assert_eq!(r.inserted, want_pad, "{case}: the pads, once each");
+                    let at = if first == latch::FLUSH { 4800usize } else { 0 };
+                    let tail = &r.out.bytes[r.before as usize * fb..];
+                    assert!(tail[..want_pad as usize * fb].iter().all(|&x| x == 0), "{case}: the pads first");
+                    assert_eq!(&tail[want_pad as usize * fb..], &data[(at + want_dropped as usize) * fb..], "{case}: then the frames after the drop, in order");
+                }
+            }
+        }
+    }
+
+    /// The same on a bitstream: the drop ends inside a burst, which goes whole (the remainder a
+    /// pause run), and neither the LAND nor the SPOT stops a burst short. With the SPOT a hard
+    /// boundary at wpos 0, the drop could never take the burst it ends in whole: nothing read
+    #[test]
+    fn a_timed_start_inside_its_cuts_drop_takes_a_bitstream_whole() {
+        for land in [false, true] {
+            let case = format!("LAND {land}");
+            let fb = 4;
+            let mut inp = MemIn::new(fb);
+            inp.add_latch(latch::GEN, 1, 0, 0, 0);
+            let mut out = MemOut::new(fb);
+            let mut p = Pump::new(fb, true, fmt::S16_LE, 2, 48000, codec::DOLBY_DIGITAL);
+            run(&mut p, &inp, &mut out, 1 << 30);
+            inp.add_latch(latch::GEN, 2, 0, -2000, -2000);
+            if land {
+                inp.add_latch_keep(latch::LAND, 2, 0, -2000, 0, true);
+            }
+            // a prepare's content start: wpos 0
+            inp.add_latch(latch::SPOT, 2, 0, -2000, 1536);
+            for k in 0..6 {
+                inp.push(&burst(iec::T_AC3, 1536, fb, 1792, k));
+            }
+            for _ in 0..3 {
+                run(&mut p, &inp, &mut out, 1 << 30);
+            }
+            assert_eq!(p.latch_done, inp.latch_seq(), "{case}: every latch applied");
+            assert_eq!(p.rd, 6 * 1536, "{case}: everything written taken");
+            assert_eq!(p.stats.dropped_frames, 3072, "{case}: two whole bursts");
+            let s = iec::check_structure(&out.bytes, fb, 3);
+            assert_eq!((s.overlaps, s.garbage_bytes, s.gaps_over, s.data_bursts), (0, 0, 0, 4), "{case}: {s:?}");
+        }
     }
 
     /// a FLUSH inside a burst still bounds what is read: the frames before it

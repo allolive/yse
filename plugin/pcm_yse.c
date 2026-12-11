@@ -8,11 +8,19 @@
  * the core behind it) take them at the output clock. snd_pcm_delay() is
  * answered from the holder's timeline at the driver point (yse_shm.h):
  *   told = max(e - X(now), 0) + (wpos - c_e) - hide + pending,
- * never failing, never below one period + 2 ms.
+ * never below one period + 2 ms; past the client's underrun (its last frame
+ * heard, its stop threshold reached) -EPIPE, as a hardware PCM in XRUN.
  */
-/* the stall bound: no read for this long from a running stream with frames
- * waiting is the engine's defect; the timer that wakes a waiting poll */
-#define STALL_NS 2000000000ull
+/* the stall bound: no read from a running stream with frames waiting, the
+ * core saying it waits on nothing (yse_stream.core_waits), for longer than
+ * the core bounds its own waits that are not on purpose: a landing waits for
+ * its cut at most CORE_CUT_NET_NS (core/src/engine.rs FILL_WAIT_DEFECT_NS:
+ * said as a DEFECT, finished on the floor, the stream read at the core's next
+ * tick), and a core that misses its beat for longer than the holder's hang
+ * bound (half the stream's ring less a period: holder hang_ns, the least over
+ * its streams, so at most this stream's) is killed and the holder takes the
+ * stream. The bound is the two (stall_ns); the timer wakes a waiting poll */
+#define CORE_CUT_NET_NS 2000000000ull
 #define STALL_WAKE_NS 250000000L
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
@@ -75,6 +83,8 @@ struct yse {
 	 * signals nothing, and the read position's last move is watched */
 	int tfd;
 	uint64_t r_seen, r_seen_ns;
+	/* since when the core has said it waits on purpose, the read position unmoved (0: not) */
+	uint64_t waits_ns;
 	struct yse_stream *st;
 	size_t map_len;
 	uint8_t *ring;
@@ -99,6 +109,12 @@ struct yse {
 	uint32_t pr_gen, pr_latch;
 	uint64_t pr_wpos;
 	int64_t pr_e;
+	int64_t pr_shift; /* the timeline's hide_shift the promise was made with */
+	/* the timed start (yse_stream spot_*): the last request taken, and when the
+	 * stream's content last started (a generation's first write, or the first
+	 * after the page's flush mark): a request before it is not for the next */
+	uint32_t spot_done;
+	uint64_t content_ns;
 
 	uint64_t clamp_frames;
 	snd_pcm_uframes_t stop_threshold; /* the client's, read at prepare */
@@ -114,7 +130,7 @@ struct yse {
 	snd_pcm_sframes_t paused_delay;
 	int holder_lost;
 	int verbose;
-	int stall_bound; /* the config's stall_bound: off unless asked (see engine_stalled) */
+	int stall_bound; /* the config's stall_bound: on unless "stall_bound false" (see engine_stalled) */
 	FILE *trace; /* YSE_PLUGIN_TRACE: every poll_revents (tests) */
 	int slot;    /* the holder's slot for this stream (the trace's, the core's trace's s) */
 };
@@ -268,7 +284,8 @@ static int page_marks(struct yse *y, uint32_t *flush, uint32_t *gen)
 
 /* ---- latches ---------------------------------------------------------- */
 
-static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
+/* `spot`: a SPOT latch's insertion (frames of the carrier ahead of the first frame) */
+static void latch_push_spot(struct yse *y, uint32_t kind, uint64_t wpos, int64_t spot)
 {
 	struct yse_stream *st = y->st;
 	uint32_t seq = atomic_load_explicit(&st->latch_seq, memory_order_relaxed) + 1;
@@ -277,7 +294,8 @@ static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
 	 * cuts nothing, so a change of H would go in as silence inside the programme (the rig:
 	 * a delta learned while the stream played, 1036 frames inserted at a pause's restart).
 	 * H changes at a cut (GEN, FLUSH), or at a LAND into another display mode */
-	int keep = kind == YSE_LATCH_DROP || (kind == YSE_LATCH_LAND && y->hide_mode_ok && y->kp_mode == y->hide_mode);
+	int keep = kind == YSE_LATCH_DROP || kind == YSE_LATCH_SPOT ||
+		   (kind == YSE_LATCH_LAND && y->hide_mode_ok && y->kp_mode == y->hide_mode);
 	int64_t hide = keep ? y->hide_cur : atomic_load(&st->hide_next);
 	if (!keep) {
 		y->hide_mode = y->kp_mode;
@@ -287,16 +305,29 @@ static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
 	l->gen = y->gen;
 	l->wpos = wpos;
 	l->hide = hide;
+	l->keep = keep; /* proto 5: the live re-lands' shift stays across it */
 	/* GEN and FLUSH: the cut rebuilds the pipeline from the driver point, the
 	 * H inserted before goes with it, so the whole H goes in again; LAND
 	 * cuts nothing and moves by the difference; DROP keeps nothing to move */
-	l->insert = kind == YSE_LATCH_GEN || kind == YSE_LATCH_FLUSH ? hide : kind == YSE_LATCH_DROP ? 0 : hide - y->hide_cur;
+	l->insert = kind == YSE_LATCH_GEN || kind == YSE_LATCH_FLUSH ? hide
+		    : kind == YSE_LATCH_DROP ? 0
+		    : kind == YSE_LATCH_SPOT ? spot
+		    : hide - y->hide_cur;
 	y->hide_cur = hide;
-	y->pr_valid = 0; /* a latch moves where the next frame goes: a new promise follows */
+	/* a latch moves where the next frame goes: a new promise follows. Not a
+	 * SPOT: its insertion is counted from the promise in force (pending until
+	 * applied), which stands */
+	if (kind != YSE_LATCH_SPOT)
+		y->pr_valid = 0;
 	atomic_store_explicit(&st->latch_seq, seq, memory_order_release);
 	if (y->verbose)
 		fprintf(stderr, "yse: latch %u kind %u gen %u wpos %llu hide %lld insert %lld\n", seq, kind, y->gen,
 			(unsigned long long)wpos, (long long)l->hide, (long long)l->insert);
+}
+
+static void latch_push(struct yse *y, uint32_t kind, uint64_t wpos)
+{
+	latch_push_spot(y, kind, wpos, 0);
 }
 
 /* ---- the told delay --------------------------------------------------- */
@@ -343,6 +374,10 @@ static int tl_read(struct yse *y, struct yse_timeline *out)
 		out->e_client = t->e_client;
 		out->pub_ns = t->pub_ns;
 		out->x_end = t->x_end;
+		out->hide_shift = t->hide_shift;
+		out->repay_from = t->repay_from;
+		out->repay_ppb = t->repay_ppb;
+		out->repay_left_q32 = t->repay_left_q32;
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&t->seq, memory_order_relaxed) == s1)
 			return 0;
@@ -366,21 +401,85 @@ static double tl_x(const struct yse_timeline *tl, uint64_t now)
 	return x;
 }
 
+/* The timed start in force (yse_stream spot_*): the engine answered the
+ * player's start with the instant the stream's next content start plays, as
+ * told; asked after the last content start, not taken yet. 1 and the
+ * instant, else 0 */
+static int64_t rnd(double v)
+{
+	return (int64_t)(v >= 0 ? v + 0.5 : v - 0.5);
+}
+
+static int spot_armed(struct yse *y, uint64_t *at, uint32_t *seq)
+{
+	struct yse_stream *st = y->st;
+	/* a seqlock (yse_shm.h): seq, the fields, seq again; 0 while the core writes them (as
+	 * read before its answer). Read plainly after the seq alone, an answer written over an
+	 * earlier one mixed the two: the new seq with the old instant, or the reverse. A seq that
+	 * moved between the reads is read again: the core wrote a whole answer meanwhile */
+	for (int tries = 0; tries < 4; tries++) {
+		uint32_t q = atomic_load_explicit(&st->spot_seq, memory_order_acquire);
+		if (!q)
+			return 0;
+		uint64_t pub = *(volatile uint64_t *)&st->spot_pub_ns;
+		int64_t a = *(volatile int64_t *)&st->spot_at_ns;
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&st->spot_seq, memory_order_relaxed) != q)
+			continue;
+		if (q == y->spot_done || pub <= y->content_ns || a <= 0)
+			return 0;
+		*at = (uint64_t)a;
+		*seq = q;
+		return 1;
+	}
+	return 0;
+}
+
+static int64_t told_frames_now(struct yse *y);
+static double told_exact(struct yse *y, uint64_t *at);
+
+/* frames, exact (before the clamp), at the instant after the timeline copy.
+ * A timed start armed (spot_armed): the first frame is told the instant the
+ * engine answered, where it is placed (yse_transfer), as long as that lies
+ * past where it would go */
+static int64_t told_frames(struct yse *y)
+{
+	int64_t d = told_frames_now(y);
+	uint64_t at;
+	uint32_t q;
+	if (spot_armed(y, &at, &q)) {
+		uint64_t now = now_raw_ns();
+		int64_t spot = at > now ? rnd((double)(at - now) * (double)y->st->rate / 1e9) : 0;
+		if (spot > d)
+			d = spot;
+	}
+	return d;
+}
+
 /* frames, exact (before the clamp), at the instant after the timeline
  * copy (a read that waited out the holder's write tells the frames as at
  * its end, not at its start) */
-static int64_t told_frames(struct yse *y)
+static int64_t told_frames_now(struct yse *y)
+{
+	uint64_t at;
+	double told = told_exact(y, &at);
+	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
+}
+
+/* the told delay unrounded, and in *at the instant it is told for */
+static double told_exact(struct yse *y, uint64_t *at)
 {
 	struct yse_timeline tl;
 	int ok = tl_read(y, &tl) == 0;
 	uint64_t now = now_raw_ns();
+	*at = now;
 	if (ok) {
 		y->tl_last = tl;
 		y->tl_ok = 1;
 	} else {
 		y->tl_fallbacks++; /* extrapolate from the last good sample: same formula, later now */
 		if (!y->tl_ok)
-			return (int64_t)atomic_load(&y->st->wpos) - y->hide_cur;
+			return (double)atomic_load(&y->st->wpos) - (double)y->hide_cur;
 		tl = y->tl_last;
 	}
 	struct yse_stream *st = y->st;
@@ -410,12 +509,15 @@ static int64_t told_frames(struct yse *y)
 		double keep = (double)st->promise_keep;
 		/* renewed when the consumer applied a latch: its insertion is in e
 		 * from then on and no longer pending, though c_e may not move */
+		/* and when a live re-land moved the end with the shift (silence inserted: e moved,
+		 * c_e did not): the promise's e is the timeline's from then on */
 		if (!y->pr_valid || y->pr_gen != y->gen || y->pr_wpos != tl.c_e || y->pr_latch != tl.latch_applied ||
-		    (double)y->pr_e - x < keep) {
+		    y->pr_shift != tl.hide_shift || (double)y->pr_e - x < keep) {
 			y->pr_valid = 1;
 			y->pr_gen = y->gen;
 			y->pr_wpos = tl.c_e;
 			y->pr_latch = tl.latch_applied;
+			y->pr_shift = tl.hide_shift;
 			y->pr_e = tl.e;
 			uint32_t q = atomic_load_explicit(&st->pr_seq, memory_order_relaxed);
 			atomic_store_explicit(&st->pr_seq, q + 1, memory_order_relaxed);
@@ -430,9 +532,22 @@ static int64_t told_frames(struct yse *y)
 	double ahead = (double)tl.e - x;
 	if (ahead < 0)
 		ahead = 0;
-	double told = ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur + (double)pending;
-	return (int64_t)(told >= 0 ? told + 0.5 : told - 0.5);
+	/* a repay under way (proto 7): the frames written since the timeline counted it are heard
+	 * that much sooner (x0 counts it for those written before) */
+	double sooner = 0;
+	if (tl.repay_ppb > 0 && tl.gen == y->gen && wpos > tl.repay_from) {
+		double r = (double)tl.repay_ppb * 1e-9;
+		double left = (double)tl.repay_left_q32 / 4294967296.0;
+		sooner = (double)(wpos - tl.repay_from) * r / (1.0 + r);
+		if (sooner > left)
+			sooner = left;
+	}
+	/* the live re-lands' shift (proto 5): what they moved the content by, hidden as H is, so
+	 * the told delay never moves at one; published with the end it moved */
+	return ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur - (double)tl.hide_shift + (double)pending - sooner;
 }
+
+static int client_xrun(struct yse *y, snd_pcm_ioplug_t *io);
 
 static int yse_delay(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp)
 {
@@ -449,6 +564,20 @@ static int yse_delay(snd_pcm_ioplug_t *io, snd_pcm_sframes_t *delayp)
 		 * where the pause left it, as a hardware PCM's does */
 		*delayp = y->paused_delay;
 		return 0;
+	}
+	/* The client's underrun (client_xrun: its last frame heard, its stop
+	 * threshold within the buffer): a hardware PCM is in XRUN there and its
+	 * delay call returns -EPIPE (the kernel's snd_pcm_delay: do_pcm_hwsync),
+	 * the state moved by the call that found it. alsa-lib's ioplug hands
+	 * snd_pcm_delay straight to this callback, with no state check of its
+	 * own, so it is said here. The timeline would tell the card's silence
+	 * fill past the last frame (e - X: 24 to 26 frames on the rig, moving
+	 * with the fill), never 0, and a client polling the delay for its end
+	 * never saw it. Kodi's sink ignores the return (its delay stays 0) and
+	 * recovers at its next write, as from the pointer's -EPIPE */
+	if (client_xrun(y, io)) {
+		snd_pcm_ioplug_set_state(io, SND_PCM_STATE_XRUN);
+		return -EPIPE;
 	}
 	int64_t d = told_frames(y);
 	if (d < (int64_t)y->clamp_frames)
@@ -483,6 +612,16 @@ static int yse_pause(snd_pcm_ioplug_t *io, int enable)
 	} else {
 		y->paused = 0;
 		y->pr_valid = 0; /* the carrier ran on: a new promise from the timeline */
+		/* the stall bound counts from the resume (engine_stalled): the time paused is no
+		 * stall. Its count stood at the last pointer read before the pause, and nothing
+		 * reads the pointer while paused; a read right after the resume, the engine not
+		 * yet taking the stream again (the core's hold on the renderer route released a
+		 * holder tick later), counted the whole pause: the renderer's output, paused 4.0 s
+		 * in a long hold on the rig, was put in XRUN at its resume and what it held cut.
+		 * The core's wait on purpose counts from the resume as well (waits_ns): a pause
+		 * longer than YSE_CORE_WAIT_MOST_NS counted into it bounded the wait at once */
+		y->r_seen_ns = 0;
+		y->waits_ns = 0;
 		atomic_store(&y->st->state, YSE_ST_RUNNING);
 	}
 	if (y->verbose)
@@ -534,29 +673,46 @@ static int64_t unplayed(struct yse *y)
 	double ahead = (double)tl.e_client - x;
 	if (ahead < 0)
 		ahead = 0;
-	return (int64_t)wpos - (int64_t)c_e + (int64_t)ahead;
+	/* c_e past wpos: a drop runs (a landing's, or a live re-land's larger than the player
+	 * had written) and takes the player's frames as it writes them, none of them played.
+	 * What it owes the drop is no frame of its own unplayed, nor one played: what plays
+	 * meanwhile is what the engine has ahead, and the player's underrun is that running out */
+	int64_t written = (int64_t)wpos - (int64_t)c_e;
+	if (written < 0)
+		written = 0;
+	return written + (int64_t)ahead;
+}
+
+/* the stall bound for this stream (see CORE_CUT_NET_NS) */
+static uint64_t stall_ns(const struct yse_stream *st)
+{
+	uint64_t hang = st->ring_frames > st->period_frames && st->rate
+		? (uint64_t)(st->ring_frames - st->period_frames) * 1000000000ull / st->rate / 2 : 0;
+	return CORE_CUT_NET_NS + hang;
 }
 
 /* The engine took nothing from a running stream with frames waiting for
  * longer than any route takes (a defect: on the box a stream left on the
  * renderer route with no renderer was never read, and Kodi's sink waited in
  * poll for ever, its flushes and inits timing out). Reported as an xrun, so
- * the player recovers (it prepares again), and said as the defect it is. */
+ * the player recovers (it prepares again), and said as the defect it is.
+ * Counted only while the core that owns the stream says it waits on nothing
+ * (yse_stream.core_waits): a wait the core makes on purpose is no stall
+ * (build 30d on the box, the bound with no such word: a DEFECT 2.1 to 2.2 s
+ * into every film start and seek, an xrun, the sound 2 s late). On unless the
+ * config says "stall_bound false". */
 static int engine_stalled(struct yse *y, uint64_t now)
 {
-	/* Off unless the config asks for it. Build 30d on the box: Kodi fills
-	 * the ring and starts the PCM, then waits for its picture (caching)
-	 * before its clock runs; the engine takes nothing meanwhile, as meant,
-	 * and the bound took that for a stall at every film start and seek
-	 * (DEFECT after 2.1-2.2 s, an xrun, the sound 2 s late). It stays off
-	 * until the core says when it waits on purpose. */
 	if (!y->stall_bound)
 		return 0;
 	if (atomic_load(&y->st->state) != YSE_ST_RUNNING) {
 		y->r_seen_ns = 0;
+		y->waits_ns = 0;
 		return 0;
 	}
 	uint64_t w = atomic_load(&y->st->wpos), r = atomic_load(&y->st->rpos);
+	/* a core gone leaves its word behind: the holder takes the stream (owner) */
+	uint32_t waits = atomic_load(&y->st->owner) == YSE_OWNER_CORE ? atomic_load(&y->st->core_waits) : 0;
 	/* the engine still playing what it took of this stream (its timeline
 	 * running in this generation, past it frames it took and has not played)
 	 * is not stalled: a full ring then is the player waiting for room, as a
@@ -570,16 +726,27 @@ static int engine_stalled(struct yse *y, uint64_t now)
 			x += (double)(now - tl.t0_ns) * 4294967296.0 / (double)tl.ns_per_frame_q32;
 		playing = (double)tl.e_client > x;
 	}
-	if (w == r || playing || !y->r_seen_ns || r != y->r_seen) {
+	/* (a wait on purpose restarts the count: the bound counts from its end, or from the longest
+	 * the core waits on purpose, YSE_CORE_WAIT_MOST_NS: a word it never takes back, its read
+	 * position unmoved, held Kodi's write 22 to 113 s on the box, 12-09. Past it the timeline
+	 * the wait tells, running on past what the player wrote, is no playing either: a
+	 * renderer-latency hold tells the player's frames played from its start on, unread) */
+	if (!waits || w == r || r != y->r_seen)
+		y->waits_ns = 0;
+	else if (!y->waits_ns)
+		y->waits_ns = now;
+	int waits_bounded = waits && y->waits_ns && now - y->waits_ns > YSE_CORE_WAIT_MOST_NS;
+	if (w == r || ((playing || waits) && !waits_bounded) || !y->r_seen_ns || r != y->r_seen) {
 		y->r_seen = r;
 		y->r_seen_ns = now;
 		return 0;
 	}
-	if (now - y->r_seen_ns < STALL_NS)
+	if (now - y->r_seen_ns < stall_ns(y->st))
 		return 0;
 	if (!y->xrun)
-		SNDERR("yse: DEFECT: the engine took nothing from this stream for %.1f s (%llu frames waiting): an xrun, so the player recovers",
-		       (now - y->r_seen_ns) / 1e9, (unsigned long long)(w - r));
+		SNDERR("yse: DEFECT: the engine took nothing from this stream for %.1f s (%llu frames waiting%s): an xrun, so the player recovers",
+		       (now - (waits_bounded ? y->waits_ns : y->r_seen_ns)) / 1e9, (unsigned long long)(w - r),
+		       waits_bounded ? ", the core saying it waits past the longest it waits" : "");
 	return 1;
 }
 
@@ -679,22 +846,24 @@ static void wait_cut(struct yse *y, uint32_t seq)
 	}
 }
 
-static void check_page(struct yse *y, uint64_t w)
+/* 1: the player's flush mark (a FLUSH latch at w: new content from it) */
+static int check_page(struct yse *y, uint64_t w)
 {
 	uint32_t f, g, m;
 	if (!page_marks_mode(y, &f, &g, &m))
-		return;
+		return 0;
 	y->kp_mode = m;
 	if (f != y->kp_flush) {
 		y->kp_flush = f;
 		y->kp_gen = g;
 		latch_push(y, YSE_LATCH_FLUSH, w);
 		wait_cut(y, atomic_load(&y->st->latch_seq));
-		return;
+		return 1;
 	}
 	if (g != y->kp_gen)
 		latch_push(y, YSE_LATCH_LAND, w);
 	y->kp_gen = g;
+	return 0;
 }
 
 static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channel_area_t *areas,
@@ -737,7 +906,43 @@ static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channe
 		atomic_store_explicit(&st->wpos, w, memory_order_release);
 	/* the first transfer after the player's flush or generation mark is the
 	 * boundary: its first frame is the first one after it */
-	check_page(y, w);
+	int flushed = check_page(y, w);
+	/* a content start (a generation's first write, or the first after the
+	 * flush mark), the timed start's first frame if the engine answered one
+	 * since the last: carrier ahead of it up to the instant answered (a SPOT
+	 * latch, after any cut the page's marks made above), so it plays there,
+	 * as the delay told it */
+	uint64_t spot_at;
+	uint32_t spot_q;
+	int content_start = w == 0 || flushed;
+	int spot = content_start && spot_armed(y, &spot_at, &spot_q);
+	if (content_start)
+		y->content_ns = now_raw_ns();
+	if (spot) {
+		y->spot_done = spot_q;
+		/* the instant answered against where a frame written now plays, both at the one
+		 * instant the told delay is for and unrounded: read a little later, or each rounded,
+		 * a first frame on the instant to a fraction of a frame was said 1 frame late
+		 * (0.02 ms; the rig under a full suite's load, the frame measured on time) */
+		uint64_t now;
+		double told = told_exact(y, &now);
+		double want = ((double)spot_at - (double)now) * (double)st->rate / 1e9;
+		int64_t n = rnd(want - told);
+		/* at the content start it is for (w: 0 after a prepare, the flush mark's
+		 * position after a flush), a position latch as a LAND is: the core applies
+		 * it there and never stops a bitstream unit short for it */
+		if (n > 0)
+			latch_push_spot(y, YSE_LATCH_SPOT, w, n);
+		/* (a timed start placed as answered is the normal case: said when verbose; one
+		 * that came too late is the defect, said always) */
+		if (n >= 0) {
+			if (y->verbose)
+				fprintf(stderr, "yse: timed start %u: the first frame %.2f ms after where it would go, at the instant answered (%.2f ms from now)\n",
+					spot_q, (double)n * 1e3 / st->rate, want * 1e3 / st->rate);
+		} else
+			SNDERR("yse: DEFECT: timed start %u: the first frame came %.2f ms too late for the instant answered: it plays that much after it",
+			       spot_q, (double)-n * 1e3 / st->rate);
+	}
 	const uint8_t *src = (const uint8_t *)areas[0].addr + (areas[0].first + areas[0].step * (offset + skip)) / 8;
 	ring_put(y, w, src, size - skip);
 	atomic_store_explicit(&st->wpos, w + size - skip, memory_order_release);
@@ -900,6 +1105,7 @@ static int yse_prepare_do(snd_pcm_ioplug_t *io)
 	}
 	y->xrun = 0;
 	y->r_seen_ns = 0;
+	y->waits_ns = 0;
 	page_map(y);
 	/* Order: state, wpos, the GEN latch and generation, the consumer's
 	 * acknowledgement. wpos goes to 0 first (B16 had it last): a consumer
@@ -1274,6 +1480,7 @@ SND_PCM_PLUGIN_DEFINE_FUNC(yse)
 	if (!y)
 		return -ENOMEM;
 	y->sock = y->memfd = y->evfd = y->tfd = -1;
+	y->stall_bound = 1;
 	snprintf(y->holder_path, sizeof(y->holder_path), "%s", YSE_HOLDER_SOCK_DEFAULT);
 	snprintf(y->ctl_name, sizeof(y->ctl_name), "hw:CARD=YSE");
 	snprintf(y->codec_ctl, sizeof(y->codec_ctl), "Audio Codec");

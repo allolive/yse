@@ -189,6 +189,75 @@ fn on_the_renderer_route_the_delay_is_exact() {
     assert!(e.skipped_unplayed <= 1, "{}", e.skipped_unplayed);
 }
 
+/// An Off whose takeover of the renderer's output backend comes late: the renderer's output
+/// closed 6 ms before its BYE (the stub's --close-before-bye-ms), so the output's stream lets go
+/// of its backend and the player's stream posts its ASSIGN only at the BYE, as the rig under
+/// load met (12-07: the output let go, its STREAM_GONE, then the ASSIGN; "a switch left a hole:
+/// [(192148, 84)]"). The output's DMA plays on meanwhile and the holder pads it as it runs low;
+/// those pads are no frame of the renderer's: the player's stream follows the renderer's last
+/// frame, the pads not yet played cut, nothing skipped. Taken for the end of what was committed
+/// (the ASSIGN's), they played before its first frame, which the told timeline had placed after
+/// them: the content skipped as many frames as the pads
+#[test]
+fn a_late_takeover_at_an_off_skips_no_content() {
+    let Some(mut rig) = Rig::new("render_late_takeover", &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "1500", "--close-before-bye-ms", "6"]);
+    let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "4"]].concat());
+    std::thread::sleep(Duration::from_millis(1000));
+    rig.go("r");
+    wait_for(&rig, "core.log", "to the renderer", 1, 5);
+    wait_for(&rig, "core.log", "from the renderer", 1, 8);
+    let _ = stub.wait();
+    assert!(c.wait().unwrap().success());
+    let rig_core = rig.read("core.log");
+    rig.stop();
+    let played = Played::new(&rig.output());
+    let (lost, dup, at) = holes(&played);
+    let holder = rig.read("holder.log");
+    let pads: Vec<&str> = holder.lines().filter(|l| l.contains("pad frames past the last core frame cut at the assign")).collect();
+    eprintln!("late takeover: {pads:?}; content lost {lost} in {at:?}, played twice {dup}");
+    // the output's DMA padded past its last frame before the player's stream took it over
+    assert!(!pads.is_empty(), "{holder}");
+    assert!(rig_core.contains("from the renderer: its next frame plays"), "{rig_core}");
+    assert_eq!(dup, 0, "no content plays twice");
+    // nothing skipped at the splice or the takeover (as the test below)
+    assert!(at.is_empty(), "a switch left a hole: {at:?}");
+}
+
+/// The On's splice at every phase of the renderer's output frames against the direct
+/// backend's (YSE_CORE_FAULT=shadow-phase:F; the landing's fraction follows it). The splice put
+/// the renderer's output frame the clock gave for the direct write end, rounded: off by the
+/// landing's own rounding and, with the integer pointer, by up to a frame more, so it stepped a
+/// frame whenever those passed half a frame (2 runs in 4 on the rig, "(74494, 1)"). Corrected by
+/// the landing's rounding, on the pointer's line, it lands on the content frame that follows
+/// the direct stream's last at every phase: nothing skipped or played twice at either switch
+#[test]
+fn the_on_splice_skips_and_doubles_no_frame_at_any_phase() {
+    for f in ["0.05", "0.3", "0.5", "0.7", "0.95"] {
+        let tag = format!("render_on_phase_{}", &f[2..]);
+        let Some(mut rig) = Rig::new(&tag, &fakes(), CORE).rt() else { return };
+        rig.reap_core();
+        let fault = format!("shadow-phase:{f}");
+        rig.start_core_env(&[("YSE_CORE_FAULT", &fault)]);
+        let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", "1500"]);
+        let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "4"]].concat());
+        std::thread::sleep(Duration::from_millis(1000));
+        rig.go("r");
+        wait_for(&rig, "core.log", "to the renderer", 1, 5);
+        wait_for(&rig, "core.log", "from the renderer", 1, 8);
+        let _ = stub.wait();
+        assert!(c.wait().unwrap().success());
+        let rig_core = rig.read("core.log");
+        rig.stop();
+        let played = Played::new(&rig.output());
+        let (lost, dup, at) = holes(&played);
+        let splice = rig_core.lines().find(|l| l.contains("spliced to the renderer at client frame")).unwrap_or("").to_string();
+        eprintln!("phase {f}: content lost {lost} in {at:?}, played twice {dup}; {splice}");
+        assert!(!splice.is_empty() && !splice.contains("(idle)"), "{tag}: {rig_core}");
+        assert_eq!((lost, dup), (0, 0), "{tag}: a switch skipped or doubled content: {at:?}");
+    }
+}
+
 #[test]
 fn virtual_sound_on_and_off_mid_stream_keep_the_timeline() {
     let Some(mut rig) = Rig::new("render_switch", &fakes(), CORE).rt() else { return };
@@ -234,14 +303,12 @@ fn virtual_sound_on_and_off_mid_stream_keep_the_timeline() {
     assert_eq!(codecs_after, 0, "Off: the file says no renderer");
     assert_eq!(dup, 0, "no content plays twice");
     // The Off in the renderer's own format takes its backend over, make before break: no gap in
-    // what played, and the content goes on from the frame the renderer route told for the
-    // takeover's instant. That told frame is exact to RENDER_EXACT_FRAMES against what the
-    // renderer's output really played, so the content may step by at most one whole frame
-    // there (measured: 0 in 2 of 4 runs, 1 in 2)
-    // and the On in the renderer's own format is make before break too (engine/mbb.rs): the
-    // player plays direct until the renderer's output carries it, then the splice, a step of a
-    // frame at most there as well
-    assert!(at.iter().all(|h| h.1 <= 1), "a switch left a hole: {at:?}");
+    // what played, and the content goes on from the frame after the renderer's last. The On in
+    // the renderer's own format is make before break too (engine/mbb.rs): the player plays
+    // direct until the renderer's output carries it, then the splice, on the frame after the
+    // direct stream's last. No frame skipped or played twice at either (a step of one at the On
+    // was allowed here, 2 runs in 4: the splice's rounding, `the_on_splice_skips_and_doubles_no_frame_at_any_phase`)
+    assert!(at.is_empty(), "a switch left a hole: {at:?}");
     let at: Vec<(u32, u64)> = at.iter().copied().filter(|h| h.1 > 1).collect();
     // (and the heard-time step of that frame, none: under a frame, its content's step is not one)
     // (the takeover's instant stays one of the switches the samples across it are judged at)
@@ -347,39 +414,47 @@ fn heard_while_gone(dir: &std::path::Path, played: &Played) -> (u64, u64) {
 /// A renderer that dies (no BYE) mid-stream. Never silence while the content can play
 /// (12-01): the stream goes direct at once, the dead output's backend taken over from
 /// its last frame, until a renderer is back, which takes it again make before break; the
-/// player never stalls
+/// player never stalls. Its death is timed from the player's stream (its first ring): timed
+/// from its own start, it died before the player existed in a full suite (12-06), the
+/// renderer coming back spawned before the player waiting 2.6 s for rtkit's burst limit.
+/// Forced once (that renderer's grant held 3 s)
 #[test]
 fn a_renderer_that_dies_sends_the_stream_direct_until_it_is_back() {
-    let Some(mut rig) = Rig::new("render_dies", &fakes(), CORE).rt() else { return };
-    let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500"]);
-    wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    // the renderer that comes back: real-time now, connecting when told (in a
-    // full suite run rtkit's burst limit made one spawned here wait 4.1 s for
-    // its grant: it came back after the stream had ended)
-    let mut r2 = rig.stub_spawn_gated("r2", &["--lead-ms", "10", "--declared-ms", "20"]);
-    let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "5"]].concat());
-    seen_at(&rig, "core.log", "renderer lost", 10);
-    let _ = r1.wait();
-    std::thread::sleep(std::time::Duration::from_millis(1000));
-    rig.go("r2");
-    seen_at(&rig, "core.log", "renderer back", 10);
-    let st = c.wait().unwrap();
-    assert!(st.success(), "{}", rig.read("c.stderr"));
-    let _ = r2.kill();
-    let _ = r2.wait();
-    let core = rig.read("core.log");
-    let log = rig.client_log("c");
-    rig.stop();
-    assert!(core.contains("from the renderer"), "the stream went direct: {core}");
-    assert!(!core.contains("renderer detached"), "{core}");
-    let played = Played::new(&rig.output());
-    let (during, after) = heard_while_gone(&rig.dir, &played);
-    let stall = log.samples.windows(2).map(|w| (w[1].t1 - w[0].t2) as f64 / 1e6).fold(0.0, f64::max);
-    eprintln!("renderer dies: content heard while it was gone {during}, after it was back {after}; the client's longest stall {stall:.1} ms");
-    assert!(during > 24_000, "the stream heard direct while the renderer was gone: {during}");
-    assert!(after > 48_000, "it plays again once a renderer is back: {after}");
-    assert!(stall < 200.0, "the player never stalled: {stall}");
-    assert_eq!((log.write_errors, log.negative), (0, 0));
+    for (tag, held) in [("render_dies", 0), ("render_dies_rt_late", 3000)] {
+        let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+        let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500", "--from-ring"]);
+        wait_for(&rig, "core.log", "renderer attached", 1, 5);
+        // the renderer that comes back: real-time now, connecting when told (in a
+        // full suite run rtkit's burst limit made one spawned here wait 4.1 s for
+        // its grant: it came back after the stream had ended)
+        if held > 0 {
+            rig.hold_rt("r2", held);
+        }
+        let mut r2 = rig.stub_spawn_gated("r2", &["--lead-ms", "10", "--declared-ms", "20"]);
+        let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "5"]].concat());
+        seen_at(&rig, "core.log", "renderer lost", 10);
+        let _ = r1.wait();
+        std::thread::sleep(std::time::Duration::from_millis(1000));
+        rig.go("r2");
+        seen_at(&rig, "core.log", "renderer back", 10);
+        let st = c.wait().unwrap();
+        assert!(st.success(), "{tag}: {}", rig.read("c.stderr"));
+        let _ = r2.kill();
+        let _ = r2.wait();
+        let core = rig.read("core.log");
+        let log = rig.client_log("c");
+        rig.stop();
+        assert!(core.contains("from the renderer"), "{tag}: the stream went direct: {core}");
+        assert!(!core.contains("renderer detached"), "{tag}: {core}");
+        let played = Played::new(&rig.output());
+        let (during, after) = heard_while_gone(&rig.dir, &played);
+        let stall = log.samples.windows(2).map(|w| (w[1].t1 - w[0].t2) as f64 / 1e6).fold(0.0, f64::max);
+        eprintln!("{tag}: content heard while it was gone {during}, after it was back {after}; the client's longest stall {stall:.1} ms");
+        assert!(during > 24_000, "{tag}: the stream heard direct while the renderer was gone: {during}");
+        assert!(after > 48_000, "{tag}: it plays again once a renderer is back: {after}");
+        assert!(stall < 200.0, "{tag}: the player never stalled: {stall}");
+        assert_eq!((log.write_errors, log.negative), (0, 0), "{tag}");
+    }
 }
 
 /// a kept rig of the test above read again (YSE_RIG_DIR=<its dir> cargo test
@@ -400,7 +475,7 @@ fn reread_a_kept_render_dies_rig() {
 #[test]
 fn a_lost_renderer_and_virtual_sound_off_send_the_stream_direct() {
     let Some(mut rig) = Rig::new("render_lost_off", &fakes(), CORE).rt() else { return };
-    let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500"]);
+    let mut r1 = rig.stub_spawn("r1", &["--lead-ms", "10", "--declared-ms", "20", "--die-after-ms", "1500", "--from-ring"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let mut c = rig.client_spawn("c", &[PCM, &["--seconds", "4"]].concat());
     seen_at(&rig, "core.log", "renderer lost", 10);
@@ -592,7 +667,7 @@ fn g_refresh(line: &str) -> f64 {
 fn virtual_sound_off_with_a_cut_untaken_moves_the_stream_to_a_backend() {
     for (tag, how) in [("render_off_cut", "--bye-after-ms"), ("render_dies_cut", "--die-after-ms")] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
-        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--freeze-after-ms", "1800", how, "2300"]);
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--freeze-after-ms", "1800", how, "2300", "--from-ring"]);
         wait_for(&rig, "core.log", "renderer attached", 1, 5);
         let page = rig.page.display().to_string();
         let (out, log) = rig.client("c", &[PCM, &["--seconds", "5", "--page", &page, "--script", "2.0:flush"]].concat());
@@ -625,12 +700,26 @@ fn virtual_sound_off_with_a_cut_untaken_moves_the_stream_to_a_backend() {
 /// answered, the release on its way). Either way the engine finishes what it
 /// was doing without the renderer: the timed start is answered, the stream
 /// goes to a backend and plays, the player never stalls, no safety net fires.
+/// The BYE is timed from the player's stream (the renderer's first ring), not from the
+/// renderer's start: in a full suite (12-06) the player's real-time grant waited 6.7 s for
+/// rtkit's burst limit, the BYE timed from the renderer's start came before the player played,
+/// and the moment asked for was never reached. Forced here once (the player's grant held 3 s)
 #[test]
 fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_player_waiting() {
-    // (tag, the player's pause: at s, for ms, then a timed restart; the renderer's bye, ms after it started)
-    for (tag, script, bye) in [("render_off_held", "1.5:stopt:900", "1900"), ("render_off_tstart", "1.0:stopt:300", "1500")] {
+    // (tag, the player's pause: at s, for ms, then a timed restart; the renderer's bye, ms after
+    // its first ring; how long its output stays open after its BYE; the player's real-time grant
+    // held, ms)
+    for (tag, script, bye, linger, held) in [
+        ("render_off_held", "1.5:stopt:900", "1900", "0", 0),
+        ("render_off_held_linger", "1.5:stopt:900", "1900", "30", 0),
+        ("render_off_tstart", "1.0:stopt:300", "1500", "0", 0),
+        ("render_off_held_rt_late", "1.5:stopt:900", "1900", "0", 3000),
+    ] {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
-        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", bye]);
+        let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--bye-after-ms", bye, "--linger-ms", linger, "--from-ring"]);
+        if held > 0 {
+            rig.hold_rt("c", held);
+        }
         wait_for(&rig, "core.log", "renderer attached", 1, 5);
         let page = rig.page.display().to_string();
         let start = rig.start_file().display().to_string();
@@ -650,7 +739,7 @@ fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_playe
         // the moment asked for was the moment reached: Off while the pause hold
         // holds the renderer's output (the stream then held on the backend
         // before the restart), or after the timed start
-        if tag == "render_off_held" {
+        if tag.starts_with("render_off_held") {
             assert!(stopped < detached && detached < started, "{tag}: Off came while paused: {core}");
             assert!(core.contains("the pause hold ends (the renderer detached)"), "{tag}: {core}");
             assert!(core.rfind("held at the clock's stop").is_some_and(|h| h > detached && h < started), "{tag}: held on the backend before the restart: {core}");
@@ -659,21 +748,15 @@ fn virtual_sound_off_during_a_hold_or_after_a_timed_start_never_leaves_the_playe
         }
         // Off during the pause hold: on from the first frame not heard, none
         // lost, none twice (the renderer's held output, cut with it, was
-        // never heard). Off after a timed start: the lead-in (500 ms of what
-        // was heard before the stop) plays again, by design; the move to the
-        // backend keeps the timeline and skips its reopen gap (15 ms, the
-        // switch's design: vs.rs), so every lead-in frame is heard twice but
-        // those the gap skipped
+        // never heard). Off after a timed start: the un-pause replayed
+        // nothing, and the move to the backend keeps the timeline: taken over
+        // in the same format (make before break), the player's next frame
+        // placed where the renderer's last ends, none lost and none twice
         let leadin: u64 = text.lines().find_map(|l| l.split_whitespace().skip_while(|w| *w != "leadin").nth(1)?.parse().ok()).unwrap_or(0);
-        if tag == "render_off_held" {
-            assert_eq!((lost, dup), (0, 0), "{tag}: content lost or played twice at the move");
-        } else {
-            // taken over in the same format (make before break): the lead-in twice, and no gap;
-            // the content's step at the takeover within the renderer route's exactness (a frame)
-            assert_eq!(leadin, 24_000, "{tag}: {text}");
-            assert_eq!(dup, leadin, "{tag}: the lead-in twice");
-            assert!(lost <= 1, "{tag}: no gap at a takeover: {lost}");
+        if !tag.starts_with("render_off_held") {
+            assert_eq!(leadin, 0, "{tag}: nothing replayed: {text}");
         }
+        assert_eq!((lost, dup), (0, 0), "{tag}: content lost or played twice at the move");
         assert!(text.contains("timedstart"), "{tag}: the un-pause was answered: {text}");
         assert!(out.status.success() && !err.contains("no acknowledgement") && !err.contains("DEFECT"), "{tag}: {err}");
         assert!(!core.contains("DEFECT"), "{tag}: a safety net fired: {core}");
@@ -763,6 +846,9 @@ fn a_drain_on_the_renderer_route_ends_when_the_last_frame_is_heard() {
 /// reached (its read-to-heard latency that much longer, up to half a pass of
 /// its 1 ms either side of its mean)
 const READ_TICK_FRAMES: f64 = 48.0;
+/// the core's tick and the lateness it is allowed (engine.rs Config: tick_ns, core_late_ns):
+/// a mapping the renderer published is in the told delay from this long after at the latest
+const MAP_TAKEN_NS: u64 = 1_000_000 + 4_000_000;
 
 /// The told delay's steps, sample to sample: the instant the next frame is
 /// told heard (the delay call's middle plus the delay) moves by the frames
@@ -821,12 +907,19 @@ fn a_start_on_a_renderer_slow_to_map_tells_a_continuous_delay() {
     rig.stop();
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |s| s.t1);
-    // a delay read before the mapping reads the reads' line; one read after it, the mapping
-    let exact = |t: u64| if t < t_map { RENDER_EXACT_FRAMES + READ_TICK_FRAMES } else { RENDER_EXACT_FRAMES };
+    // A delay read before the mapping reads the reads' line; one read after the core took it,
+    // the mapping. The core reads the stand-in's mapping at its next tick, which comes within a
+    // tick and the lateness it is allowed (MAP_TAKEN_NS) after the stand-in published it: a
+    // delay read in between still reads the line. Given the mapping's exactness from the
+    // instant it was published, the step from the last read on the line (a read 30 us after
+    // it, the core not ticked yet) to the first on the mapping was bound to 3.02 frames where
+    // the line's own exactness allows 51: +3.76 failed it, whenever one of the delay reads, 50 ms
+    // apart, fell into that window
+    let exact = |t: u64| if t < t_map + MAP_TAKEN_NS { RENDER_EXACT_FRAMES + READ_TICK_FRAMES } else { RENDER_EXACT_FRAMES };
     let steps = told_steps(&log, t0 + 30_000_000, t0 + 3_000_000_000, exact);
     let worst = steps.iter().copied().max_by(|a, b| (a.1.abs() - a.2).partial_cmp(&(b.1.abs() - b.2)).unwrap()).unwrap();
     let part = |f: &dyn Fn(u64) -> bool| ClientLog { samples: log.samples.iter().copied().filter(|s| s.t1 > t0 + 30_000_000 && f(s.t1)).collect(), opens: log.opens.clone(), ..Default::default() };
-    let (before, after) = (part(&|t| t < t_map), part(&|t| t >= t_map));
+    let (before, after) = (part(&|t| t < t_map + MAP_TAKEN_NS), part(&|t| t >= t_map + MAP_TAKEN_NS));
     let (eb, ea) = (delay_errors(&played, &before, clamp_of(&before)), delay_errors(&played, &after, clamp_of(&after)));
     let (lost, dup, at) = holes(&played);
     eprintln!(

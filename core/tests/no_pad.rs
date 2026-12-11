@@ -32,7 +32,7 @@ fn inside(p: &Played) -> (u64, usize, u64) {
 /// margin covers a first late tick up to the configured lateness).
 #[test]
 fn late_holder_and_core_ticks_never_put_a_zero_into_a_playing_stream() {
-    let r = run("no_pad_late", true);
+    let Some(r) = run("no_pad_late", true) else { return };
     assert!(r.grown.iter().any(|l| l.contains("the holder ticked")), "no late holder tick measured: {:?}", r.grown);
     assert!(r.grown.iter().any(|l| l.contains("a tick ")), "no late core tick measured: {:?}", r.grown);
     assert!(r.floor > 0, "the renderer never saw a floor");
@@ -46,7 +46,7 @@ fn late_holder_and_core_ticks_never_put_a_zero_into_a_playing_stream() {
 /// for, measured: under the same ticks the old level runs dry.
 #[test]
 fn at_the_old_level_the_same_late_ticks_run_dry_counted_and_nothing_is_padded() {
-    let r = run("no_pad_old", false);
+    let Some(r) = run("no_pad_old", false) else { return };
     assert_eq!((r.pad, r.runs), (0, 0), "{}", r.holder);
     assert!(r.dry > 0 && r.fill > 0, "the old level never ran dry under the late ticks: the test does not measure what the floor is for");
     assert_eq!(r.dry, r.holder.matches("DEFECT backend").count());
@@ -65,7 +65,8 @@ struct Run {
     _rig: Rig,
 }
 
-fn run(tag: &str, floor: bool) -> Run {
+/// None: the rig is not real-time (`Rig::rt`, said), the test skipped
+fn run(tag: &str, floor: bool) -> Option<Run> {
     let shim = build_dir().join("late_shim.so").display().to_string();
     // SAFETY: the only test in this binary that sets them; set before any process starts
     unsafe {
@@ -76,7 +77,7 @@ fn run(tag: &str, floor: bool) -> Run {
         std::env::set_var("YSE_LATE_HOLDER_TICK_EVERY", "1100");
     }
     let fakes = vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 128 }];
-    let mut rig = Rig::new(tag, &fakes, CORE).rt().expect("a real-time rig");
+    let mut rig = Rig::new(tag, &fakes, CORE).rt()?;
     let mut stub = rig.stub_spawn("r", &["--lead-ms", "20", "--declared-ms", "100", "--codecs", "0x1bc", "--paced", "384", "--paced-floor", if floor { "1" } else { "0" }, "--block", "512"]);
     let t0 = std::time::Instant::now();
     while !rig.read("core.log").contains("renderer attached") {
@@ -96,5 +97,5 @@ fn run(tag: &str, floor: bool) -> Run {
     let played = Played::new(&rig.output());
     let (pad, runs, fill) = inside(&played);
     eprintln!("{tag}: lead grown: {grown:?}\nrenderer floor: {floors:?}\ninside the stream: {pad} pad frames in {runs} run(s), {fill} frames of silence fill; {dry} dry defect(s), {starves} renderer underrun(s)");
-    Run { grown, floor: floors.len(), dry, starves, pad, runs, fill, holder, _rig: rig }
+    Some(Run { grown, floor: floors.len(), dry, starves, pad, runs, fill, holder, _rig: rig })
 }

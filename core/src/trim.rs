@@ -419,6 +419,11 @@ impl RenderRate {
         self.law.reanchor();
     }
 
+    /// the drift's next derivative taken from here (a live re-land), the displacement kept
+    pub fn reanchor_drift(&mut self) {
+        self.law.reanchor();
+    }
+
     /// the output clock's drift it measured (positive: the audio later and later)
     pub fn drift(&self) -> f64 {
         self.law.drift

@@ -67,7 +67,7 @@ fn a_pause_after_the_lead_grew_resumes_where_told() {
         std::env::set_var("YSE_LATE_HOLDER_TICK_EVERY", "5000");
         std::env::set_var("YSE_LATE_HOLDER_TICK_UNTIL", "5000");
     }
-    let mut rig = Rig::new("lead_sync_pause", &[Fake { name: "yfake_a", ppm: 30.0, fifo: 128 }], CORE).rt().expect("a real-time rig");
+    let Some(mut rig) = Rig::new("lead_sync_pause", &[Fake { name: "yfake_a", ppm: 30.0, fifo: 128 }], CORE).rt() else { return };
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
     let mut stub = rig.stub_spawn("r", &["--lead-ms", "20", "--declared-ms", "100", "--codecs", "0x1bc", "--paced", "384", "--block", "512"]);
