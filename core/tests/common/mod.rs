@@ -1095,16 +1095,92 @@ impl ClientLog {
     }
 }
 
-/// the PCM content index the client writes: (seg, index) or None (silence, pad)
+/// the PCM content index the client writes: (seg, index) or None (silence, pad). Channel 1
+/// (a frame with room for it) carries the tag's complement, or the client's ramp (`--ramp`:
+/// [`ramp_of`]); a frame read between two (the HDMI copy's speed) is neither, to the bit
 pub fn content(frame: &[u8]) -> Option<(u32, u32)> {
     let v = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
     if v & 0x8000_0000 == 0 {
         return None;
     }
-    if frame.len() >= 8 && u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]) != !v {
-        return None;
+    if frame.len() >= 8 {
+        let w = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        if w != !v && w as i32 != ramp_of(v & 0xff_ffff) {
+            return None;
+        }
     }
     Some(((v >> 24) & 0x7f, v & 0xff_ffff))
+}
+
+/// The ramp's period, frames (`--ramp`, test/yse_kodi_client.c RAMP_PERIOD)
+pub const RAMP_PERIOD: u32 = 4096;
+/// The ramp's step, a frame (test/yse_kodi_client.c RAMP_STEP)
+pub const RAMP_STEP: i32 = 256;
+
+/// The client's ramp for content index `idx` (`--ramp`, S32 with 2 channels or more, on channel
+/// 1 in place of the tag's complement): the index's place in its period of `RAMP_PERIOD` frames,
+/// `RAMP_STEP` a frame, centred on 0. A stream read between its frames (the HDMI copy's sinc)
+/// reads a ramp as the place it read at, where the tag, its 32 bits read as one sample near full
+/// scale, comes out anywhere in the index (the sinc's gain at 0 Hz is 1 to 5.8e-6 a row, which
+/// at full scale is some 12 000 of the tag's steps, its segment bits included:
+/// `a_ramp_read_between_its_frames_says_where` measures both). Small, the ramp keeps that to a
+/// small part of a frame, and its step keeps the output's own rounding (half a step) as small
+pub fn ramp_of(idx: u32) -> i32 {
+    (idx % RAMP_PERIOD) as i32 * RAMP_STEP - (RAMP_PERIOD as i32 / 2) * RAMP_STEP
+}
+
+/// How far from the ramp's wrap a frame read between two is read as a place: the sinc reads
+/// `HALF` frames each side (resample.rs), so within them of the wrap it reads across it
+pub const RAMP_EDGE: f64 = yse_core::resample::HALF as f64 + 1.0;
+
+/// The most a place read off a ramp is off where it was read, frames: 0.0135 measured at the
+/// copy's speeds (`a_ramp_read_between_its_frames_says_where`), the sinc's gain at 0 Hz times the
+/// ramp's half period its most
+pub const RAMP_READ_OFF: f64 = 0.05;
+
+/// Where frames of the client's content were read, one after another as a device played them
+/// (`next`): a frame as written is its index ([`content`]); a ramp frame read between two
+/// (`--ramp`, the HDMI copy's speed) is the place its ramp says, in the period of the place read
+/// before it. Each frame read moves the place by one to the speed's most (`resample::MOST`);
+/// silence to the bit (pads, a placement's silence) by none. The tag of a frame read between two
+/// cannot name the period (`ramp_of`), so a frame as written anchors the reading:
+/// every placement's first frame is one (read from a whole frame)
+#[derive(Default)]
+pub struct RampReader {
+    /// the last place read (seg, place) and the frames read since (silence not counted)
+    last: Option<(u32, f64, u64)>,
+}
+
+impl RampReader {
+    pub fn next(&mut self, frame: &[u8]) -> Option<(u32, f64)> {
+        if let Some((s, i)) = content(frame) {
+            self.last = Some((s, i as f64, 0));
+            return Some((s, i as f64));
+        }
+        if frame.iter().all(|&b| b == 0) {
+            return None;
+        }
+        let (seg, at, since) = self.last.as_mut().map(|l| { l.2 += 1; *l })?;
+        if frame.len() < 8 || u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]) & 0x8000_0000 == 0 {
+            return None;
+        }
+        let r = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
+        let period = RAMP_PERIOD as f64;
+        let f = (r as f64 + period / 2.0 * RAMP_STEP as f64) / RAMP_STEP as f64;
+        if !(RAMP_EDGE..=period - RAMP_EDGE).contains(&f) {
+            return None;
+        }
+        // where the last place and the frames since say it is, to the speed's most over them
+        let guess = at + since as f64;
+        let mut d = f - guess.rem_euclid(period);
+        d -= (d / period).round() * period;
+        if d.abs() > since as f64 * yse_core::resample::MOST + RAMP_READ_OFF {
+            return None;
+        }
+        let x = guess + d;
+        self.last = Some((seg, x, 0));
+        Some((seg, x))
+    }
 }
 
 /// The output as one sequence of written frames across instances (route
@@ -1125,14 +1201,20 @@ pub struct Played {
     pub pad_frames: u64,
     /// (global start, frames) of every run of written frames that are not the client's
     pub pad_runs: Vec<(u64, u64)>,
+    /// every frame read as a place of the content ([`position`]): (global, seg, place)
+    pub pos: Vec<(u64, u32, f64)>,
+    /// (global start, frames) of every run of written frames that are silence to the bit (the
+    /// holder's pads, a placement's silence): not frames read between two of the content
+    pub zero_runs: Vec<(u64, u64)>,
     pub total: u64,
 }
 
 impl Played {
     pub fn new(out: &[Instance]) -> Played {
-        let mut p = Played { inst: Vec::new(), runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), total: 0 };
+        let mut p = Played { inst: Vec::new(), runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), pos: Vec::new(), zero_runs: Vec::new(), total: 0 };
         let mut cum = 0u64;
         let mut pads = 0u64;
+        let mut reader = RampReader::default();
         for i in out {
             let d = i.data();
             let n = (d.len() / i.fb) as u64;
@@ -1183,9 +1265,17 @@ impl Played {
                 for k in k0..k0 + len {
                     let f = &d[k as usize * i.fb..(k as usize + 1) * i.fb];
                     let c = content(f);
+                    let g = cum + (k - k0);
+                    if let Some((seg, x)) = reader.next(f) {
+                        p.pos.push((g, seg, x));
+                    } else if f.iter().all(|&b| b == 0) {
+                        match p.zero_runs.last_mut() {
+                            Some(r) if r.0 + r.1 == g => r.1 += 1,
+                            _ => p.zero_runs.push((g, 1)),
+                        }
+                    }
                     if c.is_none() {
                         pads += 1;
-                        let g = cum + (k - k0);
                         match p.pad_runs.last_mut() {
                             Some(r) if r.0 + r.1 == g => r.1 += 1,
                             _ => p.pad_runs.push((g, 1)),
@@ -1194,7 +1284,6 @@ impl Played {
                         p.pad_frames = pads;
                     }
                     if let Some((seg, idx)) = c {
-                        let g = cum + (k - k0);
                         match p.runs.last_mut() {
                             Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
                             _ => p.runs.push((seg, idx, g, 1)),
@@ -1233,6 +1322,50 @@ impl Played {
 
     pub fn global_of(&self, seg: u32, idx: u32) -> Option<u64> {
         self.global_of_after(seg, idx, f64::MIN)
+    }
+
+    /// When content (seg, idx) played, the first time at or after `after`: the frame itself
+    /// ([`global_of_after`]), else between the two frames read on either side of its place
+    /// (a ramp read between frames, `--ramp`: [`position`]), next to each other in one instance
+    /// and one frame of content apart to the speed's most (`resample::MOST`)
+    pub fn time_of_content(&self, seg: u32, idx: u32, after: f64) -> Option<f64> {
+        if let Some(t) = self.global_of_after(seg, idx, after).and_then(|g| self.time_of(g)) {
+            return Some(t);
+        }
+        let x = idx as f64;
+        self.pos.windows(2).find_map(|w| {
+            let ((g0, s0, p0), (g1, s1, p1)) = (w[0], w[1]);
+            if s0 != seg || s1 != seg || g1 != g0 + 1 || x < p0 || x >= p1 || (p1 - p0 - 1.0).abs() > yse_core::resample::MOST {
+                return None;
+            }
+            let i = self.inst.iter().find(|i| g0 >= i.1 && g1 < i.1 + i.2)?;
+            let t = i.0 + ((g0 - i.1) as f64 + (x - p0) / (p1 - p0)) * 1e9 / i.3;
+            (t >= after).then_some(t)
+        })
+    }
+
+    /// Where the content read stepped other than one frame of content a frame read, to the
+    /// speed's most (`resample::MOST`), over the frames from `g_from` to `g_to`: each (global
+    /// frame, frames of content more than read: positive left out, negative played again).
+    /// Between two places read, silence to the bit (the holder's pads, [`Played::zero_runs`])
+    /// is no frame read; anything else not read as a place (a frame read across the ramp's wrap)
+    /// was read at the speed
+    pub fn content_steps(&self, g_from: u64, g_to: u64) -> Vec<(u64, f64)> {
+        let zeros = |a: u64, b: u64| self.zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
+        let mut v = Vec::new();
+        let in_range: Vec<&(u64, u32, f64)> = self.pos.iter().filter(|x| x.0 >= g_from && x.0 < g_to).collect();
+        for w in in_range.windows(2) {
+            let ((g0, s0, p0), (g1, s1, p1)) = (*w[0], *w[1]);
+            if s0 != s1 {
+                continue;
+            }
+            let read = (g1 - g0 - zeros(g0 + 1, g1)) as f64;
+            let off = (p1 - p0) - read;
+            if off.abs() > read * yse_core::resample::MOST + RAMP_READ_OFF {
+                v.push((g1, off));
+            }
+        }
+        v
     }
 
     /// the time a global frame reached the driver point

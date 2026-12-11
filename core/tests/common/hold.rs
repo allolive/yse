@@ -234,8 +234,7 @@ fn time_error_series_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, 
         if !keep(s.t1) {
             continue;
         }
-        let Some(g) = p.global_of_after(s.seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
-        let Some(t) = p.time_of(g) else { continue };
+        let Some(t) = p.time_of_content(s.seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
         let rate = log.opens[s.open].0 as f64;
         if (s.t2 - s.t1) as f64 * rate / 1e9 > 1.0 {
             continue;

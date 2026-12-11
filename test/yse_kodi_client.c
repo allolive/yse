@@ -49,6 +49,11 @@
  *        then ~that u32 when the frame has room; the rest zero
  *   IEC: bursts with Pa Pb Pc Pd, payload = u32 seq, pseudo-random bytes,
  *        CRC-32 of the payload in its last 4 bytes
+ *   --ramp (PCM, S32, 2 channels or more): channel 1 of every content frame carries the
+ *        index's place in a period of RAMP_PERIOD frames, RAMP_STEP a frame, centred on 0,
+ *        in place of ~tag: a stream read between its frames (the HDMI copy's speed) reads
+ *        it as the place it read at, where the tag is read only to a few hundred frames
+ *        (core/tests/common ramp_of, position)
  *   --chtags (PCM, S32, 3 channels or more): channel c >= 2 of every content
  *        frame carries 0x7a000000 | position << 8 | c, position the
  *        SND_CHMAP_* the map set on the device gives channel c (0: none set)
@@ -527,6 +532,10 @@ static int set_codec(const char *card, unsigned codec)
 /* the channel map set at the open (--chtags), SND_CHMAP_* per channel */
 static unsigned set_map_n, set_map[8];
 static int chtags;
+/* --ramp: channel 1 a ramp (core/tests/common RAMP_PERIOD, RAMP_STEP, ramp_of) */
+static int ramp;
+#define RAMP_PERIOD 4096u
+#define RAMP_STEP 256
 
 static int initialize(const char *dev, unsigned rate, unsigned ch, snd_pcm_format_t fmt, int passthrough)
 {
@@ -748,6 +757,10 @@ int main(int argc, char **argv)
 	for (int i = 1; i < argc; i++) {
 		if (!strcmp(argv[i], "--chtags")) {
 			chtags = 1;
+			continue;
+		}
+		if (!strcmp(argv[i], "--ramp")) {
+			ramp = 1;
 			continue;
 		}
 		if (!strcmp(argv[i], "--log-avail")) {
@@ -1179,7 +1192,11 @@ int main(int argc, char **argv)
 				memset(fr, 0, fb);
 				uint32_t v = 0x80000000u | (seg & 0x7f) << 24 | ((written_gen + f) & 0xffffff);
 				memcpy(fr, &v, 4);
-				if (fb >= 8) {
+				if (fb >= 8 && ramp && fmt == SND_PCM_FORMAT_S32_LE) {
+					uint32_t idx = v & 0xffffff;
+					int32_t r = (int32_t)(idx % RAMP_PERIOD) * RAMP_STEP - (int32_t)(RAMP_PERIOD / 2) * RAMP_STEP;
+					memcpy(fr + 4, &r, 4);
+				} else if (fb >= 8) {
 					uint32_t inv = ~v;
 					memcpy(fr + 4, &inv, 4);
 				}
