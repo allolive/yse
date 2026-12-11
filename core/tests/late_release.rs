@@ -10,6 +10,8 @@ use common::*;
 fn fakes() -> Vec<Fake> {
     vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }]
 }
+/// the told delay's bound on the renderer route (tests/render.rs)
+const RENDER_EXACT_FRAMES: f64 = 1.5;
 const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
 /// (`--ramp`: the stand-in renderer resamples by the rate asked, as a renderer does: its frames
 /// read between two are read as places, `common::places`)
@@ -93,7 +95,7 @@ fn a_late_tick_at_a_timed_release_moves_nothing() {
     assert!(r.core.contains("renderer route: timed start 1"), "{tag}: {}", r.core);
     assert_eq!(r.holes, (0, 0), "{tag}: every frame once");
     assert!(r.moved_ms.abs() < 0.5, "{tag}: the content moved {:.3} ms on the clock\n{}", r.moved_ms, r.core);
-    assert!(r.told_n > 20 && r.told_worst < 1.5, "{tag}: told after the restart: {} samples, worst {:.2}", r.told_n, r.told_worst);
+    assert!(r.told_n > 20 && r.told_worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {} samples, worst {:.2}", r.told_n, r.told_worst);
 }
 
 /// A restart the engine only sees on the page (a player that does not time its restart), the
@@ -101,7 +103,7 @@ fn a_late_tick_at_a_timed_release_moves_nothing() {
 /// that much late on the clock, and it is owed back at once (Olivier's rule: resample to match,
 /// at once): the renderer asked 500 ppm faster (binaurald's warp::OWED, about 0.9 cent) until
 /// repaid. The content back on the clock within half a millisecond once repaid (5.8 ms takes
-/// 11.7 s), every frame once, every delay told after the restart near it (see the bound's note). Kodi times
+/// 11.7 s), every frame once, every delay told after the restart exact throughout the repay. Kodi times
 /// every restart on the engine's device (29_15, 29_25), so this is another player's
 #[test]
 fn a_restart_seen_late_is_owed_back_at_500_ppm() {
@@ -114,10 +116,11 @@ fn a_restart_seen_late_is_owed_back_at_500_ppm() {
     assert_eq!(r.holes, (0, 0), "{tag}: every frame once");
     assert!(r.moved_at[0] > 2.0, "{tag}: the content not late after the restart: the fault did not bite: {:?}", r.moved_at);
     assert!(r.moved_at[1].abs() < 0.5, "{tag}: the content not back once repaid: {:?}", r.moved_at);
-    // (OPEN: while repaying, the delay told is late by 1.6 to 2.0 frames every half second of the
-    // repay, under 0.4 once repaid (the rig 12-11, the stand-in resampling linearly, nothing
-    // left out or said twice): the repay's own accounting in the told delay, not the stand-in.
-    // The bound is the one this test had under the order-zero stand-in, whose sawtooth was
-    // taken for the cause; the exact bound (RENDER_EXACT_FRAMES) waits for the fix)
-    assert!(r.told_n > 200 && r.told_p99 < 3.0 && r.told_worst < 4.0, "{tag}: told after the restart: {} samples, p99 {:.2}, worst {:.2}", r.told_n, r.told_p99, r.told_worst);
+    // (while repaying, the delay told was late by 1.6 to 2.0 frames in every half second of the
+    // repay, under 0.4 once repaid (the rig 12-11): the frames read and not heard yet, and the
+    // frames the player wrote after the timeline's publish (a period of 2400, asked at once),
+    // told at their count. Their repay counted (RenderOut::repaid_by_read, yse_shm.h repay_*),
+    // 0.0 to 0.45 frames in each half second, its worst sample 0.97: what is left is the
+    // renderer's card, 30 ppm fast, over the delay told at the nominal rate, as after the repay)
+    assert!(r.told_n > 200 && r.told_worst < RENDER_EXACT_FRAMES, "{tag}: told after the restart: {} samples, p99 {:.2}, worst {:.2}", r.told_n, r.told_p99, r.told_worst);
 }
