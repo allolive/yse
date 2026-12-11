@@ -1073,7 +1073,17 @@ impl Engine {
             // feeds it silence at the release clock until the content is there, so it never runs
             // dry and starts over while Kodi caches; it lands at once on the fit kept)
             // (Kodi's flush is a prepare, a GEN: for such a renderer its cut is the seek's too)
-            let kept = ro.keeps && ro.settled_off.is_some();
+            // Kept by the landing's own test (`landing_off`): the hold lands on the fit kept, so
+            // there must be one to land on now. A settled pair alone was taken for one: after a
+            // new latency (the fit started over on 1 to 3 samples) and the renderer's mapping
+            // stopping there, such a hold waited for the 16 samples that never came, nothing
+            // taken from the player, Kodi's write held 6 s (the box, soak15 12-11: 77 holds,
+            // every AddPackets timeout and failed flush inside one). With no fit to land on the
+            // stream goes on as after a seek, told from the latency the renderer has
+            let kept = ro.keeps && ro.landing_off().is_some();
+            if ro.keeps && !kept && ro.settled_off.is_some() && (seek || pump.precut) {
+                log!("stream {s}: the renderer keeps its latency, but its fit is not measured ({} of {} samples): no kept hold", ro.fit_samples(), render::LAND_SAMPLES);
+            }
             // A hold whose latch this one replaced is gone here, in the tick that applied it, as
             // the tick after says (its promise was for the frames this cut dropped): the seek's
             // own hold takes its place. Left to the next tick, the seek had none: the release

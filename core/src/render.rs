@@ -1682,7 +1682,12 @@ impl RenderOut {
     /// the renderer's publish jitter; the told delay then reads the fit)
     pub fn landing_off(&self) -> Option<f64> {
         self.settled_off?;
-        (self.samples.len() + self.merged >= LAND_SAMPLES).then(|| self.fit.map(|f| f.off_at(self.last_running_t))).flatten()
+        (self.fit_samples() >= LAND_SAMPLES).then(|| self.fit.map(|f| f.off_at(self.last_running_t))).flatten()
+    }
+
+    /// the offsets in the fit since it started (what `landing_off` counts to LAND_SAMPLES)
+    pub fn fit_samples(&self) -> usize {
+        self.samples.len() + self.merged
     }
 
     /// A hold whose renderer stopped saying when it plays (`HOLD_MAP_GAP_NS`,
