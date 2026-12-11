@@ -3249,21 +3249,32 @@ mod tests {
         let eps = out_ppm * 1e-6;
         let (lat, step) = (100e6, 10_000_000u64);
         let t0 = 2_000_000_000u64;
-        let (mut heard, mut applied, mut asked) = (0.0f64, 0.0f64, 0.0f64);
+        // (the renderer reads at the rate it applies, on its output's clock, and hears each
+        // frame its output's latency after it read it: `p` where it reads, `reads` back over
+        // the latency for the frame heard)
+        let (mut p, mut applied, mut asked) = (0.0f64, 0.0f64, 0.0f64);
+        let mut reads: std::collections::VecDeque<(f64, f64)> = std::collections::VecDeque::new();
         let mut jit = 0x2545F491u64;
         let mut t = t0;
         let mut worst = 0.0f64;
         let mut late_done = false;
         while ((t - t0) as f64) < secs * 1e9 {
             t += step;
-            heard += step as f64 * (1.0 + eps) * (1.0 + applied) / npf;
+            p += step as f64 * (1.0 + eps) * (1.0 + applied) / npf;
             if !late_done && ((t - t0) as f64) >= at_s * 1e9 {
                 late_done = true;
-                heard -= late_ns / npf;
+                p -= late_ns / npf;
                 r.release_placed(late_ns, t, "test");
             }
-            let k = (heard + lat * (1.0 + eps) * (1.0 + applied) / npf).floor();
-            let exact = t as f64 + lat - (heard + lat * (1.0 + eps) * (1.0 + applied) / npf - k) * npf;
+            reads.push_back((t as f64, p));
+            while reads.len() > 2 && reads[1].0 <= t as f64 - lat {
+                reads.pop_front();
+            }
+            // it reads frame k now (what it read to, as a renderer publishes it), heard the
+            // latency on, less its part read already
+            let k = p.floor();
+            r.h().r.store(k as u64, Ordering::Release);
+            let exact = t as f64 + lat - (p - k) * npf / ((1.0 + eps) * (1.0 + applied));
             jit ^= jit << 13;
             jit ^= jit >> 7;
             jit ^= jit << 17;
@@ -3286,7 +3297,10 @@ mod tests {
             }
             asked = next;
         }
-        let d_true = (t - t0) as f64 - heard * npf;
+        // (the frame heard now: the one read the latency ago)
+        let (a, b) = (reads[0], reads[1]);
+        let heard = a.1 + (t as f64 - lat - a.0) / (b.0 - a.0) * (b.1 - a.1);
+        let d_true = (t - t0) as f64 - lat - heard * npf;
         (worst, law.drift(), d_true / 1e6)
     }
 
