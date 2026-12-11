@@ -1601,10 +1601,13 @@ static int be_open_finish(int i)
 	 * first read gave cut_seq 0 against the cut taken as seen above: a cut taken up (cut_from 0,
 	 * cut_done set back to 0), then at the next read this slot's last cut again, its cut_from
 	 * from its earlier life, the backend's core_r put past everything the core wrote and the
-	 * backend never started (the rig, 12-06, the read forced torn) */
+	 * backend never started (the rig, 12-06, the read forced torn). The placement's fields as
+	 * well: left zeroed, place_seq 0 against the placement taken as seen above was a placement
+	 * not yet taken, applied with place_at 0 */
 	cview_last[i] = (struct cview){ .c_gen = b->c_gen, .latch_applied = b->latch_applied, .cut_seq = b->cut_seq,
 					.write_closed = b->write_closed, .any_boundary = b->any_boundary, .core_w = b->core_w,
-					.c_e = b->c_e, .cut_from = b->cut_from, .hide_shift = b->hide_shift };
+					.c_e = b->c_e, .cut_from = b->cut_from, .hide_shift = b->hide_shift,
+					.place_seq = b->place_seq, .place_from = b->place_from, .place_at = b->place_at };
 	torn_open_view[i] = fault_torn_open_view();
 	h->seg_ok = 0;
 	h->hold_seen = atomic_load(&b->hold_seq);
