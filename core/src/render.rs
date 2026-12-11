@@ -470,8 +470,12 @@ pub struct Hold {
 /// swallowed meanwhile; soak15 12-11: 77 holds of 6 s, Kodi's AddPackets timing out and its
 /// flushes failing in every one). What a hold that does not land costs is the content told
 /// played meanwhile, unheard: the bounds end it once the renderer has shown it will not say.
-/// Once it has said something its output runs and publishes a sample every period (10 ms; 99 a
-/// second on the box): this is two hundred of them missed
+///
+/// The bounds are a defect net only: past one, the renderer is not working as it should, and
+/// what follows is said as a DEFECT. Their values are not derived. This one has no measured
+/// basis: no gap between two samples of a running mapping inside a hold has been measured on
+/// the box. How a hold should end is open (the redesign is Olivier's decision); the values stand
+/// until then
 pub const HOLD_MAP_GAP_NS: u64 = 2_000_000_000;
 
 /// YSE_CORE_FAULT=hold-unbounded (tests): the hold's bounds off and nothing of the player's
@@ -484,10 +488,13 @@ pub(crate) fn fault_hold_unbounded() -> bool {
 }
 
 /// A hold whose renderer has published no mapping at all since it began (or since the hold it
-/// took the place of began) ends after this, as `HOLD_MAP_GAP_NS`. A renderer's first mapping
-/// comes once its output plays, after its decoder's start: on the box 12-09, of 573 holds measured, p99 1.29 s, the longest two with no
-/// sample before the measurement 2.96 s (a timed start's restart) and 4.87 s (a Virtual Sound
-/// On); 3.0 s at an On earlier (stall_bound.rs). Past the longest seen with a second's margin
+/// took the place of began, across a cut the renderer keeps; from the renderer's acknowledgement
+/// of a cut it does not keep) ends after this, as `HOLD_MAP_GAP_NS`: a defect net only, as it is.
+/// What it rests on, measured: a renderer's first mapping comes once its output plays, after its
+/// decoder's start; on the box 12-09, of 573 holds measured, p99 1.29 s, the longest two with
+/// no sample before the measurement 2.96 s (a timed start's restart) and 4.87 s (a Virtual
+/// Sound On); 3.0 s at an On earlier (stall_bound.rs). The value is the longest seen and a
+/// second: the second is not derived
 pub const HOLD_FIRST_MAP_NS: u64 = 6_000_000_000;
 
 /// The pause hold on the renderer route (yse_shm.h, YSE_RMSG_PAUSE): the
