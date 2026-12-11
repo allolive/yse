@@ -723,6 +723,9 @@ impl Engine {
         buf.clear();
         let mut made = 0u64;
         let t = crate::resample::table();
+        // (committed a holder tick's frames at a time: a long read, the catch-up after a stall
+        // when the target has grown, is the holder's as it is made, not after it)
+        let chunk = (self.cfg.holder_tick_ns * b.rate as u64).div_ceil(1_000_000_000).max(1);
         while made < want {
             let (i, f) = pos;
             if i + (crate::resample::HALF as u64) >= limit.min(b.end) {
@@ -755,8 +758,13 @@ impl Engine {
                 p = p.round();
             }
             pos = (i + p.floor() as u64, p - p.floor());
+            if made.is_multiple_of(chunk) && made < want {
+                crate::pump::Output::write(out, &buf);
+                buf.clear();
+                crate::pump::Output::commit(out, pos.0, b.generation, 0, None, 0);
+            }
         }
-        if made > 0 {
+        if !buf.is_empty() {
             crate::pump::Output::write(out, &buf);
         }
         b.scratch = buf;
