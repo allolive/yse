@@ -779,6 +779,10 @@ int main(int argc, char **argv)
 			end_session = 1;
 			continue;
 		}
+		if (!strcmp(argv[i], "--end-session-idle")) { /* after the drain, the session ended with the device kept open (--close-after-ms): Kodi's OnStop, its sink kept alive */
+			end_session = 2;
+			continue;
+		}
 		const char *a = argv[i], *v = i + 1 < argc ? argv[i + 1] : NULL;
 		if (!v) {
 			fprintf(stderr, "missing value for %s\n", a);
@@ -1231,6 +1235,13 @@ int main(int argc, char **argv)
 	double drain_ms = (now_raw() - t0) / 1e6;
 	/* --close-after-ms N: the device kept open N ms after the drain, idle, before it is
 	 * closed (Kodi's sink idle after a stream's end until its Deinitialize) */
+	if (end_session == 2 && kp) {
+		page_begin();
+		kp->session_active = 0;
+		page_end();
+		if (logfp)
+			fprintf(logfp, "# session ended at %llu\n", (unsigned long long)now_raw());
+	}
 	if (close_after_ms > 0)
 		usleep((useconds_t)(close_after_ms * 1000));
 	snd_pcm_drop(pcm);

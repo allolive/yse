@@ -1702,6 +1702,12 @@ impl RenderOut {
         self.h().stood.store(stood as u32, Ordering::Release);
     }
 
+    /// the player's session as the page says it (`yse_render.session`): None with no page read
+    pub fn set_session(&self, open: Option<bool>) {
+        let v = open.map_or(0, |o| crate::shm::SESSION_SAID | if o { crate::shm::SESSION_OPEN } else { 0 });
+        self.h().session.store(v, Ordering::Release);
+    }
+
     pub fn set_floor_us(&self, us: u32) {
         self.h().floor_us.store(us, Ordering::Release);
     }
@@ -2809,6 +2815,25 @@ mod tests {
             (*h).t_k = t_k;
         });
         r.read_mapping(now);
+    }
+
+    /// The ring says the player's session as the page does (`yse_render.session`): not said
+    /// (0, the header as created, as an older core leaves it) until a page is read, then said
+    /// with the session open or not, following it both ways
+    #[test]
+    fn the_ring_says_the_players_session_as_the_page_does() {
+        use crate::shm::{SESSION_OPEN, SESSION_SAID};
+        let r = ro();
+        let said = || r.h().session.load(Ordering::Acquire);
+        assert_eq!(said(), 0, "not said before the first tick");
+        r.set_session(Some(true));
+        assert_eq!(said(), SESSION_SAID | SESSION_OPEN);
+        r.set_session(Some(false));
+        assert_eq!(said(), SESSION_SAID, "said, none open");
+        r.set_session(Some(true));
+        assert_eq!(said(), SESSION_SAID | SESSION_OPEN);
+        r.set_session(None);
+        assert_eq!(said(), 0, "no page: not said");
     }
 
     /// A hold made in place of one a latch ended (`end_hold_for_latch`, `hold_since`) goes on

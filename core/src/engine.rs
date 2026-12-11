@@ -2555,11 +2555,19 @@ impl Engine {
     /// TV's input). The page itself, not the clock's stop the core tracks (`clock_track`, which
     /// needs the clock to have run in the session): opened paused and not started yet, the
     /// player's stream waits for its clock all the same
+    ///
+    /// And the player's session itself (`yse_render.session`), said once a page is read: content
+    /// on a ring with no session open is the player's own sounds (a menu's click), which a
+    /// renderer with another input playing keeps that input for (binaurald took every click as
+    /// the player's stream and closed the TV's input for it: about 60 cuts a minute in the TV's
+    /// programme while the menus were used, the box 12-11)
     fn publish_stood(&self) {
         let stood = self.last_page.is_some_and(|p| p.session_active && p.picture.clock_speed == 0.0);
+        let session = self.last_page.map(|p| p.session_active);
         for c in self.streams.values() {
             if let Some(ro) = c.rout.as_ref() {
                 ro.set_stood(stood);
+                ro.set_session(session);
             }
         }
     }

@@ -718,6 +718,10 @@ pub mod rflag {
 /// `Render::cut_skip`: said (the core keeps the renderer's latency across this cut)
 pub const CUT_SKIP_SAID: u32 = 0x8000_0000;
 
+/// `Render::session`: said (the core writes it), and the player's session open
+pub const SESSION_SAID: u32 = 0x8000_0000;
+pub const SESSION_OPEN: u32 = 1;
+
 #[repr(C)]
 pub struct Render {
     pub magic: u32,
@@ -768,6 +772,10 @@ pub struct Render {
     pub stood: AtomicU32,
     pub resumed_t_ns: i64,
     pub resumed_ns: i64,
+    /// core-written, every tick while the player's page is there: `SESSION_SAID` | `SESSION_OPEN`
+    /// while the player's session is open, `SESSION_SAID` alone while none is; 0 not said
+    /// (no page yet, or an older core) (yse_shm.h)
+    pub session: AtomicU32,
 }
 
 /// proto 6: a cut's record in the render ring, a seqlock (`seq` 0 while written)

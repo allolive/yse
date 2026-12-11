@@ -818,6 +818,14 @@ struct yse_render {
 	YSE_ATOMIC(uint32_t) stood;
 	int64_t resumed_t_ns;
 	int64_t resumed_ns;
+	/* Core-written, every tick, while the player's page is there: YSE_SESSION_SAID |
+	 * YSE_SESSION_OPEN while the player's session is open (the page's session_active: from
+	 * its OnPlay/OnAVStart to its OnStop, a film, music or an add-on's player), YSE_SESSION_SAID
+	 * alone while none is; 0: not said (no page read yet, or an older core: the header is
+	 * zeroed at the ring's creation and an older one never writes past resumed_ns). Content
+	 * on a ring with no session open is the player's own sounds (a menu's click), not a
+	 * stream it plays: a renderer with another input of its own keeps that one */
+	YSE_ATOMIC(uint32_t) session;
 };
 
 /* The renderer's file, read by the player (/run/yse/renderer): created by the
@@ -897,6 +905,9 @@ enum yse_rmsg_type {
  * keeps its own delay. Without it the HDMI is left alone. An older core ignores the bit */
 #define YSE_RFLAG_BESIDE 8u
 #define YSE_CUT_SKIP_SAID 0x80000000u
+/* yse_render.session: said (the core writes it), and the player's session open */
+#define YSE_SESSION_SAID 0x80000000u
+#define YSE_SESSION_OPEN 1u
 
 struct yse_rmsg {
 	uint32_t type;

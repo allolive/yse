@@ -236,6 +236,8 @@ struct ring {
 	int mapped;
 	/* yse_render.stood as last said (-1: not read yet) */
 	int stood;
+	/* yse_render.session as last said (-1: not read yet) */
+	long long session;
 	/* --capture: the engine's input pending and what it computed not played yet */
 	uint8_t *cin, *cout;
 	uint64_t cin_n, cout_n;
@@ -616,6 +618,7 @@ static void take(int sock)
 		g->fb = g->h->frame_bytes;
 		g->t_came = now_raw();
 		g->stood = -1;
+		g->session = -1;
 		if (!first_ring_at)
 			first_ring_at = g->t_came;
 		/* where the ring is read up to (a renderer taking a stream over reads
@@ -1126,6 +1129,14 @@ static void pass(struct ring *g)
 	if (stood != g->stood) {
 		g->stood = stood;
 		LOG("ring %u: stood %d at %llu w %llu", g->id, stood, (unsigned long long)now_raw(),
+		    (unsigned long long)atomic_load_explicit(&h->w, memory_order_acquire));
+	}
+	/* the player's session as the engine says it (0: not said): each change */
+	long long session = (long long)atomic_load_explicit(&h->session, memory_order_acquire);
+	if (session != g->session) {
+		g->session = session;
+		LOG("ring %u: session %s%s at %llu w %llu", g->id, session & YSE_SESSION_SAID ? "said " : "unsaid ",
+		    session & YSE_SESSION_OPEN ? "open" : "none", (unsigned long long)now_raw(),
 		    (unsigned long long)atomic_load_explicit(&h->w, memory_order_acquire));
 	}
 	relands(g);

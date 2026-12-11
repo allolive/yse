@@ -57,7 +57,7 @@ int main(void)
 	OF(yse_render, cut_ack); OF(yse_render, mseq); OF(yse_render, running); OF(yse_render, valid); OF(yse_render, k);
 	OF(yse_render, t_k); OF(yse_render, declared_ns); OF(yse_render, rate_ask_ppb); OF(yse_render, rate_applied_ppb);
 	OF(yse_render, reland_seq); OF(yse_render, cut_skip); OF(yse_render, reland); OF(yse_render, cut);
-	OF(yse_render, resumed_seq); OF(yse_render, stood); OF(yse_render, resumed_t_ns); OF(yse_render, resumed_ns);
+	OF(yse_render, resumed_seq); OF(yse_render, stood); OF(yse_render, resumed_t_ns); OF(yse_render, resumed_ns); OF(yse_render, session);
 	SZ(yse_cut); OF(yse_cut, seq); OF(yse_cut, skip); OF(yse_cut, to);
 	SZ(yse_reland); OF(yse_reland, mark); OF(yse_reland, count); OF(yse_reland, vs_offset_ns); OF(yse_reland, kind);
 	SZ(yse_renderer_file); OF(yse_renderer_file, generation); OF(yse_renderer_file, codecs); OF(yse_renderer_file, caps_generation);

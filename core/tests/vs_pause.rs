@@ -1097,6 +1097,39 @@ fn a_ring_opened_while_the_clock_stands_says_so_until_it_runs() {
     assert_eq!(mine.iter().filter(|m| m.0 == 1).count(), 1, "said standing again: {mine:?}");
 }
 
+/// The renderer is told the player's session (`yse_render.session`): said open from the ring's
+/// first words while the session is, said none once the player ends it (Kodi's OnStop) with its
+/// sink kept open, within a tick. Content on a ring with no session is the player's own sounds
+/// (a menu's click), which binaurald took as Kodi's stream and closed the TV's input for: about
+/// 60 cuts a minute in the TV's programme while the menus were used (the box 12-11); only the
+/// engine reads the player's page
+#[test]
+fn a_ring_says_the_players_session_and_its_end_with_the_sink_kept_open() {
+    let Some((rig, _log, text)) = run_vs("vs_session_said", "1.5", "", &["--end-session-idle", "--close-after-ms", "500"], &[]) else { return };
+    let stub = rig.read("r.stub");
+    let ended: f64 = text.lines().find_map(|l| l.strip_prefix("# session ended at ")).and_then(|t| t.trim().parse().ok()).unwrap_or_else(|| panic!("the session never ended: {text}"));
+    // each change in order: (ring, said, open, at)
+    let said: Vec<(u32, bool, bool, f64)> = stub
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            let i = w.iter().position(|x| *x == "session")?;
+            Some((w[i - 1].trim_end_matches(':').parse().ok()?, w[i + 1] == "said", w[i + 2] == "open", w[i + 4].parse().ok()?))
+        })
+        .collect();
+    eprintln!("session: {said:?}; ended {ended:.0}");
+    let ring = said.first().map(|s| s.0).expect("the session never said");
+    let mine: Vec<_> = said.iter().filter(|s| s.0 == ring).collect();
+    // said from the first word on (a word before the core's first tick on the ring: unsaid)
+    let from = mine.iter().position(|s| s.1).unwrap_or_else(|| panic!("never said: {mine:?}"));
+    assert!(from <= 1 && mine[..from].iter().all(|s| !s.2), "{mine:?}");
+    assert!(mine[from..].iter().all(|s| s.1), "unsaid once said: {mine:?}");
+    assert!(mine[from].2 && mine[from].3 < ended, "open while the session is: {mine:?}");
+    let end = mine[from..].iter().find(|s| !s.2).unwrap_or_else(|| panic!("never said the session ended: {mine:?}"));
+    assert!(end.3 >= ended && end.3 - ended < 20e6, "said ended {:.2} ms from its end", (end.3 - ended) / 1e6);
+    assert_eq!(mine[from..].iter().filter(|s| s.2).count(), 1, "said open again: {mine:?}");
+}
+
 /// The same with the sink writing content for 4 s with the clock stopped, longer than the ring
 /// holds (3 s): the wait overflows, said loudly, and it is released from the hold point, nothing
 /// dropped. The fill it ended at is kept, as the pause hold's overflow keeps it: the player's
