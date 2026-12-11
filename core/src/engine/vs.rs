@@ -1028,14 +1028,13 @@ impl Engine {
             let d = ro.displacement_ns();
             // (what the renderer applies less the repay's part: the law's own, from which it
             // reads the output clock's drift)
-            ro.speed.set_applied(ro.rate_applied() - ro.owed_rate);
+            ro.speed.set_applied(ro.law_applied());
             if by_trim {
                 c.landing.sample_measured(&mut self.delta, now, &p, self.trim.as_mut(), d);
             } else {
                 c.landing.sample_measured(&mut self.delta, now, &p, &mut ro.speed, d);
                 let law = ro.speed.ask;
                 let extra = ro.owed_ask(now, law);
-                ro.owed_rate = extra;
                 ro.ask_rate(law + extra);
             }
         }

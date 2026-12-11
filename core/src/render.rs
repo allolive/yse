@@ -681,8 +681,6 @@ pub struct RenderOut {
     repaid: f64,
     repay_t: f64,
     repay_rate: f64,
-    /// the repay's rate asked at the last tick, on top of the law's
-    pub owed_rate: f64,
     /// the renderer's rate where the clock trim does not reach its output
     pub speed: crate::trim::RenderRate,
     /// a deepening still to release (`deepen`): `rel` goes up to here as the
@@ -949,7 +947,6 @@ impl RenderOut {
             repaid: 0.0,
             repay_t: 0.0,
             repay_rate: 0.0,
-            owed_rate: 0.0,
             speed: crate::trim::RenderRate::default(),
             extra_to: None,
             extra_from: None,
@@ -1454,6 +1451,17 @@ impl RenderOut {
             return 0.0;
         }
         (queued * self.repay_rate / (1.0 + self.repay_rate)).min(self.owed / self.npf)
+    }
+
+    /// What the renderer applies of the law's own (`trim::RenderRate::set_applied`): what it
+    /// says it applies less the repay's part, the rate `repaid_at` counted repaid since the
+    /// last tick (`repay_rate`). The law reads the clock as dD/dt + this, D from the fit whose
+    /// offsets have `repaid_at` taken out: dD/dt = clock - applied + repay_rate, so the repay
+    /// drops out whatever the renderer did of it. Less the rate asked for the repay instead,
+    /// a renderer that does not follow the rate (it says it applies none) was read as running
+    /// 500 ppm off its clock while anything was owed
+    pub fn law_applied(&self) -> f64 {
+        self.rate_applied() - self.repay_rate
     }
 
     /// The rate asked on top of the trim's while something is owed (`owe`): `OWED` until the
@@ -3100,6 +3108,87 @@ mod tests {
             asked = law.ask;
         }
         (applied, law.drift(), lo / 1e6, hi / 1e6)
+    }
+
+    /// `rate_loop` with a release `late_ns` late at `at_s` and owed back (`release_placed`,
+    /// `owed_ask`) as engine/vs.rs drives it: the law told what the renderer applies less the
+    /// repay's part. Returns (drift measured: at its most off the clock during the run, at the
+    /// end; the audio's displacement at the end, ms)
+    fn rate_loop_owed(out_ppm: f64, secs: f64, at_s: f64, late_ns: f64, follows: bool) -> (f64, f64, f64) {
+        use crate::landing::Trim;
+        let mut r = ro();
+        let npf = r.npf;
+        let mut law = crate::trim::RenderRate::default();
+        let eps = out_ppm * 1e-6;
+        let (lat, step) = (100e6, 10_000_000u64);
+        let t0 = 2_000_000_000u64;
+        let (mut heard, mut applied, mut asked) = (0.0f64, 0.0f64, 0.0f64);
+        let mut jit = 0x2545F491u64;
+        let mut t = t0;
+        let mut worst = 0.0f64;
+        let mut late_done = false;
+        while ((t - t0) as f64) < secs * 1e9 {
+            t += step;
+            heard += step as f64 * (1.0 + eps) * (1.0 + applied) / npf;
+            if !late_done && ((t - t0) as f64) >= at_s * 1e9 {
+                late_done = true;
+                heard -= late_ns / npf;
+                r.release_placed(late_ns, t, "test");
+            }
+            let k = (heard + lat * (1.0 + eps) * (1.0 + applied) / npf).floor();
+            let exact = t as f64 + lat - (heard + lat * (1.0 + eps) * (1.0 + applied) / npf - k) * npf;
+            jit ^= jit << 13;
+            jit ^= jit >> 7;
+            jit ^= jit << 17;
+            let j = (jit % 600_001) as f64 - 300_000.0;
+            map_at(&mut r, k as i64, (exact + j) as u64, true, t);
+            unsafe { (*r.hdr).rate_applied_ppb.store((applied * 1e9).round() as i64, Ordering::Release) };
+            let mut next = asked;
+            if let Some(d) = r.displacement_ns() {
+                law.set_applied(r.law_applied());
+                law.residual_measured(0.0, d, t);
+                let lw = law.ask;
+                next = lw + r.owed_ask(t, lw);
+            }
+            if late_done {
+                worst = worst.max((law.drift() * 1e6 + out_ppm).abs());
+            }
+            // played a publish later (or never, by one that does not follow the rate: it says so)
+            if follows {
+                applied = asked;
+            }
+            asked = next;
+        }
+        let d_true = (t - t0) as f64 - heard * npf;
+        (worst, law.drift(), d_true / 1e6)
+    }
+
+    /// A release 6 ms late, owed back, on a renderer that follows the rate and on one that does
+    /// not (it says it applies none): the drift measured stays its output's clock throughout,
+    /// off it by no more than the same run with no late release (the publishes' jitter, 4 ppm)
+    /// and 2 ppm, and within 2 ppm of it at the end. The one that follows repays the 6 ms and
+    /// its audio ends in the deadband; the one that does not keeps them, its audio walking at
+    /// its clock alone. Told the rate asked for the repay as applied, the one that does not
+    /// follow was read 400 to 500 ppm off its clock (the rig: +233 ppm, the rate run to its
+    /// budget)
+    #[test]
+    fn a_late_release_owed_back_is_not_read_as_the_output_clock() {
+        let (secs, at, late) = (120.0, 30.0, 6e6);
+        for follows in [true, false] {
+            for ppm in [0.0, 30.0, -50.0] {
+                let (w0, _, _) = rate_loop_owed(ppm, secs, at, 0.0, follows);
+                let (worst, drift, d) = rate_loop_owed(ppm, secs, at, late, follows);
+                eprintln!("follows {follows}, output {ppm:+.0} ppm, 6 ms late at 30 s: the drift measured at most {worst:.2} ppm off the clock ({w0:.2} with no release late), at the end {:+.2} ppm; the audio at the end {d:+.3} ms", drift * 1e6);
+                assert!(worst < w0 + 2.0, "{follows} {ppm}: the drift {worst} ppm off the clock");
+                assert!((drift * 1e6 + ppm).abs() < 2.0, "{follows} {ppm}: drift {}", drift * 1e6);
+                if follows {
+                    assert!(d.abs() < crate::trim::DEADBAND_S * 1e3 + 0.35, "{ppm}: the audio {d} ms");
+                } else {
+                    let walk = late / 1e6 - ppm * 1e-6 * secs * 1e3;
+                    assert!((d - walk).abs() < 0.01, "{ppm}: the audio {d} ms, its clock alone {walk}");
+                }
+            }
+        }
     }
 
     /// The loop on a renderer that says when it plays as it is: the drift it measures is its
