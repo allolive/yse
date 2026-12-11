@@ -260,11 +260,13 @@ fn a_renderer_resuming_late_keeps_the_hdmi_on_its_instant() {
 }
 
 /// The same with the stand-in going on before the instant the release asked (6 ms before it,
-/// a fault: the RESUME comes after that, so it goes on as it reads it, up to about 0.8 ms
-/// before its own instant, under the fit's FIT_JUMP_NS; binaurald never goes on early, it
-/// waits on its output's clock for the instant): it says so, the told delay steps by it at
-/// once, nothing owed, and the HDMI copy is placed again at most once on it, not cut and
-/// placed over and over. The told delay walked the step over the fit's window when nothing
+/// a fault; binaurald never goes on early, it waits on its output's clock for the instant). The
+/// RESUME comes after that, so it goes on as it reads it: about at its own instant, either side
+/// of it, since the core sees the clock's stop and its restart each at a tick after it (the
+/// stand-in's instant is the restart plus how long after the stop it paused; the release went
+/// 1.0 ms after its instant and the stand-in on +0.007 ms, 1 run of 20). It says so, the told
+/// delay steps by it at once, owed back as far as it was late, nothing owed when early, and the
+/// HDMI copy is placed again at most once on it, not cut and placed over and over. The told delay walked the step over the fit's window when nothing
 /// said it: the copy, on its instant, read up to 22 frames off the walking told delay, then
 /// its speed followed the walk and its resampled frames were no longer the player's (read
 /// thousands of frames off, and "twice"), 6 runs of 7 failing
@@ -305,6 +307,7 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     let _ = stub.kill();
     let _ = stub.wait();
     let core = rig.read("core.log");
+    let stubl = rig.read("r.stub");
     rig.stop();
     eprintln!("{}", core.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
     let inst = rig.output();
@@ -326,8 +329,19 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     assert!(core.contains("HDMI alongside placed"), "{core}");
     let said: Vec<&str> = core.lines().filter(|l| l.contains("from where the release asked, it says")).collect();
     match late {
-        // one release, said once: what is late owed back, what is early not
-        Some(late) => assert!(said.len() == 1 && said[0].contains("owed back at 500 ppm") == late, "{said:?}"),
+        // one release, said once: what is late owed back
+        Some(true) => assert!(said.len() == 1 && said[0].contains("owed back at 500 ppm"), "{said:?}"),
+        // going on early, it goes on as it reads the RESUME, about at its instant: the core
+        // takes the word the stand-in said, owing back what is late of it, nothing when early
+        Some(false) => {
+            let word = |text: &str, before: &str, after: &str| text.lines().find_map(|l| l.split(before).nth(1)?.split(after).next().map(str::to_string));
+            let told = word(&stubl, "resume said ", " ms").unwrap_or_else(|| panic!("the stand-in said no resume: {stubl}"));
+            assert!(said.len() == 1, "{said:?}");
+            assert_eq!(word(said[0], "went on ", " ms").as_deref(), Some(told.as_str()), "{said:?}");
+            // (to the nanosecond the stand-in measures: "+0.000" is late by under 500 ns)
+            let late = told.starts_with('+');
+            assert_eq!(said[0].contains("owed back at 500 ppm"), late, "{said:?}");
+        }
         None => assert!(said.len() <= 1, "{said:?}"),
     }
     // a step of the timeline before the copy's first frame plays places it again once: the
@@ -342,10 +356,10 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     }
     eprintln!("re-placements: {moved:#?}");
     // and each for the one cause seen: the release placed where the renderer says it went on
-    // (6 ms late; up to 0.8 ms early, `a_renderer_resuming_early_...`). c060bf0 saw the stream's
-    // start placed again once in 10 late runs (-0.989 ms at frame 486, cause not logged then); it
-    // did not come back in 100 runs of the three cases with the cause logged. Should it, this
-    // names its cause instead of passing it
+    // (6 ms late; early as far as the stand-in can, `a_renderer_resuming_early_...`). c060bf0
+    // saw the stream's start placed again once in 10 late runs (-0.989 ms at frame 486, cause
+    // not logged then); it did not come back in 100 runs of the three cases with the cause
+    // logged. Should it, this names its cause instead of passing it
     for m in &moved {
         assert!(m.contains("(the renderer's timing moved: the release placed where the renderer says its output went on)"), "placed again for a cause not known: {m}");
     }
