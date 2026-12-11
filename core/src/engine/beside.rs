@@ -525,14 +525,7 @@ impl Engine {
         let t_next = ns as f64 + (next_at as f64 - x_hw + fifo) * npf;
         // the player's timeline, with every latch the tee saw before the next frame applied
         let tl = crate::timeline::Snapshot::read(unsafe { &*c.st }).filter(|t| t.running && t.generation == b.generation && t.ns_per_frame > 0.0);
-        if let Some((at, q)) = b.stop_at
-            && tl.is_some_and(|t| (t.latch_applied.wrapping_sub(q) as i32) >= 0)
-        {
-            b.stop_at = None;
-            if b.next.is_none_or(|n| n >= at) {
-                b.next = None;
-            }
-        }
+        let applied = b.stop_at.filter(|&(_, q)| tl.is_some_and(|t| (t.latch_applied.wrapping_sub(q) as i32) >= 0)).map(|(at, _)| at);
         // paused, or another generation not applied yet: nothing written, what was plays out; a
         // resume places the next frame again
         let Some(tl) = tl else {
@@ -543,6 +536,23 @@ impl Engine {
         let h_total = if tl.latch_applied == 0 { 0 } else { inp.latch(tl.latch_applied).hide } + tl.hide_shift;
         let delta = super::reland::delta_used(&c.landing).unwrap_or(0.0);
         let fade_len = (b.rate as u64 * FADE_NS).div_ceil(1_000_000_000);
+        // A latch's mark reached and the latch applied: the copy's frames from the mark go where
+        // the timeline with it says. Played on from the frames before it, they are placed again
+        // if that moved them by a frame or more (the content then steps, as a backend's frames
+        // do there; the copy's speed follows nothing inside the trim's deadband, and a renderer
+        // resuming early steps them by some 14 frames). A latch that moves them less (a timed
+        // start's, a landing of no step) leaves the copy playing on: a placement puts whole
+        // frames, so for a part of one it put a frame of silence before the mark or left one
+        // out, which the two latches after every resume did in the rig's seek and pause (12-11)
+        if let Some(at) = applied {
+            b.stop_at = None;
+            if let Some(n) = b.next
+                && n >= at
+                && displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta)).abs() >= npf
+            {
+                b.next = None;
+            }
+        }
         let before_stop = |n: u64, b: &Beside| b.stop_at.is_none_or(|(at, _)| n < at);
         // a resume (the clock ran again after a pause) or the player's frames back after they ran
         // out: placed again, its next frame on its instant (nothing skipped: the time between
