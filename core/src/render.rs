@@ -641,6 +641,11 @@ pub struct RenderOut {
     /// the record of what the mapping gave in it (`unmeasured`). None once a sample came with
     /// no hold, or the cut is done with no hold made
     pub hold_carry: Option<u64>,
+    /// the last cut was one the renderer keeps its latency across (`commit`): its mapping goes
+    /// on through it, and a hold made for it goes on with the record of the one it replaced
+    /// (`hold_since`). A cut not kept starts the renderer over: its record starts over at the
+    /// cut's acknowledgement
+    last_cut_kept: bool,
     /// Off: the backend the stream goes to is placed and fed silence until it
     /// runs; the replay then starts from the content frame the renderer would
     /// have played when the backend's next frame plays (measured, not assumed)
@@ -959,6 +964,7 @@ impl RenderOut {
             hold: None,
             hold_diag: None,
             hold_carry: None,
+            last_cut_kept: false,
             off_hold: false,
             takeover: false,
             vs: None,
@@ -1213,6 +1219,7 @@ impl RenderOut {
         self.fit = None;
         self.forget_declared();
         self.forget_repay();
+        self.hold_restart(crate::shm::now_raw_ns());
     }
 
     /// the mapping, read under its seqlock; the fit updated (and, until it
@@ -1270,6 +1277,7 @@ impl RenderOut {
             if std::mem::take(&mut self.kept_cut) {
                 return;
             }
+            self.hold_restart(now);
             self.samples.clear();
             self.merged = 0;
             (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a cut not kept");
@@ -1717,7 +1725,21 @@ impl RenderOut {
     /// in the hold before was given the 6 s of a renderer not yet mapping (the box, soak15
     /// 12-11: 77 holds of 6001 ms, their samples all in the hold before)
     pub fn hold_since(&mut self, now: u64) -> u64 {
-        self.hold_carry.take().unwrap_or(now)
+        let carried = self.hold_carry.take();
+        if self.last_cut_kept { carried.unwrap_or(now) } else { now }
+    }
+
+    /// The renderer starts over (a cut it keeps no latency across, taken by it or here): what
+    /// its mapping gave before is no record of its new output. A hold's bounds count from now:
+    /// "no sample for 2 s" from a sample of the new output only, "no mapping in 6 s" from the
+    /// restart. Kept, a record whose last sample was older than HOLD_MAP_GAP_NS ended the hold
+    /// at once, and one with a sample a second old gave the renderer's restart 1 s, not 6
+    fn hold_restart(&mut self, now: u64) {
+        self.hold_diag = None;
+        self.hold_carry = None;
+        if let Some(h) = self.hold.as_mut() {
+            h.since = now;
+        }
     }
 
     /// A hold whose renderer stopped saying when it plays (`HOLD_MAP_GAP_NS`,
@@ -2536,6 +2558,7 @@ impl crate::pump::Output for RenderOut {
             // kept for the DEFECT a cut the renderer left untaken says (`cutlog`)
             crate::cutlog::note(crate::cutlog::To::Ring, self.hdr as *const u8, self.cut_seq, f, self.core_w, 0);
             self.cut_pending = true;
+            self.last_cut_kept = keep;
             if keep {
                 self.kept_cut = true;
                 self.shift_frames(skip);
@@ -2785,7 +2808,9 @@ mod tests {
         map_at(&mut r, 0, s + 10_000_000, true, s + 10_000_000);
         map_at(&mut r, 480, s + 20_000_000, true, s + 20_000_000);
         assert!(r.landing_off().is_none() && r.settled_off.is_some());
-        // a latch 100 ms in: its cut's hold takes this one's place
+        // a latch 100 ms in, its cut one the renderer keeps (as `commit` says it): its cut's hold
+        // takes this one's place
+        r.last_cut_kept = true;
         r.end_hold_for_latch();
         let t = s + 100_000_000;
         let since = r.hold_since(t);
@@ -2797,6 +2822,39 @@ mod tests {
         // a hold made with none ended before it counts from its own start
         r.hold = None;
         assert_eq!(r.hold_since(t), t);
+    }
+
+    /// A cut the renderer keeps no latency across starts its mapping over: a hold made for it
+    /// carries no record from the hold it replaced, and its bounds count from the renderer's
+    /// acknowledgement of the cut. Here the old hold's last sample is 3 s old when a seek not
+    /// kept ends it: carried, "no sample for 2 s" ended the new hold at once (review F2); now
+    /// the restarting renderer has HOLD_FIRST_MAP_NS from its acknowledgement
+    #[test]
+    fn a_hold_for_a_cut_not_kept_counts_from_the_renderers_restart() {
+        let mut r = ro();
+        let s = 1_000_000_000_000u64;
+        r.hold = Some(Hold { t0: s, c_sw: 0, applied: 1, woke: false, spot: false, since: s });
+        map_at(&mut r, 0, s + 10_000_000, true, s + 10_000_000);
+        map_at(&mut r, 480, s + 20_000_000, true, s + 20_000_000);
+        // a seek 3 s after the last sample, the renderer's mapping stale since
+        let t = s + 3_020_000_000;
+        r.end_hold_for_latch();
+        let f = r.written();
+        r.commit(f, 2, 2, Some(f), 0);
+        assert!(r.cut_pending && !r.kept_cut, "a cut not kept");
+        // the renderer takes it 50 ms later; its first word after is the acknowledgement
+        let ack = t + 50_000_000;
+        let q = r.h().cut_seq.load(Ordering::Acquire);
+        r.h().cut_ack.store(q, Ordering::Release);
+        map_at(&mut r, 0, ack, false, ack);
+        assert!(!r.cut_pending);
+        let since = r.hold_since(ack);
+        assert_eq!(since, ack, "no record carried across a cut not kept");
+        r.hold = Some(Hold { t0: ack, c_sw: 0, applied: 2, woke: false, spot: false, since });
+        assert_eq!(r.unmeasured(ack + 1), None, "not ended at once on the old record");
+        assert_eq!(r.unmeasured(ack + HOLD_MAP_GAP_NS + 1_000_000), None, "the first mapping's bound, not the gap's");
+        let why = r.unmeasured(ack + HOLD_FIRST_MAP_NS + 1_000_000).expect("the first mapping's bound from the acknowledgement");
+        assert!(why.contains("no mapping from the renderer in"), "{why}");
     }
 
     /// A renderer whose reads stand still tells the same frame's departure again at each
