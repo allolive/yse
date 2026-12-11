@@ -210,6 +210,13 @@ pub fn fade_in_gain(k: u64, n: u64) -> f64 {
 }
 
 impl Beside {
+    /// The renderer's rate is the copy's to ask (`hdmi_leads`, from its first measure on: the
+    /// renderer follows the HDMI's clock for the stream's life), not the renderer route's law's
+    /// (engine/vs.rs): one owner of the ask
+    pub(super) fn asks_rate(&self) -> bool {
+        self.leads
+    }
+
     /// it tells the player from the HDMI's clock (`hdmi_leads`)
     pub(super) fn leads(&self) -> bool {
         self.leads && !self.held && self.next.is_some()

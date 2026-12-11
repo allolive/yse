@@ -3136,6 +3136,9 @@ impl Engine {
         let by = if self.render_by_trim == Some(true) && self.trim.active() {
             let (rate, drift) = self.trim.state();
             format!("the clock trim: its output's clock {:+.1} ppm, the kernel at {:+.1} ppm", -drift * 1e6, rate * 1e6)
+        } else if c.beside.as_ref().is_some_and(|b| b.asks_rate()) {
+            let (applied, drift) = ro.speed.state();
+            format!("the renderer's rate, the HDMI copy's to ask: its output's clock {:+.1} ppm, applied {:+.1} ppm", -drift * 1e6, applied * 1e6)
         } else {
             let (applied, drift) = ro.speed.state();
             format!("the renderer's rate: its output's clock {:+.1} ppm, asked {:+.1} ppm, applied {:+.1} ppm", -drift * 1e6, ro.speed.ask * 1e6, applied * 1e6)

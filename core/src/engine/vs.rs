@@ -1033,9 +1033,19 @@ impl Engine {
                 c.landing.sample_measured(&mut self.delta, now, &p, self.trim.as_mut(), d);
             } else {
                 c.landing.sample_measured(&mut self.delta, now, &p, &mut ro.speed, d);
-                let law = ro.speed.ask;
-                let extra = ro.owed_ask(now, law);
-                ro.ask_rate(law + extra);
+                // One owner of the renderer's ask a tick: the HDMI copy's once it leads (a
+                // bitstream on a clock no trim reaches, engine/beside.rs `hdmi_leads`, later in
+                // this tick). The law asked its own here before it, and the renderer took either
+                // (the rig with the player's page: -100 ppm between the copy's +205, a dozen
+                // times in 30 s). The law still measures: it is told what is applied, whoever
+                // asked it, so its clock stays the output's for when it asks again
+                if c.beside.as_ref().is_some_and(|b| b.asks_rate()) {
+                    ro.rate_asked_elsewhere(now);
+                } else {
+                    let law = ro.speed.ask;
+                    let extra = ro.owed_ask(now, law);
+                    ro.ask_rate(law + extra);
+                }
             }
         }
         // a GEN or FLUSH latch's second half: once the renderer took the cut,

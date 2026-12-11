@@ -827,17 +827,47 @@ fn iec_told_errors(inst: &Instance, log: &ClientLog, from: u64, told_rate: f64) 
 /// put in or left out of the HDMI
 #[test]
 fn with_no_trim_a_bitstream_leads_and_the_renderer_follows_it() {
+    iec_leads("beside_drift_iec", false);
+}
+
+/// The same with the player's page (its picture's clock, as Kodi gives it): the renderer's rate
+/// is still the HDMI's to ask. The rate law of the renderer route (engine/vs.rs) reads the
+/// picture from the page and asked its own rate in the same tick, before the copy asked the
+/// HDMI's (`hdmi_leads`): one owner of the ask per tick, the copy's while it leads
+#[test]
+fn with_no_trim_a_bitstream_leads_and_the_renderer_follows_it_with_a_page() {
+    iec_leads("beside_drift_iec_page", true);
+}
+
+fn iec_leads(tag: &str, with_page: bool) {
     let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
     let core: Vec<&str> = [CORE, &["--no-trim"]].concat();
-    let Some(mut rig) = Rig::new("beside_drift_iec", &fakes, &core).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--follow-rate", "--beside"]);
+    let Some(mut rig) = Rig::new(tag, &fakes, &core).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--follow-rate", "--beside", "--trace-rate"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    let (out, log) = rig.client("c", &["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "30"]);
+    let page = rig.page.display().to_string();
+    let mut args = vec!["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "30"];
+    if with_page {
+        args.extend(["--page", page.as_str()]);
+    }
+    let (out, log) = rig.client("c", &args);
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
     let core_log = rig.read("core.log");
+    let asks: Vec<(u64, f64)> = rig.read("r.stub").lines().filter_map(|l| {
+        let mut w = l.strip_prefix("rate ask ")?.split(" at ");
+        let ppb: f64 = w.next()?.parse().ok()?;
+        Some((w.next()?.trim().parse().ok()?, ppb / 1e3))
+    }).collect();
     rig.stop();
+    let ppm: Vec<String> = asks.iter().map(|a| format!("{:.1}", a.1)).collect();
+    eprintln!("{tag}: {} rates asked taken by the renderer (ppm): {}", asks.len(), ppm.join(" "));
+    // one owner of the ask: the copy's follower, whose ask moves on (at most 22 ppm from one
+    // taken to the next in 295, the run with no page). A second asker shows as a jump away and
+    // back: the route's law asked -100 ppm between the copy's +205 (a dozen in 30 s, with the page)
+    let jumps: Vec<(u64, f64, f64)> = asks.windows(2).filter(|w| (w[1].1 - w[0].1).abs() > 50.0).map(|w| (w[1].0, w[0].1, w[1].1)).collect();
+    assert!(asks.len() > 100 && jumps.is_empty(), "{tag}: the renderer's ask from two owners: {} jumps (instant, from, to ppm) {jumps:?}", jumps.len());
     eprintln!("{}", core_log.lines().filter(|l| l.contains("HDMI")).collect::<Vec<_>>().join("\n"));
     assert_eq!(core_log.matches("HDMI alongside placed").count(), 1, "one placement, at the join: {core_log}");
     assert!(core_log.contains("the player told from the HDMI's clock"), "{core_log}");

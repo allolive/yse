@@ -1453,6 +1453,15 @@ impl RenderOut {
         (queued * self.repay_rate / (1.0 + self.repay_rate)).min(self.owed / self.npf)
     }
 
+    /// The renderer's rate asked by another (the HDMI copy leading, engine/beside.rs
+    /// `hdmi_leads`): nothing is owed back by a rate of this route's. The copy's follower
+    /// corrects the renderer against the HDMI's clock, a late release's step in what it
+    /// measures; owed here as well, it would be repaid twice. What was repaid stays counted
+    pub fn rate_asked_elsewhere(&mut self, now: u64) {
+        self.repaid = self.repaid_at(now as f64);
+        (self.repay_t, self.owed, self.repay_rate) = (now as f64, 0.0, 0.0);
+    }
+
     /// What the renderer applies of the law's own (`trim::RenderRate::set_applied`): what it
     /// says it applies less the repay's part, the rate `repaid_at` counted repaid since the
     /// last tick (`repay_rate`). The law reads the clock as dD/dt + this, D from the fit whose

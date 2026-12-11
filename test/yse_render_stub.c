@@ -258,6 +258,8 @@ static int out_s32, out_float;
 static int out_engine;
 static uint8_t outbuf[1 << 20];
 static int follow_rate;
+/* --trace-rate: each rate asked it takes, logged ("rate ask PPB at T"), as it takes it */
+static int trace_rate;
 static long deepen_frames;
 static long deepen_after_ms;
 /* --capture B (see above) */
@@ -1184,6 +1186,8 @@ static void pass(struct ring *g)
 			int64_t ask = atomic_load_explicit(&h->rate_ask_ppb, memory_order_acquire);
 			if (ask != g->applied_ppb) {
 				g->applied_ppb = ask;
+				if (trace_rate)
+					LOG("rate ask %lld at %llu", (long long)ask, (unsigned long long)now_raw());
 				atomic_store_explicit(&h->rate_applied_ppb, ask, memory_order_release);
 			}
 			rate = ask * 1e-9;
@@ -1309,6 +1313,10 @@ int main(int argc, char **argv)
 		}
 		if (!strcmp(a, "--follow-rate")) {
 			follow_rate = 1;
+			continue;
+		}
+		if (!strcmp(a, "--trace-rate")) {
+			trace_rate = 1;
 			continue;
 		}
 		if (!strcmp(a, "--restart-at-resume")) {
