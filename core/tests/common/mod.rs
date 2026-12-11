@@ -512,16 +512,16 @@ impl Rig {
             self.read("holder.log").lines().find(|l| l.starts_with("rig:")).unwrap_or(""),
             self.read("core.log").lines().find(|l| l.starts_with("rig:")).map(|l| format!(", {l}")).unwrap_or_default()
         );
-        // rtkit's D-Bus call not carried (`busctl`: "Call failed: Connection timed out", or
-        // "No buffer space available") is the host's load, not the rig's: on a host loaded by
-        // other work (25 to 55, the suite 12-11) the cap_pause, cap_grown and told_in_write rigs
-        // got it, each passing with real time once granted at load 81. Skipped, said, even
-        // where real time is required. rtkit's own answer (absent, "Access denied": its burst
-        // limit not waited out, or its policy) fails there (the rig is kept: Drop, panicking,
-        // for its logs)
+        // With YSE_RIG_REQUIRE_RT every rig without real time fails, whatever kept it from it:
+        // rtkit's D-Bus call not carried (`busctl`: "Call failed: Connection timed out", or "No
+        // buffer space available", a host loaded by other work) as much as rtkit's own answer
+        // ("Access denied", its burst limit or its policy). Skipped there, the run passed with
+        // tests that tested nothing (cap_pause, cap_grown, told_in_write, lead_sync and no_pad
+        // all skipped in one green run, 12-11). The rig is kept (Drop, panicking, for its logs)
         let not_carried = why.contains("Call failed: Connection timed out") || why.contains("Call failed: No buffer space available");
-        assert!(not_carried || std::env::var_os("YSE_RIG_REQUIRE_RT").is_none(), "YSE_RIG_REQUIRE_RT: {why}");
-        eprintln!("SKIPPED {why}{}", if not_carried { " (rtkit's call not carried: the host's load)" } else { "" });
+        let load = if not_carried { " (rtkit's call not carried: the host's load)" } else { "" };
+        assert!(std::env::var_os("YSE_RIG_REQUIRE_RT").is_none(), "YSE_RIG_REQUIRE_RT: {why}{load}");
+        eprintln!("SKIPPED {why}{load}");
         self.stop();
         None
     }

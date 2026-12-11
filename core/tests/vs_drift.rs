@@ -156,6 +156,8 @@ fn run_holder_env(tag: &str, ppm: f64, follow: bool, fill_out: bool, env: &[(&st
 #[test]
 fn the_renderers_rate_holds_a_drifting_output_on_the_picture() {
     const ALLOWED_S: f64 = 30.0;
+    // the most a stall may leave it off (Olivier, 2026-12-10: "up to some 10 ms")
+    const ALLOWED_OFF_MS: f64 = 10.0;
     let bound = DEADBAND_MS + HEARD_EXACT_MS;
     for (tag, ppm) in [("vs_drift_fast", 30.0), ("vs_drift_slow", -40.0)] {
         let Some(r) = run(tag, ppm, true, false) else { return };
@@ -180,6 +182,7 @@ fn the_renderers_rate_holds_a_drifting_output_on_the_picture() {
                 let took = (tail[0].0 - at) / 1e9;
                 let slope = slope_ppm(tail);
                 eprintln!("{tag}: a run dry of {n} frames {:.2} s in: {peak:.3} ms off at worst, back within the deadband {took:.2} s after it ({ALLOWED_S} s allowed), within it the last {:.2} s ({} samples), slope {slope:+.2} ppm there; before it {before:.3} ms at worst", (at - r.t0) / 1e9, (end - tail[0].0) / 1e9, tail.len());
+                assert!(peak <= ALLOWED_OFF_MS, "{tag}: {peak:.3} ms off after a run dry of {n} frames ({ALLOWED_OFF_MS} ms allowed)");
                 assert!(took < ALLOWED_S, "{tag}: back within the deadband only {took:.2} s after the run dry");
                 assert!(slope.abs() < 3.0, "{tag}: {slope} ppm after the run dry");
             }
