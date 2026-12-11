@@ -933,8 +933,14 @@ impl Engine {
             b.align = true;
             return back(self, b, "its HDMI copy is brought to a whole frame first");
         }
-        let rd = pump.rd;
-        if n > rd || b.end < rd {
+        // The stream goes on from the later of the pump's next frame and the copy's: the frames
+        // the pump took and the copy has not played yet are written to the copy first; the
+        // frames the copy played and the pump has not taken (the HDMI's delay over the
+        // renderer's plus its offset: the copy reads ahead of the pump) were heard on the HDMI
+        // already, and the pump goes on after them. Waiting for the pump to come to the copy
+        // waited for good there: the pump keeps the renderer's distance behind it
+        let rd = pump.rd.max(n);
+        if b.end < rd {
             return back(self, b, "its HDMI copy is not at the frames the pump took");
         }
         let Some(mut out) = b.out.take() else { return back(self, b, "its HDMI copy has no output") };
@@ -973,6 +979,9 @@ impl Engine {
         let c = self.streams.get_mut(&s).unwrap();
         let pump = c.pump.as_mut().unwrap();
         let was = pump.hide_shift;
+        // (the frames the copy played ahead of the pump: heard, never the pump's to take)
+        let ahead = rd - pump.rd;
+        (pump.rd, pump.c_e) = (rd, pump.c_e.max(rd));
         pump.hide_shift = shift;
         crate::pump::Output::commit(&mut out, pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         c.out = Some(out);
@@ -996,7 +1005,7 @@ impl Engine {
         }
         self.slot(s).core_tl.store(0, Ordering::Release);
         log!(
-            "stream {s}: to backend {i} from the renderer: its HDMI copy's backend and place taken over at client frame {rd} ({} frames of the copy's written first{}), hide_shift {was} -> {shift}: the told delay kept",
+            "stream {s}: to backend {i} from the renderer: its HDMI copy's backend and place taken over at client frame {rd} ({} frames of the copy's written first, {ahead} it played ahead of the pump{}), hide_shift {was} -> {shift}: the told delay kept",
             rd - n,
             if fade_left > 0 { ", its fade-in finishing" } else { "" }
         );

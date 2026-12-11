@@ -703,8 +703,23 @@ fn a_passed_through_bitstream_plays_whole_on_the_hdmi() {
 /// offset never reaches the HDMI: the copy carried none, and the told delay is kept)
 #[test]
 fn virtual_sound_off_takes_the_hdmi_copy_over_with_no_gap_and_no_step() {
-    let Some(mut rig) = Rig::new("beside_off", &fakes(), CORE).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--bye-after-ms", "2000", "--from-ring"]);
+    off_takes_the_copy_over("beside_off", "5");
+}
+
+/// The same with the renderer 30 ms late (a negative offset): the HDMI copy plays each frame
+/// before the renderer route's pump takes it, so at the Off the copy is ahead of the pump. The
+/// frames between were heard on the HDMI already: the stream goes on from the copy's next
+/// frame at once (the handover waited for the pump to come to the copy, which it never does
+/// while the HDMI's delay exceeds the renderer's plus its offset: the stream stayed on the
+/// renderer route for good)
+#[test]
+fn virtual_sound_off_with_the_renderer_late_takes_the_hdmi_copy_over_at_once() {
+    off_takes_the_copy_over("beside_off_late", "-30");
+}
+
+fn off_takes_the_copy_over(name: &str, offset_ms: &str) {
+    let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", offset_ms, "--beside", "--bye-after-ms", "2000", "--from-ring"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let (out, log) = rig.client("c", &[PCM, &["--seconds", "4"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
