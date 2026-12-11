@@ -188,6 +188,21 @@ pub fn due_ns(tl: &crate::timeline::Snapshot, w: f64, h_total: i64, delta_ns: f6
     tl.t0_ns as f64 + ((tl.e - tl.x0) as f64 + w - tl.c_e as f64 - h_total as f64) * tl.ns_per_frame + delta_ns
 }
 
+/// `due_ns` on the renderer route `ro`, at `now`: the line is told for the player's write point,
+/// and a repay under way plays the frames before it faster, so frame `w` is heard later than the
+/// line says by what is repaid between it and there (`RenderOut::told_repay_ns`)
+fn due_heard(tl: &crate::timeline::Snapshot, w: f64, h_total: i64, delta_ns: f64, ro: Option<&crate::render::RenderOut>, now: u64) -> f64 {
+    let k = (tl.e - tl.c_e as i64 - h_total) as f64 + w;
+    due_ns(tl, w, h_total, delta_ns) + ro.map_or(0.0, |r| r.told_repay_ns(k, now))
+}
+
+/// `due_heard` the other way: the client frame due at `t`
+fn frame_heard_at(tl: &crate::timeline::Snapshot, t: f64, h_total: i64, delta_ns: f64, ro: Option<&crate::render::RenderOut>, now: u64) -> f64 {
+    let w = frame_due_at(tl, t, h_total, delta_ns);
+    // (what is repaid moves by the repay's rate a frame: a frame off it moves the answer by that)
+    w - (due_heard(tl, w, h_total, delta_ns, ro, now) - due_ns(tl, w, h_total, delta_ns)) / tl.ns_per_frame
+}
+
 /// The client frame due at instant `t` on the HDMI (`due_ns` the other way), fractional
 pub fn frame_due_at(tl: &crate::timeline::Snapshot, t: f64, h_total: i64, delta_ns: f64) -> f64 {
     (t - delta_ns - tl.t0_ns as f64) / tl.ns_per_frame - (tl.e - tl.x0) as f64 + tl.c_e as f64 + h_total as f64
@@ -546,7 +561,7 @@ impl Engine {
             b.stop_at = None;
             if let Some(n) = b.next
                 && n >= at
-                && displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta)).abs() >= npf
+                && displacement_ns(t_next, due_heard(&tl, n as f64 + b.frac, h_total, delta, c.rout.as_ref(), now)).abs() >= npf
             {
                 b.next = None;
             }
@@ -577,7 +592,7 @@ impl Engine {
             // copy's clock, its picture following the HDMI, Kodi dropping or repeating video frames
             // as it does by default, and the renderer is asked to follow that clock, its own
             // delay kept: `hdmi_leads`)
-            let d = displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta));
+            let d = displacement_ns(t_next, due_heard(&tl, n as f64 + b.frac, h_total, delta, c.rout.as_ref(), now));
             // The timeline stepped after the copy was placed and before its first frame played
             // (a renderer going on later than its release asked: the told delay steps with its
             // first mapping after it, when the copy was placed already, from the timeline before
@@ -605,7 +620,7 @@ impl Engine {
             && before_stop(n, b)
             && n < b.end
         {
-            let d = displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta));
+            let d = displacement_ns(t_next, due_heard(&tl, n as f64 + b.frac, h_total, delta, c.rout.as_ref(), now));
             if b.trims {
                 self.trim.residual_measured(0.0, d, now);
             } else if !b.iec {
@@ -645,7 +660,7 @@ impl Engine {
             let reach = (self.cfg.holder_tick_ns + self.cfg.holder_late_ns + crate::shm::CUT_MARGIN_NS) as f64 / npf;
             let earliest = if again { (x_now + reach).ceil() as u64 } else { next_at };
             let t_first = ns as f64 + (earliest as f64 - x_hw + fifo) * npf;
-            let exact = frame_due_at(&tl, t_first, h_total, delta);
+            let exact = frame_heard_at(&tl, t_first, h_total, delta, c.rout.as_ref(), now);
             // never a frame before the oldest kept, nor one written already (a resume, or the
             // frames running out at the stream's end, goes on from the first not written, its
             // instant ahead: silence up to it); a frame whose instant passed is not played late
