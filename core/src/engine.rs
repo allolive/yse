@@ -2998,7 +2998,11 @@ impl Engine {
                 h.applied = pump.latch_applied;
                 pump.spot_answered = true;
             }
+            // (a seqlock, as the cut records: 0 while the fields change, the request's seq once
+            // they are whole; the plugin reads the seq again after them, `spot_armed`)
             unsafe {
+                (*st).spot_seq.store(0, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::Release);
                 std::ptr::write_volatile(&mut (*st).spot_pub_ns, now);
                 std::ptr::write_volatile(&mut (*st).spot_at_ns, first as i64);
                 (*st).spot_seq.store(seq, Ordering::Release);

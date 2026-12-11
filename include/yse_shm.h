@@ -257,9 +257,11 @@ struct yse_stream {
 	 * next content start (the first write of a generation, or the first after
 	 * the page's flush mark) is told and placed to play at spot_at_ns
 	 * (CLOCK_MONOTONIC_RAW, as the told delay counts: H hidden). Asked at
-	 * spot_pub_ns: a content start before it is not this one. spot_pub_ns and
-	 * spot_at_ns first, then spot_seq (the request answered) with release; the
-	 * plugin takes it once, with a SPOT latch. In the page before ring_off as
+	 * spot_pub_ns: a content start before it is not this one. A seqlock: spot_seq
+	 * 0, a release fence, spot_pub_ns and spot_at_ns, then spot_seq (the request
+	 * answered) with release; the reader reads spot_seq (acquire), the fields,
+	 * an acquire fence and spot_seq again, the answer whole if both say the same
+	 * nonzero seq. The plugin takes it once, with a SPOT latch. In the page before ring_off as
 	 * tl_latch is: zero for a core before it */
 	YSE_ATOMIC(uint32_t) spot_seq;
 	uint32_t _r5;

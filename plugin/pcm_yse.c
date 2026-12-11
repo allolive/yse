@@ -413,12 +413,26 @@ static int64_t rnd(double v)
 static int spot_armed(struct yse *y, uint64_t *at, uint32_t *seq)
 {
 	struct yse_stream *st = y->st;
-	uint32_t q = atomic_load_explicit(&st->spot_seq, memory_order_acquire);
-	if (!q || q == y->spot_done || st->spot_pub_ns <= y->content_ns || st->spot_at_ns <= 0)
-		return 0;
-	*at = (uint64_t)st->spot_at_ns;
-	*seq = q;
-	return 1;
+	/* a seqlock (yse_shm.h): seq, the fields, seq again; 0 while the core writes them (as
+	 * read before its answer). Read plainly after the seq alone, an answer written over an
+	 * earlier one mixed the two: the new seq with the old instant, or the reverse. A seq that
+	 * moved between the reads is read again: the core wrote a whole answer meanwhile */
+	for (int tries = 0; tries < 4; tries++) {
+		uint32_t q = atomic_load_explicit(&st->spot_seq, memory_order_acquire);
+		if (!q)
+			return 0;
+		uint64_t pub = *(volatile uint64_t *)&st->spot_pub_ns;
+		int64_t a = *(volatile int64_t *)&st->spot_at_ns;
+		atomic_thread_fence(memory_order_acquire);
+		if (atomic_load_explicit(&st->spot_seq, memory_order_relaxed) != q)
+			continue;
+		if (q == y->spot_done || pub <= y->content_ns || a <= 0)
+			return 0;
+		*at = (uint64_t)a;
+		*seq = q;
+		return 1;
+	}
+	return 0;
 }
 
 static int64_t told_frames_now(struct yse *y);

@@ -219,7 +219,8 @@ pub struct Stream {
     pub _r4: u32,
     pub tl_b: Timeline,
     /// core-written (yse_shm.h): a timed start (SPOT): the stream's next content start told
-    /// and placed to play at `spot_at_ns`, asked at `spot_pub_ns`; `spot_seq` last, with release
+    /// and placed to play at `spot_at_ns`, asked at `spot_pub_ns`; a seqlock: `spot_seq` 0 while
+    /// they change, the request's seq after them with release
     pub spot_seq: AtomicU32,
     pub _r5: u32,
     pub spot_pub_ns: u64,
