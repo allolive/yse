@@ -411,6 +411,8 @@ fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
         let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
         let page = rig.page.display().to_string();
         let start = rig.start_file().display().to_string();
+        // the client's E-AC-3 writes: one burst, four blocks of 1536
+        const CHUNK: u64 = 6144;
         let mut sa = vec!["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc"];
         sa.extend(stubx.iter().copied());
         let mut args = vec!["--device", "yse_hdmi", "--mode", "eac3", "--seconds", "9", "--page", &page, "--settle-after", "0.3", "--start-file", &start];
@@ -427,12 +429,15 @@ fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
         let log = rig.client_log("c");
         rig.stop();
         let core = rig.read("core.log");
-        // the longest the player went between two looks at the delay (one after each write), none
-        // of its own events (a seek's caching, its wait for an answer) between them
-        let ev: Vec<u64> = log.events.iter().map(|e| e.2).collect();
-        let gap = log.samples.windows(2).filter(|w| !ev.iter().any(|&t| t > w[0].t2 && t <= w[1].t1)).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
+        // the longest the player waited in a write, against its own cadence and a period
+        let waits = write_waits(&log);
+        let gap = waits.iter().copied().fold(0.0, f64::max);
+        // and at Virtual Sound On, the old backend's play-out once: the frames it still plays
+        // are told played at its pace before the hold's ("to the renderer (backend 0 plays out")
+        let play_out: f64 = core.lines().find_map(|l| l.split("plays out ").nth(1)?.split(" ms").next()?.parse().ok()).unwrap_or(0.0);
+        let bound = write_wait_bound_ms(&log, CHUNK) + play_out;
         eprintln!(
-            "{tag}: the longest wait between the player's writes {gap:.1} ms; write errors {}, xruns {:?}; {}",
+            "{tag}: the longest wait between the player's writes {gap:.1} ms (bound {bound:.1} ms); write errors {}, xruns {:?}; {}",
             log.write_errors,
             log.xruns,
             core.lines().filter(|l| l.contains("DEFECT") || l.contains("its latency measured")).collect::<Vec<_>>().join(" | ")
@@ -446,7 +451,7 @@ fn a_hold_whose_renderer_never_says_when_it_plays_never_holds_the_player() {
         }
         assert!(!err.contains("took nothing from this stream"), "{tag}: {err}");
         assert_eq!((log.write_errors, log.xruns.len()), (0, 0), "{tag}: {err}");
-        assert!(gap < KODI_SINK_DEADLINE_MS, "{tag}: the player waited {gap:.1} ms for a write");
+        assert!(gap < bound, "{tag}: the player waited {gap:.1} ms for a write, past {bound:.1} ms");
     }
 }
 
@@ -511,11 +516,6 @@ fn a_timed_start_preempted_while_placed_is_said_as_it_plays() {
     assert_eq!((s.lost, s.twice), (0, 0), "{tag}");
 }
 
-/// Kodi's deadlines on its sink while its write waits: a flush (CActiveAE::FlushEngine) is
-/// given up after 2 s, and AddPackets after the stream's delay plus 2 s (AudioSinkAE.cpp
-/// SAFETY_MARGIN_SECS). A write of the player's held as long fails the one or the other
-const KODI_SINK_DEADLINE_MS: f64 = 2000.0;
-
 /// A renderer keeping its latency whose latency moves at a timed start's kept cut, after which
 /// its mapping stops (`--kept-cut-remap`; the box, soak15 12-11: binaurald's told latency 161.0
 /// -> 162.7 ms after the cut, 2 samples, then none): the fit starts over on one sample, the
@@ -526,7 +526,8 @@ const KODI_SINK_DEADLINE_MS: f64 = 2000.0;
 /// the player, Kodi's write waiting the whole time (77 such holds in soak15, every AddPackets
 /// timeout and failed flush inside one). Asserted:
 /// - the player's longest wait in a write (two writes with no event of its own between them)
-///   under Kodi's deadline;
+///   within what the hold's mechanics allow (`write_wait_bound_ms`; Kodi's own deadlines, a flush
+///   given up after 2 s and AddPackets after its delay and 2 s, far past it);
 /// - with no new cut the renderer starts over at (resume, gen), no hold waiting for its first
 ///   mapping ("no mapping from the renderer in"): its mapping stopped, counted from its last
 ///   sample. The second timed start's cut finds the renderer's release run out and starts it
@@ -540,6 +541,8 @@ fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
         let start = rig.start_file().display().to_string();
         // its latency 2 ms later at the first kept cut 1.2 s in (the timed start's: the player
         // writes 2 s of content first), then no mapping
+        // the client's PCM writes: a period
+        const CHUNK: u64 = 2400;
         let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--keeps", "1", "--kept-cut-remap", "1200:2"]);
         wait_for(&rig, "core.log", "renderer attached", 5);
         let args = [PCM, &["--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "5", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--spot-kodi-ms", "40"]].concat();
@@ -549,12 +552,12 @@ fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
         rig.stop();
         let core = rig.read("core.log");
         let stub_log = rig.read("r.stub");
-        // the longest the player waited in its writes: two looks at the delay (one after each
-        // write) with none of its own events (a seek's caching, its wait for an answer) between
-        let ev: Vec<u64> = log.events.iter().map(|e| e.2).collect();
-        let gap = log.samples.windows(2).filter(|w| !ev.iter().any(|&t| t > w[0].t2 && t <= w[1].t1)).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64 / 1e6;
+        // the longest the player waited in a write, against its own cadence and a period
+        let waits = write_waits(&log);
+        let gap = waits.iter().copied().fold(0.0, f64::max);
+        let bound = write_wait_bound_ms(&log, CHUNK);
         eprintln!(
-            "{tag}: the longest wait in a write {gap:.1} ms; write errors {}, xruns {}; {}",
+            "{tag}: the longest wait in a write {gap:.1} ms (bound {bound:.1} ms); write errors {}, xruns {}; {}",
             log.write_errors,
             log.xruns.len(),
             core.lines().filter(|l| l.contains("DEFECT") || l.contains("on the renderer,") || l.contains("latch while") || l.contains("no kept hold") || l.contains("timed start")).collect::<Vec<_>>().join("\n  ")
@@ -562,7 +565,7 @@ fn a_timed_start_unanswered_on_a_kept_cut_never_holds_the_player() {
         assert!(out.status.success(), "{tag}: {err}");
         assert!(stub_log.contains("remapped"), "{tag}: the stand-in's latency never moved: {stub_log}");
         assert!(core.contains("DEFECT timed start 1: the renderer's latency not measured again"), "{tag}: the timed start was answered\n{core}");
-        assert!(gap < KODI_SINK_DEADLINE_MS, "{tag}: the player waited {gap:.1} ms in a write\n{core}");
+        assert!(gap < bound, "{tag}: the player waited {gap:.1} ms in a write, past {bound:.1} ms\n{core}");
         if !tag.ends_with("_seek") {
             assert!(!core.contains("no mapping from the renderer in"), "{tag}: {core}");
         }
@@ -690,4 +693,43 @@ fn a_pause_in_a_hold_for_the_renderers_latency_is_told_as_a_pause() {
     assert!((q as f64 * 6144.0 - line).abs() <= 6144.0, "{tag}: the first burst heard after the resume is frame {}, the told line's {line:.0}", q as u64 * 6144);
     // a tick's publish and the player's look each, at the told pace
     assert!((moved - ran).abs() < 0.004 * rate, "{tag}: told played {:.1} ms across the pause, the player ran {:.1} ms", moved / rate * 1e3, ran / rate * 1e3);
+}
+
+/// A LAND in a hold for the renderer's latency (review F6): Virtual Sound On under a bitstream,
+/// the renderer 3 s from its first read to saying when it plays, and the page's generation
+/// moved (Kodi's new stream timing, a LAND at the write position) inside that, once the hold's
+/// paced drops began. The LAND ends the hold (on as after a seek) and the hold made in its
+/// place lands once the renderer says when it plays. The first burst heard after the LAND is
+/// the one the told line says for its instant (the player's last look before it: written less
+/// the told delay, then the time since at the rate): the frames the paced drops took and those
+/// the landing dropped together the told line's, none counted twice
+#[test]
+fn a_land_in_a_hold_for_the_renderers_latency_is_heard_on_the_told_line() {
+    let tag = "hold_land";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--map-after-ms", "3000"]);
+    let mut c = rig.client_spawn("c", &["--device", "yse_hdmi", "--mode", "eac3", "--seconds", "8", "--page", &page, "--settle-after", "0.3", "--script", "2.6:gen"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    rig.go("r");
+    let ok = c.wait().unwrap().success();
+    let _ = stub.kill();
+    let log = rig.client_log("c");
+    rig.stop();
+    let core = rig.read("core.log");
+    assert!(ok, "{tag}: {}", rig.read("c.stderr"));
+    let at = log.events.iter().find(|e| e.0 == "gen").expect("the LAND").2 as f64;
+    let rate = log.opens[0].0 as f64;
+    let heard = heard_bursts(&rig);
+    let (q, t) = heard.iter().find(|h| h.1 > at).copied().unwrap_or_else(|| panic!("{tag}: nothing heard after the LAND\n{core}"));
+    let s = log.samples.iter().rfind(|s| (s.t2 as f64) < t).expect("a look before it");
+    let line = s.written as f64 - s.delay as f64 + (t - s.t2 as f64) * rate / 1e9;
+    eprintln!(
+        "{tag}: the first burst heard after the LAND {q} (frame {}), the told line's frame {line:.0} for its instant; {}",
+        q as u64 * 6144,
+        core.lines().filter(|l| l.contains("latch while") || l.contains("its latency measured") || l.contains("DEFECT")).collect::<Vec<_>>().join(" | ")
+    );
+    assert!(core.contains("a latch while the renderer's latency was measured"), "{tag}: the LAND was not in the hold\n{core}");
+    assert!(!core.contains("DEFECT"), "{tag}: {core}");
+    assert!((q as f64 * 6144.0 - line).abs() <= 6144.0, "{tag}: the first burst heard after the LAND is frame {}, the told line's {line:.0}", q as u64 * 6144);
 }

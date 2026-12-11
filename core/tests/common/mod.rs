@@ -1816,3 +1816,24 @@ impl StallingStderr {
         }
     }
 }
+
+/// The player's waits in its writes: the time between two of its looks at the delay (one after
+/// each write) with none of its own events (a seek's caching, its wait for an answer, a pause)
+/// between them, in ms
+pub fn write_waits(log: &ClientLog) -> Vec<f64> {
+    let ev: Vec<u64> = log.events.iter().map(|e| e.2).collect();
+    log.samples.windows(2).filter(|w| !ev.iter().any(|&t| t > w[0].t2 && t <= w[1].t1)).map(|w| w[1].t1.saturating_sub(w[0].t2) as f64 / 1e6).collect()
+}
+
+/// The longest a player's write may wait while the frames it is told played are taken at that
+/// pace (a hold for the renderer's latency), from the hold's mechanics: a write of `chunk`
+/// frames on a full ring returns once that many are free, the plugin waking it a period at a
+/// time (avail_min): at most `chunk` and a period at the told pace; the core takes them at its
+/// tick and the holder wakes the plugin at its own (1 ms each, engine.rs Config). The rig's
+/// E-AC-3 (6144-frame bursts, a 9600-frame period at 192 kHz) 84 ms, its PCM (2400-frame writes
+/// and period at 48 kHz) 102 ms; a write held by anything else (a hold that takes nothing)
+/// waits past it
+pub fn write_wait_bound_ms(log: &ClientLog, chunk: u64) -> f64 {
+    let (rate, _, _, period, _) = log.opens[0];
+    (chunk + period) as f64 * 1e3 / rate as f64 + 1.0 + 1.0
+}

@@ -117,10 +117,15 @@ fn a_renderer_latency_measured_past_the_bound_is_not_a_stall() {
     let (rate, _, _, period, buffer) = log.opens[0];
     let bound = 2e9 + (buffer - period) as f64 * 1e9 / rate as f64 / 2.0;
     let held = core.lines().filter(|l| l.contains("its latency measured: content")).find_map(|l| l.split("; held ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).unwrap_or(0.0) * 1e6;
-    let gap = log.samples.windows(2).map(|w| w[1].t1.saturating_sub(w[0].t2)).max().unwrap_or(0) as f64;
-    eprintln!("renderer latency: held {:.1} ms, the player's write waited {:.1} ms at most, the bound {:.1} ms", held / 1e6, gap / 1e6, bound / 1e6);
+    let waits = write_waits(&log);
+    let gap = waits.iter().copied().fold(0.0, f64::max) * 1e6;
+    // (the client's E-AC-3 writes: one burst, 6144 frames)
+    // and the old backend's play-out once, at the switch to the renderer
+    let play_out: f64 = core.lines().find_map(|l| l.split("plays out ").nth(1)?.split(" ms").next()?.parse().ok()).unwrap_or(0.0);
+    let most = (write_wait_bound_ms(&log, 6144) + play_out) * 1e6;
+    eprintln!("renderer latency: held {:.1} ms, the player's write waited {:.1} ms at most ({:.1} ms by the hold's mechanics and the switch), the bound {:.1} ms", held / 1e6, gap / 1e6, most / 1e6, bound / 1e6);
     assert!(held > bound, "the hold did not outlast the bound: {:.1} ms", held / 1e6);
-    assert!(gap < bound, "the player's write waited {:.1} ms in the hold", gap / 1e6);
+    assert!(gap < most, "the player's write waited {:.1} ms in the hold, past {:.1} ms", gap / 1e6, most / 1e6);
     assert!(!err.contains(FIRED), "the bound fired on the core's wait: {err}");
     assert!(log.xruns.is_empty(), "{:?}: {err}", log.xruns);
 }
