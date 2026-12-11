@@ -72,7 +72,7 @@ pub(super) struct Beside {
     stop_at: Option<(u64, u32)>,
     /// the marks of the LAND and SPOT latches seen after it, in order: each the stop in turn,
     /// so the frames from each are placed again where the timeline with it applied says
-    stops_after: std::collections::VecDeque<(u64, u32)>,
+    stops_after: Marks,
     /// the client frame written next; None: placed again before the next write
     next: Option<u64>,
     /// where between `next` and the frame after it the next frame is read (the copy's speed)
@@ -112,6 +112,48 @@ pub(super) struct Beside {
     /// what the renderer's timing moves had moved its line by (`RenderOut::shifted_ns`) when
     /// the copy was placed, or last walked: a move since is a known step of its instant
     shifted: Option<f64>,
+}
+
+/// The marks queued behind the copy's stop (`Beside::stops_after`): (a latch's first client
+/// frame, its seq), oldest first, held in the copy itself: no heap, so nothing is allocated
+/// for it when the copy is made on the tick, and nothing grows as marks queue. Room for every
+/// latch record the player's stream holds (LATCHES): a mark leaves once its latch is applied,
+/// and a latch the stream no longer holds the record of (more than LATCHES written and not
+/// applied: the player's ring of them written over) has no mark to read. Full, which takes
+/// that (or a copy held, a pause, through more than LATCHES landings), the newest mark queued
+/// is made the one coming: the frames from it are then placed by the check at the newer mark
+/// (placed again if its timeline moves them a frame or more). Kept to the latest per kind
+/// instead, a SPOT's mark and a LAND's would swap order, and a stop would wait on a mark
+/// behind the frames written
+#[derive(Clone, Copy, Default)]
+struct Marks {
+    at: [(u64, u32); LATCHES],
+    head: usize,
+    len: usize,
+}
+
+impl Marks {
+    fn push_back(&mut self, m: (u64, u32)) {
+        if self.len == LATCHES {
+            self.at[(self.head + LATCHES - 1) % LATCHES] = m;
+            return;
+        }
+        self.at[(self.head + self.len) % LATCHES] = m;
+        self.len += 1;
+    }
+
+    fn pop_front(&mut self) -> Option<(u64, u32)> {
+        if self.len == 0 {
+            return None;
+        }
+        let m = self.at[self.head];
+        (self.head, self.len) = ((self.head + 1) % LATCHES, self.len - 1);
+        Some(m)
+    }
+
+    fn clear(&mut self) {
+        self.len = 0;
+    }
 }
 
 /// A placement's first frame not played yet: its slot in the backend's DMA, its client frame,
@@ -328,7 +370,7 @@ impl Engine {
             generation: 0,
             seen: 0,
             stop_at: None,
-            stops_after: std::collections::VecDeque::with_capacity(8),
+            stops_after: Marks::default(),
             next: None,
             frac: 0.0,
             follow: Default::default(),
@@ -425,7 +467,12 @@ impl Engine {
         let ring = rd!(st, ring_frames) as u64;
         if b.buf.is_empty() {
             // the tee not made yet (off the tick): the player's ring keeps what it wrote
-            // meanwhile, taken once it is there; past a ring's worth, the copy starts later
+            // meanwhile, taken once it is there; past a ring's worth, the copy starts later.
+            // The join waits for it: nothing is placed or written to the HDMI until the ring
+            // maker's thread has made the tee (a tick or more after the copy is wanted, as that
+            // thread is scheduled), its first frame then placed on its instant as any join's.
+            // Before bf5f159 the tee was allocated here on the tick and the join placed in the
+            // same tick (that commit's "no behaviour change" left this out)
             match rings.take_buf(s as u32, id, b.cap as usize * b.fb_in) {
                 Some(v) => b.buf = v,
                 None => {
@@ -1161,6 +1208,29 @@ mod tests {
     /// another anchor (every publish moves x0 and t0 along it) moved nothing, a line stepped by
     /// a millisecond moved the placed frame. The anchors compared, every republish read as the
     /// timeline moving, whatever had moved the frame
+    /// The marks queued behind the stop come back in order, wrapping in place; full (more
+    /// latches than the player's stream holds records of), the newest is made the one coming,
+    /// the order kept
+    #[test]
+    fn marks_queue_in_place_and_coalesce_the_newest_when_full() {
+        let mut m = Marks::default();
+        for k in 0..5u32 {
+            m.push_back((k as u64 * 10, k));
+        }
+        assert_eq!((m.pop_front(), m.pop_front()), (Some((0, 0)), Some((10, 1))));
+        for k in 5..(LATCHES as u32 + 6) {
+            m.push_back((k as u64 * 10, k));
+        }
+        assert_eq!(m.len, LATCHES);
+        let got: Vec<(u64, u32)> = std::iter::from_fn(|| m.pop_front()).collect();
+        let mut want: Vec<(u64, u32)> = (2..(LATCHES as u32 + 1)).map(|k| (k as u64 * 10, k)).collect();
+        want.push(((LATCHES as u64 + 5) * 10, LATCHES as u32 + 5));
+        assert_eq!(got, want);
+        m.push_back((1, 1));
+        m.clear();
+        assert_eq!(m.pop_front(), None);
+    }
+
     #[test]
     fn a_placements_cause_is_the_line_not_its_anchor() {
         let a = tl();

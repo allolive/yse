@@ -38,9 +38,10 @@
  * 4: the renderer's input made deeper in the pause hold (YSE_RMSG_DEEPEN)
  * 5: the live re-land: a SET that moves vs_offset_ns moves a playing stream's content at once
  *    (yse_timeline.hide_shift, yse_latch.keep, yse_backend.hide_shift, yse_render.reland).
- *    The plugin, the holder and the core are one package and speak 5 only. A renderer may
- *    speak 4 (YSE_PROTO_RENDERER_MIN): it is taken, its messages and rings carry 4, and its
- *    SETs re-land nothing (the offset goes in at the next landing, as before 5)
+ *    The plugin, the holder and the core are one package and speak YSE_PROTO only (the
+ *    newest here). A renderer may speak any proto from YSE_PROTO_RENDERER_MIN (4) to
+ *    YSE_PROTO: it is taken, its messages and rings carry its own, and one of 4 re-lands
+ *    nothing at a SET (the offset goes in at the next landing, as before 5)
  * 6: the render ring's cut records (yse_render.cut: each cut its own, taken in order) and the
  *    renderer's word on where its held output went on after a RESUME (yse_render.resumed_*).
  *    A renderer of 4 or 5 reads the one cut record (cut_to, cut_skip) and says nothing

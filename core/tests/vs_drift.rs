@@ -6,7 +6,8 @@
 //! (the player's page, δ fixed) where it was. The core measures the audio's
 //! displacement from the renderer's mapping and, the clock trim reaching no
 //! fake, asks the renderer for a rate; the stub plays it (as a renderer must:
-//! an order-zero resampler that keeps the content tags whole).
+//! PCM read between its frames, linearly, the client's ramp telling where
+//! each frame heard was read from, `common::places`).
 //!
 //! The lead is measured from what was heard: when each content frame
 //! reached the fake's driver point, less when the player's clock had it due
@@ -24,7 +25,8 @@ const SECONDS: f64 = 60.0;
 const SETTLED_S: f64 = 15.0;
 /// the deadband the trim's law holds inside (trim::DEADBAND_S), and what
 /// the heard times are exact to: the stub's mapping and the fake's frame
-/// (a frame each), and the order-zero resampler's phase (a frame)
+/// (a frame each), and where between two frames its resampler read (under a
+/// frame)
 const DEADBAND_MS: f64 = 0.5;
 const HEARD_EXACT_MS: f64 = 3.0 / 48.0;
 

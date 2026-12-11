@@ -75,7 +75,9 @@ starts the holder and the core as systemd services.
   picture's δ (Virtual Sound's offset not in it), the clock trim following
   it where the renderer route does not use the trim, else (PCM) the copy
   read a little faster or slower (`core/src/resample.rs`). It joins and
-  leaves faded (10 ms); at Virtual Sound Off the stream takes the copy's
+  leaves faded (10 ms), the join once its tee (the player's frames as
+  written, about a second more than the player's ring) is made off the
+  core's tick, a tick or more after it is wanted; at Virtual Sound Off the stream takes the copy's
   backend and place over, no gap; without the flag nothing is written to
   the HDMI (`core/src/engine/beside.rs`).
 - **No holder.** The plugin falls back to the card's own PCMs, routed by the

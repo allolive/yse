@@ -28,10 +28,12 @@
  * the renderer plays silence in its place, at the same depth.)
  *
  * The rate the core asks (rate_ask_ppb) is played, as yse_shm.h requires of
- * a renderer: what is read goes out at 1 + rate, a content frame left out or
- * said twice where the phase crosses a whole frame (a resampler of order
- * zero: the content tags stay whole, so the rig still knows when each frame
- * was heard), and the rate applied is said back (rate_applied_ppb).
+ * a renderer: what is read goes out at 1 + rate (`rate_out`), PCM read
+ * between its frames, linearly (the rig reads where each output frame was
+ * read from, the client's --ramp, tests/common `places`); a bitstream, which
+ * the stand-in cannot decode, at order zero, a frame said twice or left out
+ * where the phase crosses a whole one. The rate applied is said back
+ * (rate_applied_ppb).
  * --no-follow-rate: a fault, a renderer outside the contract: the content
  * played unchanged, the rate applied said to be none.
  *
@@ -1319,7 +1321,8 @@ static void pass(struct ring *g)
 		if (n > h->ring_frames - pos)
 			n = h->ring_frames - pos;
 		const uint8_t *src = g->data + pos * g->fb;
-		/* the rate asked, played through the order-zero resampler */
+		/* the rate asked, played through the resampler (`rate_out`: PCM linearly, a
+		 * bitstream at order zero) */
 		double rate = 0;
 		if (follow_rate) {
 			int64_t ask = atomic_load_explicit(&h->rate_ask_ppb, memory_order_acquire);
