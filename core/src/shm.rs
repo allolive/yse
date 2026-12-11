@@ -12,8 +12,8 @@ use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicU64, Ordering, fence};
 
 /// 5: the live re-land (yse_shm.h): the timeline's hide_shift, the latch's keep, the
-/// backend's hide_shift, the render ring's re-land records
-pub const PROTO: u32 = 6;
+/// backend's hide_shift, the render ring's re-land records. 7: the timeline's repay
+pub const PROTO: u32 = 7;
 /// the oldest renderer proto taken: a proto-4 renderer renders as before (no live re-land)
 pub const PROTO_RENDERER_MIN: u32 = 4;
 /// the render ring's first proto with the re-land records
@@ -165,6 +165,11 @@ pub struct Timeline {
     /// proto 5: frames the live re-lands moved the content by since the last landing
     /// (yse_shm.h): the plugin tells exact - hide - hide_shift + pending
     pub hide_shift: i64,
+    /// proto 7: a repay under way, past the frames x0 counts it for (yse_shm.h): the plugin
+    /// tells the frames written past `repay_from` that much sooner
+    pub repay_from: u64,
+    pub repay_ppb: i64,
+    pub repay_left_q32: u64,
 }
 
 #[repr(C)]

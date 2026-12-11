@@ -53,7 +53,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_reland", Reland, count);
     of!(r, "yse_reland", Reland, vs_offset_ns);
     of!(r, "yse_reland", Reland, kind);
-    for f in ["seq", "running", "gen", "latch_applied", "x0", "t0_ns", "ns_per_frame_q32", "e", "c_e", "e_client", "pub_ns", "x_end", "hide_shift"] {
+    for f in ["seq", "running", "gen", "latch_applied", "x0", "t0_ns", "ns_per_frame_q32", "e", "c_e", "e_client", "pub_ns", "x_end", "hide_shift", "repay_from", "repay_ppb", "repay_left_q32"] {
         let o = match f {
             "seq" => offset_of!(Timeline, seq),
             "running" => offset_of!(Timeline, running),
@@ -67,6 +67,9 @@ fn the_rust_mirror_matches_the_c_layout() {
             "e_client" => offset_of!(Timeline, e_client),
             "pub_ns" => offset_of!(Timeline, pub_ns),
             "hide_shift" => offset_of!(Timeline, hide_shift),
+            "repay_from" => offset_of!(Timeline, repay_from),
+            "repay_ppb" => offset_of!(Timeline, repay_ppb),
+            "repay_left_q32" => offset_of!(Timeline, repay_left_q32),
             _ => offset_of!(Timeline, x_end),
         };
         r.push((format!("yse_timeline.{f}"), o));

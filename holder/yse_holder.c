@@ -3445,6 +3445,10 @@ static void publish(int s)
 	tl->e_client = e_client;
 	tl->x_end = x_end;
 	tl->hide_shift = shift;
+	/* (no repay: the holder's own timeline is its backend's) */
+	tl->repay_from = 0;
+	tl->repay_ppb = 0;
+	tl->repay_left_q32 = 0;
 	tl->pub_ns = now_raw();
 	fault_slow_publish();
 	atomic_store_explicit(&tl->seq, q + 2, memory_order_release);
@@ -3463,6 +3467,9 @@ static void publish(int s)
 	b->e_client = e_client;
 	b->x_end = x_end;
 	b->hide_shift = shift;
+	b->repay_from = 0;
+	b->repay_ppb = 0;
+	b->repay_left_q32 = 0;
 	b->pub_ns = tl->pub_ns;
 	if (be < YSE_MAX_BACKENDS && hb[be].dry_pub_from) {
 		LOG("backend %d: stream %d's timeline published after its run dry at %llu raw (%.3f ms after it was counted)", be, s,

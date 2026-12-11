@@ -375,6 +375,9 @@ static int tl_read(struct yse *y, struct yse_timeline *out)
 		out->pub_ns = t->pub_ns;
 		out->x_end = t->x_end;
 		out->hide_shift = t->hide_shift;
+		out->repay_from = t->repay_from;
+		out->repay_ppb = t->repay_ppb;
+		out->repay_left_q32 = t->repay_left_q32;
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&t->seq, memory_order_relaxed) == s1)
 			return 0;
@@ -515,9 +518,19 @@ static double told_exact(struct yse *y, uint64_t *at)
 	double ahead = (double)tl.e - x;
 	if (ahead < 0)
 		ahead = 0;
+	/* a repay under way (proto 7): the frames written since the timeline counted it are heard
+	 * that much sooner (x0 counts it for those written before) */
+	double sooner = 0;
+	if (tl.repay_ppb > 0 && tl.gen == y->gen && wpos > tl.repay_from) {
+		double r = (double)tl.repay_ppb * 1e-9;
+		double left = (double)tl.repay_left_q32 / 4294967296.0;
+		sooner = (double)(wpos - tl.repay_from) * r / (1.0 + r);
+		if (sooner > left)
+			sooner = left;
+	}
 	/* the live re-lands' shift (proto 5): what they moved the content by, hidden as H is, so
 	 * the told delay never moves at one; published with the end it moved */
-	return ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur - (double)tl.hide_shift + (double)pending;
+	return ahead + ((double)wpos - (double)c_e) - (double)y->hide_cur - (double)tl.hide_shift + (double)pending - sooner;
 }
 
 static int client_xrun(struct yse *y, snd_pcm_ioplug_t *io);

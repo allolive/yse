@@ -14,6 +14,7 @@ int main(void)
 	SZ(yse_timeline); OF(yse_timeline, seq); OF(yse_timeline, running); OF(yse_timeline, gen);
 	OF(yse_timeline, latch_applied); OF(yse_timeline, x0); OF(yse_timeline, t0_ns); OF(yse_timeline, ns_per_frame_q32);
 	OF(yse_timeline, e); OF(yse_timeline, c_e); OF(yse_timeline, e_client); OF(yse_timeline, pub_ns); OF(yse_timeline, x_end); OF(yse_timeline, hide_shift);
+	OF(yse_timeline, repay_from); OF(yse_timeline, repay_ppb); OF(yse_timeline, repay_left_q32);
 	SZ(yse_stream); OF(yse_stream, magic); OF(yse_stream, rate); OF(yse_stream, format); OF(yse_stream, iec);
 	OF(yse_stream, codec); OF(yse_stream, aes); OF(yse_stream, chmap_n); OF(yse_stream, chmap); OF(yse_stream, ring_off);
 	OF(yse_stream, map_len); OF(yse_stream, client_pid); OF(yse_stream, state); OF(yse_stream, gen); OF(yse_stream, wpos);

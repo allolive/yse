@@ -132,11 +132,20 @@ pub unsafe fn publish(st: *mut Stream, f: impl Fn(*mut Timeline)) {
     let l = latch.load(Ordering::Relaxed);
     latch.store(l.wrapping_add(1), Ordering::Release);
     fence(Ordering::Release);
+    // (no repay unless the writer tells one: `render::publish_at`)
+    let g = |tl: *mut Timeline| {
+        unsafe {
+            std::ptr::write_volatile(&mut (*tl).repay_from, 0);
+            std::ptr::write_volatile(&mut (*tl).repay_ppb, 0);
+            std::ptr::write_volatile(&mut (*tl).repay_left_q32, 0);
+        }
+        f(tl)
+    };
     let tl = unsafe { std::ptr::addr_of_mut!((*st).tl) };
-    seq_write(unsafe { &(*tl).seq }, || f(tl));
+    seq_write(unsafe { &(*tl).seq }, || g(tl));
     latch.store(l.wrapping_add(2), Ordering::Release);
     fence(Ordering::Release);
-    f(unsafe { std::ptr::addr_of_mut!((*st).tl_b) });
+    g(unsafe { std::ptr::addr_of_mut!((*st).tl_b) });
 }
 
 /// the insertions of the latches the consumer has not applied yet

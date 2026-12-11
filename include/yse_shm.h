@@ -43,8 +43,10 @@
  *    SETs re-land nothing (the offset goes in at the next landing, as before 5)
  * 6: the render ring's cut records (yse_render.cut: each cut its own, taken in order) and the
  *    renderer's word on where its held output went on after a RESUME (yse_render.resumed_*).
- *    A renderer of 4 or 5 reads the one cut record (cut_to, cut_skip) and says nothing */
-#define YSE_PROTO 6
+ *    A renderer of 4 or 5 reads the one cut record (cut_to, cut_skip) and says nothing
+ * 7: the timeline's repay (yse_timeline.repay_*): what a repay under way takes off the frames
+ *    the player wrote after the timeline was published. The renderer's rings are as in 6 */
+#define YSE_PROTO 7
 #define YSE_PROTO_RENDERER_MIN 4
 #define YSE_RELANDS 16
 #define YSE_CUTS 16
@@ -164,6 +166,15 @@ struct yse_timeline {
 	 * delay (exact - hide - hide_shift + pending) does not move. 0 from a GEN or FLUSH's
 	 * cut on (the latch's H lands whole, once) */
 	int64_t hide_shift;
+	/* proto 7: a repay under way (the renderer route's release placed late, owed back: the
+	 * renderer reads its content faster). x0 counts it up to client frame repay_from (the
+	 * player's write position at the publish); the frames written past it are each heard
+	 * sooner than their count says, n of them n * r / (1 + r) frames sooner at r =
+	 * repay_ppb / 1e9, up to repay_left_q32 (frames, Q32.32) in all: the told delay is that
+	 * much shorter. repay_ppb 0: none (every other writer: the holder, the backend route) */
+	uint64_t repay_from;
+	int64_t repay_ppb;
+	uint64_t repay_left_q32;
 };
 
 struct yse_stream {

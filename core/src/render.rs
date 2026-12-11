@@ -2331,8 +2331,19 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
     let e = ro.core_w as f64 + (wpos - ro.c_e) as f64;
     let at_e = ro.repaid_by_read(e, now);
     let x = x + (at_e - ro.repaid_at(now as f64)) / ro.npf;
+    // and the frames the player writes past e before the next publish: the plugin takes them
+    // off as it tells them (yse_shm.h repay_*). A player writes a period and asks its delay
+    // at once, before the core's next tick: told at their count, the frames of that period were
+    // told late by the period times the rate (2400 frames at 500 ppm: 1.2 frames, the rig 12-11)
+    let (r, left) = ro.repay_left(now);
+    let left = (left - (at_e - ro.repaid_at(now as f64))).max(0.0);
+    let repay = if r > 0.0 && left > 0.0 {
+        (wpos, (r * 1e9).round() as i64, (left / ro.npf * 4294967296.0) as u64)
+    } else {
+        (0, 0, 0)
+    };
     // SAFETY: the caller's contract on `st`, passed on unchanged
-    unsafe { publish_at(st, ro, now, x, running) };
+    unsafe { publish_line(st, ro, now, x, running, repay) };
     ro.told_repay.set(Some(at_e));
 }
 
@@ -2343,6 +2354,13 @@ pub unsafe fn publish_timeline(st: *mut Stream, ro: &RenderOut, now: u64) {
 ///
 /// As [`publish_timeline`].
 pub unsafe fn publish_at(st: *mut Stream, ro: &RenderOut, now: u64, x: f64, running: bool) {
+    // SAFETY: the caller's contract on `st`, passed on unchanged
+    unsafe { publish_line(st, ro, now, x, running, (0, 0, 0)) };
+}
+
+/// `publish_at` with a repay past the frames x counts it for (yse_shm.h repay_*: from, ppb,
+/// left Q32.32)
+unsafe fn publish_line(st: *mut Stream, ro: &RenderOut, now: u64, x: f64, running: bool, repay: (u64, i64, u64)) {
     ro.told_repay.set(None);
     let fl = x.floor();
     let x0 = fl as i64;
@@ -2361,6 +2379,9 @@ pub unsafe fn publish_at(st: *mut Stream, ro: &RenderOut, now: u64, x: f64, runn
         std::ptr::write_volatile(&mut (*tl).e_client, ro.core_w as i64);
         std::ptr::write_volatile(&mut (*tl).x_end, i64::MAX);
         std::ptr::write_volatile(&mut (*tl).hide_shift, ro.hide_shift);
+        std::ptr::write_volatile(&mut (*tl).repay_from, repay.0);
+        std::ptr::write_volatile(&mut (*tl).repay_ppb, repay.1);
+        std::ptr::write_volatile(&mut (*tl).repay_left_q32, repay.2);
         std::ptr::write_volatile(&mut (*tl).pub_ns, pub_ns);
     }) };
 }
