@@ -117,6 +117,8 @@ impl Engine {
             let h = super::reland::plugin_hide(p, &c.input()) + p.hide_shift;
             ro.write_reland(0, 0, super::reland::vs_in_force(d, h, ro.rate), crate::shm::reland::START);
         }
+        // the page's words on it before the renderer has it: its first read of them is the page's
+        crate::engine::say_page(&ro, self.last_page);
         if !r.send_stream(s as u32, c.id, ro.raw_fd()) {
             log!("stream {s}: the renderer did not take its ring");
             return None;

@@ -1120,9 +1120,10 @@ fn a_ring_says_the_players_session_and_its_end_with_the_sink_kept_open() {
     eprintln!("session: {said:?}; ended {ended:.0}");
     let ring = said.first().map(|s| s.0).expect("the session never said");
     let mine: Vec<_> = said.iter().filter(|s| s.0 == ring).collect();
-    // said from the first word on (a word before the core's first tick on the ring: unsaid)
+    // said from the ring's first word on: written before the renderer has the ring, never 0 until
+    // the core's next tick (read as an older core's)
     let from = mine.iter().position(|s| s.1).unwrap_or_else(|| panic!("never said: {mine:?}"));
-    assert!(from <= 1 && mine[..from].iter().all(|s| !s.2), "{mine:?}");
+    assert_eq!(from, 0, "the ring's first word unsaid: {mine:?}");
     assert!(mine[from..].iter().all(|s| s.1), "unsaid once said: {mine:?}");
     assert!(mine[from].2 && mine[from].3 < ended, "open while the session is: {mine:?}");
     let end = mine[from..].iter().find(|s| !s.2).unwrap_or_else(|| panic!("never said the session ended: {mine:?}"));

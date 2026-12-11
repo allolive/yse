@@ -2836,6 +2836,25 @@ mod tests {
         assert_eq!(said(), 0, "no page: not said");
     }
 
+    /// The page's words on a ring (`engine::say_page`), as the core writes them on a ring before
+    /// the renderer has it and every tick after: a session open and its clock standing, a session
+    /// open and running, none, and no page (neither said)
+    #[test]
+    fn a_ring_is_given_the_pages_words() {
+        use crate::shm::{SESSION_OPEN, SESSION_SAID};
+        let r = ro();
+        let words = || (r.h().stood.load(Ordering::Acquire), r.h().session.load(Ordering::Acquire));
+        let page = |open: bool, speed: f64| Some(crate::page::Sample { session_active: open, picture: crate::page::Picture { clock_speed: speed, ..Default::default() }, ..Default::default() });
+        crate::engine::say_page(&r, page(true, 0.0));
+        assert_eq!(words(), (1, SESSION_SAID | SESSION_OPEN));
+        crate::engine::say_page(&r, page(true, 1.0));
+        assert_eq!(words(), (0, SESSION_SAID | SESSION_OPEN));
+        crate::engine::say_page(&r, page(false, 0.0));
+        assert_eq!(words(), (0, SESSION_SAID));
+        crate::engine::say_page(&r, None);
+        assert_eq!(words(), (0, 0));
+    }
+
     /// A hold made in place of one a latch ended (`end_hold_for_latch`, `hold_since`) goes on
     /// with that hold's record of the renderer's mapping: a renderer that published two samples
     /// in the first and none since is ended 2 s after its last sample (HOLD_MAP_GAP_NS), not

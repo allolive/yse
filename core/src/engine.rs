@@ -2562,12 +2562,9 @@ impl Engine {
     /// the player's stream and closed the TV's input for it: about 60 cuts a minute in the TV's
     /// programme while the menus were used, the box 12-11)
     fn publish_stood(&self) {
-        let stood = self.last_page.is_some_and(|p| p.session_active && p.picture.clock_speed == 0.0);
-        let session = self.last_page.map(|p| p.session_active);
         for c in self.streams.values() {
             if let Some(ro) = c.rout.as_ref() {
-                ro.set_stood(stood);
-                ro.set_session(session);
+                say_page(ro, self.last_page);
             }
         }
     }
@@ -3513,3 +3510,11 @@ mod reland;
 mod vs;
 mod vscaps;
 pub(crate) mod vshold;
+
+/// What the player's page says on a render ring (`yse_render.stood`, `yse_render.session`):
+/// every tick (`publish_stood`), and on a ring as it is given its stream, so its first words
+/// are the page's, never 0 until the next tick (an unsaid session read as an older core's).
+pub(crate) fn say_page(ro: &crate::render::RenderOut, page: Option<crate::page::Sample>) {
+    ro.set_stood(page.is_some_and(|p| p.session_active && p.picture.clock_speed == 0.0));
+    ro.set_session(page.map(|p| p.session_active));
+}
