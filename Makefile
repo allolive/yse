@@ -56,7 +56,7 @@ $(CLIENT): test/yse_kodi_client.c include/yse_shm.h | $(O)
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS) -lm
 
 $(RSTUB): test/yse_render_stub.c include/yse_shm.h | $(O)
-	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS)
+	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS) -lm
 
 $(END): test/yse_end.c include/yse_shm.h | $(O)
 	$(CC) $(CPPFLAGS) $(ALL_CFLAGS) -o $@ $< $(ALSA_LIBS) -lm

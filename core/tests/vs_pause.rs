@@ -17,7 +17,9 @@ fn fakes() -> Vec<Fake> {
     vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }]
 }
 const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
-const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000"];
+/// (`--ramp`: the stand-in renderer resamples by the rate asked, as a renderer does: its frames
+/// read between two are read as places, `common::places`)
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--ramp"];
 
 /// what a told delay on the renderer route is exact to, in frames (render.rs)
 const RENDER_EXACT_FRAMES: f64 = 1.5;
@@ -197,9 +199,9 @@ fn a_long_hold_overflowing_with_silence_drops_only_the_silence() {
     assert!(core.contains("released (the clock restarted)"), "{core}");
     assert!(!stats.contains("dropped_frames: 0,"), "the silence past the ring was dropped: {stats}");
     // the silence takes its frames' places in the client's content count
-    // (the stand-in's index), so the one hole is exactly the silence written:
-    // no content lost
-    assert_eq!(content_holes(&played), (silence as u64, 0));
+    // (the stand-in's index), so the one hole is the silence written: no
+    // content lost
+    assert!(holes_are_the_silence(content_holes(&played), silence as u64), "{:?} for {silence}", content_holes(&played));
     assert!(silence < ((b - a) / 1e9 * 48000.0 + 9600.0) * 1.02, "the pointer ran ahead of the real-time rate");
     assert!(n > 10 && worst < RENDER_EXACT_FRAMES, "{n} {worst}");
 }
@@ -235,7 +237,7 @@ fn a_renderers_output_paused_longer_than_the_stall_bound_is_no_stall() {
         assert!(!stub_err.contains("DEFECT"), "{tag}: {stub_err}");
         assert!(!stub.contains("output underrun"), "{tag}: {stub}");
         assert!(core.contains("released (the clock restarted)"), "{core}");
-        assert_eq!(holes, (silence as u64, 0), "{tag}: only the silence written is a hole");
+        assert!(holes_are_the_silence(holes, silence as u64), "{tag}: only the silence written is a hole: {holes:?} for {silence}");
         // the order forced: the engine took nothing of the output between the two reads (an
         // xrun at the second says no room, -32)
         let avail = |l: &str| l.split("avail ").nth(1).and_then(|r| r.split_whitespace().next()).and_then(|v| v.parse::<i64>().ok()).unwrap();
@@ -355,7 +357,7 @@ fn an_unpause_with_the_timed_start_goes_on_from_the_renderers_held_output() {
     let clock = Clock::from_log(&text);
     let (heard, told) = pcm_heard(&played, &log, 0);
     let h = assess(&heard, &clock, &told, 48000.0);
-    let back: Vec<u64> = played.runs.windows(2).filter(|w| w[0].0 == w[1].0 && (w[1].1 as u64) < w[0].1 as u64 + w[0].3).map(|w| w[0].1 as u64 + w[0].3 - w[1].1 as u64).collect();
+    let back: Vec<u64> = played.back();
     let t_stop = clock.stops[0].0;
     let tail = heard.iter().filter(|x| x.0 < at - 5e6).map(|x| x.0).fold(f64::MIN, f64::max);
     let came = heard.iter().filter(|x| x.0 > t_stop + 50e6).map(|x| x.0).fold(f64::MAX, f64::min);
@@ -684,7 +686,7 @@ fn deepened_aimed(tag: &str, script: &str, client: &[&str], core_extra: &[&str],
         let clock = Clock::from_log(&text);
         let (t_stop, t_restart) = clock.stops[0];
         let timed = timed_log(&text);
-        let back: Vec<u64> = played.runs.windows(2).filter(|w| w[0].0 == w[1].0 && (w[1].1 as u64) < w[0].1 as u64 + w[0].3).map(|w| w[0].1 as u64 + w[0].3 - w[1].1 as u64).collect();
+        let back: Vec<u64> = played.back();
         let (lost, dup) = content_holes(&played);
         let (heard, told) = pcm_heard(&played, &log, 0);
         let h = assess(&heard, &clock, &told, 48000.0);

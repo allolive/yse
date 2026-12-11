@@ -4,10 +4,11 @@
 //! changes, at the frame the ring's record marks, and the delay the player is told never
 //! moves; the next seek lands the new H once.
 //!
-//! The stand-in renderer plays the ring unchanged, so the player's content tags are in what
-//! the fakes played. The fade before the cut scales the 10 ms of content before it: those
-//! frames are heard, their tags not readable, so they read as a hole of the fade's length
-//! (480 frames at 48 kHz) in the content indices.
+//! The stand-in renderer plays the ring at the rate asked, read between its frames as a
+//! renderer resamples: the player's ramp (`--ramp`) says where each frame played was read. The
+//! fade before the cut scales the 10 ms of content before it: those frames are heard, their
+//! ramp not readable, so they read as a hole of the fade's length (480 frames at 48 kHz) in
+//! the content's places.
 mod common;
 use common::*;
 
@@ -15,7 +16,7 @@ fn fakes() -> Vec<Fake> {
     vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }]
 }
 const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
-const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000"];
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--ramp"];
 /// render.rs: what a told delay on the renderer route is exact to, in frames
 const RENDER_EXACT_FRAMES: f64 = 1.5;
 /// the fade before a cut at 48 kHz (engine/reland.rs FADE_NS)
@@ -29,27 +30,37 @@ fn wait_for(rig: &Rig, file: &str, what: &str, secs: u64) {
     }
 }
 
-/// Where each content index of a segment played, against its index: g(idx) - idx, which is
-/// constant while nothing is inserted or dropped. The faded frames' tags are scaled, and a
-/// few of them still read as a tag (a value and its complement scaled alike), with a wrong
-/// index: so the offset is read at indices of the stream every `step`, not run by run.
-/// (index, g - idx) at each index that played once
-fn offsets(p: &Played, seg: u32, from: u32, to: u32, step: u32) -> Vec<(u32, i64)> {
-    (from..to).step_by(step as usize).filter_map(|i| p.global_of(seg, i).map(|g| (i, g as i64 - i as i64))).collect()
+/// Where each content index of a segment played, against its index: g(idx) - idx (a global
+/// frame and its fraction: [`Played::global_of_content`]), which moves by no more than the
+/// renderer's rate (`resample::MOST` at its most) while nothing is inserted or dropped; read at
+/// indices of the stream every `step`. (index, g - idx) at each index read
+fn offsets(p: &Played, seg: u32, from: u32, to: u32, step: u32) -> Vec<(u32, f64)> {
+    (from..to).step_by(step as usize).filter_map(|i| p.global_of_content(seg, i).map(|g| (i, g - i as f64))).collect()
 }
 
 /// The content's shift between index `before` and `after` (frames of time less the indices
-/// skipped), and every other index's offset the same as its side's: one cut, nowhere else
-fn the_cut(p: &Played, seg: u32, before: u32, after: u32) -> i64 {
-    let gb = p.global_of(seg, before).expect("the frame before the fade played") as i64 - before as i64;
-    let ga = p.global_of(seg, after).expect("the first frame after the cut played") as i64 - after as i64;
-    let lo = offsets(p, seg, 9600, before, 480);
-    let hi = offsets(p, seg, after, after + 2 * 48000, 480);
-    assert!(lo.len() > 50 && hi.len() > 50, "{} {}", lo.len(), hi.len());
-    let bad_lo: Vec<_> = lo.iter().filter(|o| o.1 != gb).collect();
-    let bad_hi: Vec<_> = hi.iter().filter(|o| o.1 != ga).collect();
+/// skipped), and every other index's offset on from the one before it, to the rate: one cut,
+/// nowhere else. (Read at the last index read up to `before` and the first from `after`: the
+/// frame read across the cut's edge, part silence, names no place, and the offset moves by the
+/// rate alone over the step between)
+fn the_cut(p: &Played, seg: u32, before: u32, after: u32) -> f64 {
+    const STEP: u32 = 48;
+    let most = STEP as f64 * yse_core::resample::MOST + 2.0 * RAMP_READ_OFF;
+    let lo = offsets(p, seg, 9600, before + 1, STEP);
+    let hi = offsets(p, seg, after, after + 2 * 48000, STEP);
+    assert!(lo.len() > 500 && hi.len() > 500, "{} {}", lo.len(), hi.len());
+    let gb = lo.last().filter(|o| before - o.0 <= STEP).expect("the frame before the fade played").1;
+    let ga = hi.first().filter(|o| o.0 - after <= STEP).expect("the first frame after the cut played").1;
+    let steps = |v: &[(u32, f64)]| v.windows(2).filter(|w| (w[1].1 - w[0].1).abs() > (w[1].0 - w[0].0) as f64 / STEP as f64 * most).map(|w| (w[1].0, w[1].1 - w[0].1)).collect::<Vec<_>>();
+    let (bad_lo, bad_hi) = (steps(&lo), steps(&hi));
     assert!(bad_lo.is_empty() && bad_hi.is_empty(), "another step: before {bad_lo:?} after {bad_hi:?}");
     ga - gb
+}
+
+/// When the content from index `first` on was first heard: the first index read from it (the
+/// frame read across the cut's edge names no place)
+fn heard_from(p: &Played, seg: u32, first: u32) -> f64 {
+    (first..first + 48).find_map(|i| p.time_of_content(seg, i, f64::MIN)).expect("the first frame after the cut played")
 }
 
 /// Each sample's told delay against when its frame was heard, H being `h_after` for a frame
@@ -58,8 +69,7 @@ fn the_cut(p: &Played, seg: u32, before: u32, after: u32) -> i64 {
 fn errors_across(p: &Played, log: &ClientLog, seg: u32, t_cut: f64, h_before: f64, h_after: f64, keep: impl Fn(u64) -> bool) -> (usize, f64, usize, f64) {
     let (mut nb, mut wb, mut na, mut wa) = (0, 0.0f64, 0, 0.0f64);
     for s in log.samples.iter().filter(|s| s.seg == seg && keep(s.t1)) {
-        let Some(g) = p.global_of_after(seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
-        let Some(t) = p.time_of(g) else { continue };
+        let Some(t) = p.time_of_content(seg, (s.written & 0xff_ffff) as u32, s.t1 as f64) else { continue };
         if (s.t2 - s.t1) as f64 * 48000.0 / 1e9 > 1.0 {
             continue;
         }
@@ -147,13 +157,12 @@ fn check(tag: &str, r: &Run, dh: i64) {
     assert_eq!(after as i64 - before as i64, 1 + FADE as i64 + (-dh).max(0), "the cut at the marked frame");
     // what played: one cut, the content's time moved by exactly dH there
     let shift = the_cut(&r.played, 0, before, after);
-    eprintln!("{tag}: the content's shift at the cut in what played {shift} frames; silence fill inside {}", r.played.inner_underrun);
-    assert_eq!(shift, dh, "the content moved by dH, exactly");
+    eprintln!("{tag}: the content's shift at the cut in what played {shift:.3} frames; silence fill inside {}", r.played.inner_underrun);
+    assert!((shift - dh as f64).abs() < 0.5, "the content moved by dH, exactly: {shift}");
     let first = after;
     assert_eq!(r.played.inner_underrun, 0, "no run dry inside the stream");
     // the told delay against when each frame was heard: exact before, exact with dH after
-    let g = r.played.global_of(0, first).unwrap();
-    let t_cut = r.played.time_of(g).unwrap();
+    let t_cut = heard_from(&r.played, 0, first);
     let t0 = r.log.samples.first().map_or(0, |s| s.t1);
     let (nb, wb, na, wa) = errors_across(&r.played, &r.log, 0, t_cut, 0.0, dh as f64, |t| t > t0 + 30_000_000);
     eprintln!("{tag}: told against heard: before the cut {nb} samples, worst {wb:.2} frames; after (H moved by {dh}) {na} samples, worst {wa:.2}");
@@ -214,8 +223,9 @@ fn the_seek_after_a_re_land_lands_the_new_h_once() {
     // before the seek: 0 before the cut, 960 after it; after the seek: 960
     let stub_log = rig.read("r.stub");
     let (_, (before, first)) = record(&stub_log);
-    assert_eq!(the_cut(&played, 0, before, first), 960);
-    let t_cut = played.time_of(played.global_of(0, first).unwrap()).unwrap();
+    let shift = the_cut(&played, 0, before, first);
+    assert!((shift - 960.0).abs() < 0.5, "{shift}");
+    let t_cut = heard_from(&played, 0, first);
     let (nb, wb, na, wa) = errors_across(&played, &log, 0, t_cut, 0.0, 960.0, |t| t > t0 + 30_000_000 && t < t_flush);
     let segs: Vec<u32> = log.samples.iter().map(|s| s.seg).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
     let seg = *segs.last().unwrap();

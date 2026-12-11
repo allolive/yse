@@ -15,7 +15,10 @@ fn fakes() -> Vec<Fake> {
     vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }]
 }
 const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
-const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000"];
+/// (`--ramp`: the HDMI copy follows the told timeline by its speed and the stand-in renderer
+/// resamples by the rate asked, as a renderer does: frames read between two are read as places,
+/// `common::places`)
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--ramp"];
 /// what a told delay on the renderer route is exact to (render.rs RENDER_EXACT_FRAMES), and the
 /// HDMI's placement to the nearest frame (half a frame more)
 const RENDER_EXACT_FRAMES: f64 = 1.5;
@@ -404,7 +407,7 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
             }
         })
     };
-    let (out, log) = rig.client("c", &[PCM, &["--ramp", "--seconds", "17", "--page", &page, "--script", "1.5:flush"]].concat());
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "17", "--page", &page, "--script", "1.5:flush"]].concat());
     watch.join().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
@@ -515,7 +518,7 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     let mut stub = rig.stub_spawn("r", &[&["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"], extra].concat());
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     // (the ramp: a host stall's catch-up, read between frames, is still read where it played)
-    let (out, log) = rig.client("c", &[PCM, &["--ramp", "--seconds", "12", "--page", &page, "--script", "1.5:flush,3.5:stop:500"]].concat());
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "12", "--page", &page, "--script", "1.5:flush,3.5:stop:500"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
@@ -750,7 +753,7 @@ fn with_no_trim_the_copy_follows_a_drifting_clock_by_its_speed() {
     let Some(mut rig) = Rig::new("beside_drift", &fakes, &core).rt() else { return };
     let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    let (out, log) = rig.client("c", &[PCM, &["--ramp", "--seconds", "45"]].concat());
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "45"]].concat());
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
     let _ = stub.wait();
@@ -822,7 +825,7 @@ fn iec_told_errors(inst: &Instance, log: &ClientLog, from: u64, told_rate: f64) 
 /// (--no-trim; the rig has none either): the HDMI leads, as it does with Virtual Sound off on such
 /// a box. Its bursts play whole and in order, placed once; the player is told from its clock (the
 /// told delay tracks the HDMI, the picture following it, Kodi dropping or repeating video frames);
-/// the renderer is asked to follow that clock (the stand-in plays the rate asked, --follow-rate)
+/// the renderer is asked to follow that clock (the stand-in plays the rate asked)
 /// and is heard within the deadband of told plus its own delay (its offset 5 ms early). Nothing is
 /// put in or left out of the HDMI
 #[test]
@@ -843,7 +846,7 @@ fn iec_leads(tag: &str, with_page: bool) {
     let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
     let core: Vec<&str> = [CORE, &["--no-trim"]].concat();
     let Some(mut rig) = Rig::new(tag, &fakes, &core).rt() else { return };
-    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--follow-rate", "--beside", "--trace-rate"]);
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--trace-rate"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let page = rig.page.display().to_string();
     let mut args = vec!["--device", "yse_hdmi", "--mode", "ac3", "--seconds", "30"];

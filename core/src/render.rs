@@ -1445,8 +1445,9 @@ impl RenderOut {
     /// Frames sooner the last of `queued` frames is heard for the repay under way: what plays
     /// faster of them, up to what is left owed (0 when nothing is)
     pub fn repay_ahead(&self, queued: f64) -> f64 {
-        // (at the rate the renderer says it applies for it: none for one that does not
-        // follow the rate asked, whose content stays where it is and is told so)
+        // (at the rate the renderer says it applies for it: none until it takes the ask, a
+        // publish later; none ever for one outside the contract that plays no rate, its
+        // content where it was and told so)
         if self.owed <= 0.0 || queued <= 0.0 || self.repay_rate <= 0.0 {
             return 0.0;
         }

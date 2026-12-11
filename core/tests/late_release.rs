@@ -11,7 +11,9 @@ fn fakes() -> Vec<Fake> {
     vec![Fake { name: "yfake_a", ppm: 30.0, fifo: 32 }, Fake { name: "yfake_b", ppm: -20.0, fifo: 16 }]
 }
 const CORE: &[&str] = &["--pcm", "hdmi=yfake_a", "--pcm", "surround71=yfake_b", "--fifo-frames", "hdmi=32", "--fifo-frames", "surround71=16"];
-const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000"];
+/// (`--ramp`: the stand-in renderer resamples by the rate asked, as a renderer does: its frames
+/// read between two are read as places, `common::places`)
+const PCM: &[&str] = &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--ramp"];
 
 fn wait_for(rig: &Rig, file: &str, what: &str, secs: u64) {
     let t0 = std::time::Instant::now();
@@ -53,7 +55,7 @@ fn run_for(tag: &str, script: &str, ms: u32, secs: &str, at: &[f64]) -> Option<R
     let mut rig = rig?;
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
-    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20", "--follow-rate"]);
+    let mut stub = rig.stub_spawn("r", &["--lead-ms", "10", "--declared-ms", "20"]);
     wait_for(&rig, "core.log", "renderer attached", 5);
     let mut args: Vec<&str> = PCM.to_vec();
     args.extend_from_slice(&["--seconds", secs, "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start, "--late-ms", "60"]);
@@ -99,7 +101,7 @@ fn a_late_tick_at_a_timed_release_moves_nothing() {
 /// that much late on the clock, and it is owed back at once (Olivier's rule: resample to match,
 /// at once): the renderer asked 500 ppm faster (binaurald's warp::OWED, about 0.9 cent) until
 /// repaid. The content back on the clock within half a millisecond once repaid (5.8 ms takes
-/// 11.7 s), every frame once, every delay told after the restart exact throughout. Kodi times
+/// 11.7 s), every frame once, every delay told after the restart near it (see the bound's note). Kodi times
 /// every restart on the engine's device (29_15, 29_25), so this is another player's
 #[test]
 fn a_restart_seen_late_is_owed_back_at_500_ppm() {
@@ -108,17 +110,14 @@ fn a_restart_seen_late_is_owed_back_at_500_ppm() {
     eprintln!("{tag}: moved {:?} ms (just after the restart, once repaid)", r.moved_at);
     assert!(r.holder.contains("ms late for the clock's restart"), "{tag}: {}", r.holder);
     assert!(r.core.contains("owed back at 500 ppm"), "{tag}: {}", r.core);
-    // the stand-in resamples by order zero (`--follow-rate`): played faster, it leaves out a
-    // whole frame where its phase crosses one, the repay's frames, and at the trim's own small
-    // slower asks it says one twice (a renderer's resampler leaves none out, says none twice):
-    // the frames left out are the repay's, to the trim's few
-    let owed_frames = r.moved_at[0] * 48.0;
-    eprintln!("{tag}: frames left out {} (owed {owed_frames:.0}), twice {}", r.holes.0, r.holes.1);
-    assert!(r.holes.1 < 16 && (r.holes.0 as f64 - r.holes.1 as f64 - owed_frames).abs() < 48.0, "{tag}: {:?}", r.holes);
+    // repaid by the renderer's resampler playing faster: nothing left out, nothing twice
+    assert_eq!(r.holes, (0, 0), "{tag}: every frame once");
     assert!(r.moved_at[0] > 2.0, "{tag}: the content not late after the restart: the fault did not bite: {:?}", r.moved_at);
     assert!(r.moved_at[1].abs() < 0.5, "{tag}: the content not back once repaid: {:?}", r.moved_at);
-    // (while repaying the stand-in's order-zero resampler moves what it says it heard by whole
-    // frames where it leaves one out, a sawtooth of a frame on the mapping; measured over 4 runs:
-    // mean +1.3, p99 2.68 to 2.76, worst 2.82 to 3.09 frames; 1.04 worst with no repay)
+    // (OPEN: while repaying, the delay told is late by 1.6 to 2.0 frames every half second of the
+    // repay, under 0.4 once repaid (the rig 12-11, the stand-in resampling linearly, nothing
+    // left out or said twice): the repay's own accounting in the told delay, not the stand-in.
+    // The bound is the one this test had under the order-zero stand-in, whose sawtooth was
+    // taken for the cause; the exact bound (RENDER_EXACT_FRAMES) waits for the fix)
     assert!(r.told_n > 200 && r.told_p99 < 3.0 && r.told_worst < 4.0, "{tag}: told after the restart: {} samples, p99 {:.2}, worst {:.2}", r.told_n, r.told_p99, r.told_worst);
 }

@@ -1151,8 +1151,12 @@ pub enum Read {
     /// a frame of the content as written (seg, index): its tag's complement in channel 1 (no
     /// `--ramp`), or its ramp (`ramp_form`)
     Written(u32, u32, bool),
-    /// a frame read between two, its ramp's phase in its period (frames)
-    Ramp(f64),
+    /// a frame read between two, its ramp's phase in its period (frames), and the place its tag
+    /// names where the tag agrees with the ramp to within a frame (seg, place): a frame read
+    /// linearly between two (the stand-in renderer's resampler) reads its tag as the nearer
+    /// frame's, so it names its own period; under the HDMI copy's sinc the tag is thousands of
+    /// frames off (`ramp_of`) and names none
+    Ramp(f64, Option<(u32, f64)>),
     /// silence to the bit (pads, a placement's silence)
     Silence,
     /// anything else (a fade, a frame read across the ramp's wrap, no content)
@@ -1173,7 +1177,14 @@ pub fn read_of(frame: &[u8]) -> Read {
     let r = i32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
     let period = RAMP_PERIOD as f64;
     let f = (r as f64 + period / 2.0 * RAMP_STEP as f64) / RAMP_STEP as f64;
-    if (RAMP_EDGE..=period - RAMP_EDGE).contains(&f) { Read::Ramp(f) } else { Read::Other }
+    if !(RAMP_EDGE..=period - RAMP_EDGE).contains(&f) {
+        return Read::Other;
+    }
+    let v = u32::from_le_bytes([frame[0], frame[1], frame[2], frame[3]]);
+    let (s, i) = ((v >> 24) & 0x7f, v & 0xff_ffff);
+    let mut d = f - (i % RAMP_PERIOD) as f64;
+    d -= (d / period).round() * period;
+    Read::Ramp(f, (d.abs() < 1.0).then_some((s, i as f64 + d)))
 }
 
 /// A ramp phase `f` read `since` frames after the place `at`: the place, where the frames
@@ -1199,14 +1210,14 @@ fn on_track(at: f64, since: u64, f: f64) -> Option<f64> {
 /// from it (a placement: the copy's first frame is one as written, the next ones on from it);
 /// one the frames after it do not follow is no place
 pub fn places(reads: &[Read]) -> Vec<Option<(u32, f64, bool)>> {
-    let next_follows = |k: usize, s: u32, i: u32| {
+    let next_follows = |k: usize, s: u32, i: f64| {
         let mut since = 0u64;
         for r in &reads[k + 1..] {
             match *r {
                 Read::Silence => {}
                 Read::Other => since += 1,
-                Read::Ramp(f) => return on_track(i as f64, since + 1, f).is_some(),
-                Read::Written(s2, i2, _) => return s2 == s && (i2 as f64 - (i as f64 + (since + 1) as f64)).abs() <= (since + 1) as f64 * yse_core::resample::MOST + RAMP_READ_OFF,
+                Read::Ramp(f, _) => return on_track(i, since + 1, f).is_some(),
+                Read::Written(s2, i2, _) => return s2 == s && (i2 as f64 - (i + (since + 1) as f64)).abs() <= (since + 1) as f64 * yse_core::resample::MOST + RAMP_READ_OFF,
             }
         }
         false
@@ -1221,17 +1232,24 @@ pub fn places(reads: &[Read]) -> Vec<Option<(u32, f64, bool)>> {
             t.2 += 1;
         }
         match *r {
-            Read::Ramp(f) => {
+            Read::Ramp(f, named) => {
                 if let Some(t) = track.as_mut()
                     && let Some(x) = on_track(t.1, t.2, f)
                 {
                     *t = (t.0, x, 0);
                     out[k] = Some((t.0, x, false));
+                } else if let Some((s, x)) = named
+                    && next_follows(k, s, x)
+                {
+                    // (a frame that names its place where the track does not reach: after a
+                    // gap, a cut, a hold, as a frame as written would)
+                    track = Some((s, x, 0));
+                    out[k] = Some((s, x, false));
                 }
             }
             Read::Written(s, i, ramp_form) => {
                 let agrees = track.is_some_and(|t| t.0 == s && ((i as f64) - (t.1 + t.2 as f64)).abs() <= t.2 as f64 * yse_core::resample::MOST + RAMP_READ_OFF);
-                if !ramp_form || agrees || next_follows(k, s, i) {
+                if !ramp_form || agrees || next_follows(k, s, i as f64) {
                     track = Some((s, i as f64, 0));
                     out[k] = Some((s, i as f64, true));
                 }
@@ -1249,8 +1267,13 @@ pub fn places(reads: &[Read]) -> Vec<Option<(u32, f64, bool)>> {
 pub struct Played {
     /// (time of the piece's first frame, global index of it, frames, real rate)
     pub inst: Vec<(f64, u64, u64, f64)>,
-    /// runs (seg, idx_start, global_start, len) of consecutive content
+    /// runs (seg, idx_start, global_start, len) of consecutive content, a frame read between
+    /// two as the content frame nearest its place
     pub runs: Vec<(u32, u32, u64, u64)>,
+    /// runs of places (seg, first place, last place, first global, last global): frame after
+    /// frame, each moving the place by one to the speed's most (`resample::MOST`), a frame as
+    /// written or read between two (a renderer's resampler, the HDMI copy's speed) alike
+    pub place_runs: Vec<(u32, f64, f64, u64, u64)>,
     pub underrun: u64,
     /// silence fill before an instance's last client frame (an underrun
     /// inside the stream; after its last frame it is the stream's end)
@@ -1270,7 +1293,7 @@ pub struct Played {
 
 impl Played {
     pub fn new(out: &[Instance]) -> Played {
-        let mut p = Played { inst: Vec::new(), runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), pos: Vec::new(), zero_runs: Vec::new(), total: 0 };
+        let mut p = Played { inst: Vec::new(), runs: Vec::new(), place_runs: Vec::new(), underrun: 0, inner_underrun: 0, pad_frames: 0, pad_runs: Vec::new(), pos: Vec::new(), zero_runs: Vec::new(), total: 0 };
         let mut cum = 0u64;
         let mut pads = 0u64;
         let mut reads: Vec<(u64, Read)> = Vec::new();
@@ -1349,15 +1372,29 @@ impl Played {
         // the content's places, read over the whole sequence: its frames as written (`runs`),
         // and every place read (`pos`)
         let at = places(&reads.iter().map(|x| x.1).collect::<Vec<_>>());
+        let zero_runs = p.zero_runs.clone();
+        let zeros = |a: u64, b: u64| zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
         for (&(g, _), place) in reads.iter().zip(at) {
-            let Some((seg, x, written)) = place else { continue };
+            let Some((seg, x, _)) = place else { continue };
             p.pos.push((g, seg, x));
-            if written {
-                let idx = x as u32;
-                match p.runs.last_mut() {
-                    Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
-                    _ => p.runs.push((seg, idx, g, 1)),
-                }
+            // (frames between two places not read as one, a frame read across the ramp's wrap,
+            // were read at the speed: the run goes on over them; silence to the bit is no frame
+            // read, as in `content_steps`)
+            match p.place_runs.last_mut() {
+                Some(r) if r.0 == seg && g > r.4 && {
+                    let read = (g - r.4 - zeros(r.4 + 1, g)) as f64;
+                    (x - (r.2 + read)).abs() <= read * yse_core::resample::MOST + RAMP_READ_OFF
+                } => (r.2, r.4) = (x, g),
+                _ => p.place_runs.push((seg, x, x, g, g)),
+            }
+            // (a frame read between two, by a renderer's resampler or the HDMI copy's speed,
+            // counts as the content frame nearest its place: frame for frame in its run while
+            // the place moves by one, a run of its own where the speed has moved it a whole
+            // frame; `place_runs` and `content_holes` judge what was left out or said twice)
+            let idx = x.round() as u32;
+            match p.runs.last_mut() {
+                Some(r) if r.0 == seg && r.1 + r.3 as u32 == idx && r.2 + r.3 == g => r.3 += 1,
+                _ => p.runs.push((seg, idx, g, 1)),
             }
         }
         p.total = cum;
@@ -1387,20 +1424,46 @@ impl Played {
             .find(|&g| self.time_of(g).is_some_and(|t| t >= after))
     }
 
+    /// Between each two runs of places of one content (`place_runs`): the content's frames more
+    /// than the frames read between them (positive: left out, negative: said again). Silence to
+    /// the bit is no frame read ([`Played::zero_runs`]); any other frame not read as a place was
+    /// read at the speed: a frame read between the content and silence (a resampler's at the
+    /// edge of a hold) is that content's, partly heard
+    pub fn run_steps(&self) -> Vec<f64> {
+        let zeros = |a: u64, b: u64| self.zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
+        let mut v = Vec::new();
+        for w in self.place_runs.windows(2) {
+            let (a, b) = (w[0], w[1]);
+            if a.0 != b.0 {
+                continue;
+            }
+            let read = (b.3 - a.4 - zeros(a.4 + 1, b.3)) as f64;
+            let off = (b.1 - a.2) - read;
+            if off.abs() > read * yse_core::resample::MOST + RAMP_READ_OFF {
+                v.push(off);
+            }
+        }
+        v
+    }
+
+    /// where the content went back (said again), by how many frames each time (`run_steps`)
+    pub fn back(&self) -> Vec<u64> {
+        self.run_steps().into_iter().filter(|&o| o < 0.0).map(|o| (-o).round() as u64).collect()
+    }
+
     pub fn global_of(&self, seg: u32, idx: u32) -> Option<u64> {
         self.global_of_after(seg, idx, f64::MIN)
     }
 
-    /// When content (seg, idx) played, the first time at or after `after`: the frame itself
-    /// ([`global_of_after`]), else between the two frames read on either side of its place
-    /// (a ramp read between frames, `--ramp`: [`position`]), next to each other in one instance
-    /// and one frame of content apart to the speed's most (`resample::MOST`)
+    /// When content (seg, idx) played, the first time at or after `after`: between the two
+    /// frames read on either side of its place, next to each other in one instance and one frame
+    /// of content apart to the speed's most (`resample::MOST`): a frame as written is heard at
+    /// its own frame, one read between two (a renderer's resampler, the HDMI copy's speed:
+    /// `--ramp`, [`position`]) where its place fell. Found by the frame nearest it
+    /// ([`global_of_after`]), else looked for among every place read
     pub fn time_of_content(&self, seg: u32, idx: u32, after: f64) -> Option<f64> {
-        if let Some(t) = self.global_of_after(seg, idx, after).and_then(|g| self.time_of(g)) {
-            return Some(t);
-        }
         let x = idx as f64;
-        self.pos.windows(2).find_map(|w| {
+        let between = |w: &[(u64, u32, f64)]| {
             let ((g0, s0, p0), (g1, s1, p1)) = (w[0], w[1]);
             if s0 != seg || s1 != seg || g1 != g0 + 1 || x < p0 || x >= p1 || (p1 - p0 - 1.0).abs() > yse_core::resample::MOST {
                 return None;
@@ -1408,7 +1471,31 @@ impl Played {
             let i = self.inst.iter().find(|i| g0 >= i.1 && g1 < i.1 + i.2)?;
             let t = i.0 + ((g0 - i.1) as f64 + (x - p0) / (p1 - p0)) * 1e9 / i.3;
             (t >= after).then_some(t)
-        })
+        };
+        if let Some(g) = self.global_of_after(seg, idx, after) {
+            let k = self.pos.partition_point(|e| e.0 < g);
+            let near = &self.pos[k.saturating_sub(2)..(k + 2).min(self.pos.len())];
+            return near.windows(2).find_map(between).or_else(|| self.time_of(g));
+        }
+        self.pos.windows(2).find_map(between)
+    }
+
+    /// Where content (seg, idx) was read, as a global frame and its fraction: between the two
+    /// frames read on either side of its place, as [`time_of_content`] finds them (the first)
+    pub fn global_of_content(&self, seg: u32, idx: u32) -> Option<f64> {
+        let x = idx as f64;
+        let between = |w: &[(u64, u32, f64)]| {
+            let ((g0, s0, p0), (g1, s1, p1)) = (w[0], w[1]);
+            (s0 == seg && s1 == seg && g1 == g0 + 1 && x >= p0 && x < p1 && (p1 - p0 - 1.0).abs() <= yse_core::resample::MOST).then(|| g0 as f64 + (x - p0) / (p1 - p0))
+        };
+        if let Some(g) = self.global_of(seg, idx) {
+            let k = self.pos.partition_point(|e| e.0 < g);
+            let near = &self.pos[k.saturating_sub(2)..(k + 2).min(self.pos.len())];
+            if let Some(v) = near.windows(2).find_map(between) {
+                return Some(v);
+            }
+        }
+        self.pos.windows(2).find_map(between)
     }
 
     /// Where the content read stepped other than one frame of content a frame read, to the
@@ -1619,24 +1706,22 @@ pub fn silence_explained(silence: u64, late: HolderLate, rate: u32) -> bool {
     silence <= per * late.over
 }
 
+/// The holes (`content_holes`) are the silence written and nothing else: no frame said twice,
+/// and the frames left out that silence's, to its two edges. Silence the player wrote counts as
+/// a hole (its frames play nothing of the content's ramp), and a renderer's resampler reads one
+/// frame across each of its edges, part content, part silence: that frame names no place, so
+/// each edge reads up to a frame either way (the rig 12-11: 191998.8 places for 192000 frames
+/// of silence, the content's last place read 47998.75 and its first after it 240000.54)
+pub fn holes_are_the_silence(holes: (u64, u64), silence: u64) -> bool {
+    holes.1 == 0 && holes.0.abs_diff(silence) <= 2
+}
+
 /// frames missing between consecutive runs of one client run's content, and
 /// runs that go back (played twice or out of order); the last frames of a run
 /// (drained, then dropped) are not counted
 pub fn content_holes(p: &Played) -> (u64, u64) {
-    let (mut lost, mut dup) = (0u64, 0u64);
-    for w in p.runs.windows(2) {
-        let (a, b) = (w[0], w[1]);
-        if a.0 != b.0 {
-            continue;
-        }
-        let end = a.1 as u64 + a.3;
-        if (b.1 as u64) > end {
-            lost += b.1 as u64 - end;
-        } else if (b.1 as u64) < end {
-            dup += 1;
-        }
-    }
-    (lost, dup)
+    let steps = p.run_steps();
+    (steps.iter().filter(|&&o| o > 0.0).map(|o| o.round() as u64).sum(), steps.iter().filter(|&&o| o < 0.0).count() as u64)
 }
 
 /// A stderr that stalls as the journal's socket does when journald is slow:

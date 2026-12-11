@@ -12,7 +12,7 @@
  *                   [--codecs MASK] [--offset-ms N] [--bye-after-ms N]
  *                   [--die-after-ms N] [--freeze-after-ms N] [--log FILE]
  *                   [--linger-ms N] [--quit-after-ms N]
- *                   [--no-pause] [--follow-rate] [--paced T --block B]
+ *                   [--no-pause] [--no-follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
  *                   [--pointer-at-pause] [--keeps] [--resume-late-ms N]
  *                   [--close-before-bye-ms N] [--bye-file FILE]
@@ -27,12 +27,13 @@
  * its output held of before the cut still plays here, its timing unchanged:
  * the renderer plays silence in its place, at the same depth.)
  *
- * --follow-rate: the rate the core asks (rate_ask_ppb) is played: what is
- * read goes out at 1 + rate, a content frame left out or said twice where
- * the phase crosses a whole frame (a resampler of order zero: the content
- * tags stay whole, so the rig still knows when each frame was heard), and
- * the rate applied is said back (rate_applied_ppb). Without it the stub
- * plays the content unchanged and says it applies none.
+ * The rate the core asks (rate_ask_ppb) is played, as yse_shm.h requires of
+ * a renderer: what is read goes out at 1 + rate, a content frame left out or
+ * said twice where the phase crosses a whole frame (a resampler of order
+ * zero: the content tags stay whole, so the rig still knows when each frame
+ * was heard), and the rate applied is said back (rate_applied_ppb).
+ * --no-follow-rate: a fault, a renderer outside the contract: the content
+ * played unchanged, the rate applied said to be none.
  *
  * The pause hold (YSE_RMSG_PAUSE, RESUME): as the renderer, it freezes on a
  * PAUSE (reads nothing, writes nothing, publishes no mapping) and pauses its
@@ -80,6 +81,7 @@
 #define _GNU_SOURCE
 #include <alsa/asoundlib.h>
 #include <errno.h>
+#include <math.h>
 #include <poll.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -204,8 +206,13 @@ struct ring {
 	uint64_t r;
 	int fb;
 	int paused;
-	/* --follow-rate: the content's phase against the output's frames, and the rate applied */
+	/* the rate followed: where the next output frame reads (`acc` frames past content frame r,
+	 * or past the frame held before it), the frame the resampler holds (`held`: the one read
+	 * before r, consumed from the ring and kept to read the next output frame between it and r),
+	 * and the rate applied */
 	double acc;
+	int held;
+	uint8_t hist[64];
 	int64_t applied_ppb;
 	uint64_t starves;
 	/* --deepen: asked in this hold, granted (frames), the queue read ahead of the output */
@@ -257,7 +264,7 @@ static int out_s32, out_float;
  * its configuration node ("yse_render"), never the plugin */
 static int out_engine;
 static uint8_t outbuf[1 << 20];
-static int follow_rate;
+static int follow_rate = 1;
 /* --trace-rate: each rate asked it takes, logged ("rate ask PPB at T"), as it takes it */
 static int trace_rate;
 static long deepen_frames;
@@ -289,39 +296,152 @@ static void ask_deepen(int sock, struct ring *g)
 	send(sock, &d, sizeof(d), MSG_NOSIGNAL);
 	LOG("deepen asked %ld at %llu", deepen_frames, (unsigned long long)now_raw());
 }
-/* the rate's output: frames, and the content each one consumed up to (cumulative) */
+/* the rate's output: frames, the content each one consumed up to (cumulative),
+ * and the phase after it */
 #define RS_MAX 4096
 static uint8_t rsbuf[RS_MAX * 64];
 static uint32_t rs_used[RS_MAX + 1];
+static double rs_phase[RS_MAX + 1];
 
-/* n content frames at src (contiguous) through the rate: the output frames
- * made (at most RS_MAX), rs_used[j] the content consumed by the first j */
+/* sample s of the frame at p, as a number */
+static double rs_get(const uint8_t *p, int fmt, unsigned s)
+{
+	if (fmt == SND_PCM_FORMAT_S16_LE) {
+		int16_t v;
+		memcpy(&v, p + 2 * s, 2);
+		return v;
+	}
+	if (fmt == SND_PCM_FORMAT_FLOAT_LE) {
+		float v;
+		memcpy(&v, p + 4 * s, 4);
+		return v;
+	}
+	int32_t v;
+	memcpy(&v, p + 4 * s, 4);
+	return v;
+}
+
+static void rs_put(uint8_t *dst, int fmt, unsigned s, double x)
+{
+	if (fmt == SND_PCM_FORMAT_S16_LE) {
+		int16_t v = (int16_t)llround(x);
+		memcpy(dst + 2 * s, &v, 2);
+	} else if (fmt == SND_PCM_FORMAT_FLOAT_LE) {
+		float v = (float)x;
+		memcpy(dst + 4 * s, &v, 4);
+	} else {
+		int32_t v = (int32_t)llround(x);
+		memcpy(dst + 4 * s, &v, 4);
+	}
+}
+
+/* frame k of what the resampler reads: the frame it holds, if it holds one, then the n at src */
+static const uint8_t *rs_frame(const struct ring *g, const uint8_t *src, uint64_t k)
+{
+	if (g->held)
+		return k == 0 ? g->hist : src + (k - 1) * (uint64_t)g->fb;
+	return src + k * (uint64_t)g->fb;
+}
+
+/* where the next output frame reads, at x (frames from the first read: the held frame, else
+ * src's first): the content consumed from src to it, all of it up to the frame x reads from,
+ * which is kept (held) to read between it and the next; and x from that frame */
+static void rs_consumed(const struct ring *g, uint64_t n, double x, uint32_t *used, double *phase)
+{
+	int64_t u = (int64_t)floor(x) + 1 - g->held;
+	if (u < 0)
+		u = 0;
+	if (u > (int64_t)n)
+		u = (int64_t)n;
+	*used = (uint32_t)u;
+	*phase = x - (double)(g->held + u - 1);
+}
+
+/* n content frames at src (contiguous) through the rate: the output frames made (at most
+ * RS_MAX), rs_used[j] the content consumed from src by the first j and rs_phase[j] where the
+ * next output frame reads after them (`rs_consumed`). As a renderer's resampler (binaurald's
+ * sinc): fractional, where it reads carried from one call to the next and the frame before
+ * that point held (`acc`, `held`), no frame said twice or left out; each output frame read
+ * between two content frames, linearly. With none made, rs_used[0] is what it took in to hold.
+ * The rig reads such frames as places (the client's --ramp, tests/common `places`). A
+ * bitstream cannot be read between its frames and the stand-in has no decoder: played at order
+ * zero, a frame said twice or left out where the phase crosses one (a renderer decodes it first) */
 static uint64_t rate_out(struct ring *g, const uint8_t *src, uint64_t n, double rate)
 {
-	uint64_t j = 0, c = 0;
+	struct yse_render *h = g->h;
+	int fmt = h->format;
+	unsigned samples = g->fb / ((fmt == SND_PCM_FORMAT_S16_LE) ? 2 : 4);
+	int linear = !h->iec && (fmt == SND_PCM_FORMAT_S16_LE || fmt == SND_PCM_FORMAT_S32_LE || fmt == SND_PCM_FORMAT_FLOAT_LE) &&
+		     g->fb <= (int)sizeof(g->hist);
+	uint64_t j = 0;
+	if (linear) {
+		uint64_t len = n + (uint64_t)g->held;
+		double x = g->acc;
+		rs_consumed(g, n, x, &rs_used[0], &rs_phase[0]);
+		while (j < RS_MAX && (j + 1) * (uint64_t)g->fb <= sizeof(rsbuf)) {
+			uint64_t c = (uint64_t)floor(x);
+			double ph = x - (double)c;
+			/* the frame after it is read too, unless it reads on the frame */
+			if (c >= len || (ph > 0.0 && c + 1 >= len))
+				break;
+			const uint8_t *a = rs_frame(g, src, c), *b = ph > 0.0 ? rs_frame(g, src, c + 1) : a;
+			for (unsigned s = 0; s < samples; s++) {
+				double va = rs_get(a, fmt, s);
+				rs_put(rsbuf + j * g->fb, fmt, s, va + (rs_get(b, fmt, s) - va) * ph);
+			}
+			j++;
+			/* this output frame stood for 1 + rate content frames */
+			x += 1.0 + rate;
+			rs_consumed(g, n, x, &rs_used[j], &rs_phase[j]);
+		}
+		return j;
+	}
+	uint64_t c = 0;
+	double ph = g->acc;
 	rs_used[0] = 0;
-	while (c < n && j < RS_MAX && (j + 1) * (uint64_t)g->fb <= sizeof(rsbuf)) {
+	rs_phase[0] = ph;
+	while (j < RS_MAX && (j + 1) * (uint64_t)g->fb <= sizeof(rsbuf)) {
+		if (c >= n)
+			break;
 		memcpy(rsbuf + j * g->fb, src + c * g->fb, g->fb);
 		j++;
-		/* this output frame stood for 1 + rate content frames */
-		g->acc += rate;
+		ph += rate;
 		uint64_t step = 1;
-		if (g->acc >= 1.0) {
-			g->acc -= 1.0;
+		if (ph >= 1.0) {
+			ph -= 1.0;
 			step = 2;
-		} else if (g->acc <= -1.0) {
-			g->acc += 1.0;
+		} else if (ph <= -1.0) {
+			ph += 1.0;
 			step = 0;
 		}
 		if (c + step > n && step == 2) {
 			/* the frame to leave out is not read yet: left out next time */
-			g->acc += 1.0;
+			ph += 1.0;
 			step = 1;
 		}
 		c += step;
 		rs_used[j] = (uint32_t)c;
+		rs_phase[j] = ph;
 	}
 	return j;
+}
+
+/* the resampler took in u frames at src and reads next at `phase` (`rs_consumed`) */
+static void rs_take(struct ring *g, const uint8_t *src, uint32_t u, double phase)
+{
+	g->r += u;
+	g->acc = phase;
+	if (g->h->iec)
+		return;
+	if (u > 0) {
+		memcpy(g->hist, src + (uint64_t)(u - 1) * g->fb, g->fb);
+		g->held = 1;
+	}
+	if (g->held && g->acc >= 1.0) {
+		/* it reads on from r: the held frame no longer needed */
+		g->held = 0;
+		g->acc -= 1.0;
+	}
 }
 
 static int open_out(struct ring *g)
@@ -481,6 +601,8 @@ static void take(int sock)
 		/* where the ring is read up to (a renderer taking a stream over reads
 		 * on from there, as the renderer does) */
 		g->r = atomic_load_explicit(&g->h->r, memory_order_acquire);
+		g->acc = 0.0; /* the resampler starts over with the content */
+		g->held = 0;
 		g->cut_ack = atomic_load_explicit(&g->h->cut_ack, memory_order_acquire);
 		LOG("stream %u: %u Hz x %u format %d, read from %llu", m.slot, g->h->rate, g->h->channels, g->h->format,
 		    (unsigned long long)g->r);
@@ -808,6 +930,8 @@ static void cap_pass(struct ring *g)
 			if (rel > g->r + lead) {
 				LOG("capture: skipped %llu frames of backlog", (unsigned long long)(rel - lead - g->r));
 				g->r = rel - lead;
+				g->acc = 0.0; /* the resampler starts over with the content */
+				g->held = 0;
 				n = rel - g->r;
 				if (n > (uint64_t)h->rate * 80 / 1000)
 					n = (uint64_t)h->rate * 80 / 1000;
@@ -1015,6 +1139,8 @@ static void pass(struct ring *g)
 			    (unsigned long long)atomic_load_explicit(&h->rel, memory_order_acquire), (unsigned long long)(before > g->r ? before - g->r : 0));
 			if (to > g->r)
 				g->r = to;
+			g->acc = 0.0; /* the resampler starts over with the content */
+			g->held = 0;
 			atomic_store_explicit(&h->r, g->r, memory_order_release);
 			g->cut_ack = cq;
 			atomic_store_explicit(&h->cut_ack, cq, memory_order_release);
@@ -1043,6 +1169,8 @@ static void pass(struct ring *g)
 		}
 		if (to > g->r)
 			g->r = to;
+		g->acc = 0.0; /* the resampler starts over with the content */
+		g->held = 0;
 		g->q_n = 0;
 		/* --capture: the capture ends at a cut, the next one routes again */
 		g->cin_n = g->cout_n = 0;
@@ -1192,10 +1320,18 @@ static void pass(struct ring *g)
 			}
 			rate = ask * 1e-9;
 		}
-		int rated = rate != 0;
+		int rated = rate != 0 || g->acc != 0.0 || g->held;
+		const uint8_t *in = src;
 		if (rated) {
 			n = rate_out(g, src, n, rate);
 			src = rsbuf;
+			if (n == 0) {
+				/* nothing to make yet: the frame it reads from taken in to hold */
+				if (rs_used[0] == 0)
+					break;
+				rs_take(g, in, rs_used[0], rs_phase[0]);
+				continue;
+			}
 		}
 		if (out_channels && out_channels < h->channels) {
 			/* the first channels of each frame (the content tag is in the first two) */
@@ -1233,7 +1369,10 @@ static void pass(struct ring *g)
 			LOG("output write: %s", snd_strerror(k));
 			break;
 		}
-		g->r += rated ? rs_used[k] : (uint64_t)k;
+		if (rated)
+			rs_take(g, in, rs_used[k], rs_phase[k]);
+		else
+			g->r += (uint64_t)k;
 		if (trace_writes)
 			LOG("wrote %ld at %llu r %llu rel %llu", (long)k, (unsigned long long)now_raw(), (unsigned long long)g->r, (unsigned long long)rel);
 	}
@@ -1254,7 +1393,11 @@ static void pass(struct ring *g)
 		 * an Off's takeover sat half a frame off the grid and its rounding lost or doubled a
 		 * frame, 5 runs in 6) */
 		double half = out_engine ? 0.0 : 0.5;
-		int64_t ahead = (int64_t)(((double)(d - tail_in) - half) * 1e9 / h->rate);
+		/* (the next output frame reads `acc` past content frame r, or past the frame held
+		 * before it, a frame earlier: frame r heard that far at the output's rate after it) */
+		double rs = follow_rate ? (double)g->applied_ppb * 1e-9 : 0.0;
+		double reads = g->held ? g->acc - 1.0 : g->acc;
+		int64_t ahead = (int64_t)(((double)(d - tail_in) - half - reads / (1.0 + rs)) * 1e9 / h->rate);
 		uint64_t t = (uint64_t)((int64_t)((t1 + t2) / 2) + ahead);
 		publish(g, 1, s == SND_PCM_STATE_RUNNING, (int64_t)g->r, t);
 	}
@@ -1311,8 +1454,8 @@ int main(int argc, char **argv)
 			beside = 1;
 			continue;
 		}
-		if (!strcmp(a, "--follow-rate")) {
-			follow_rate = 1;
+		if (!strcmp(a, "--no-follow-rate")) {
+			follow_rate = 0;
 			continue;
 		}
 		if (!strcmp(a, "--trace-rate")) {
