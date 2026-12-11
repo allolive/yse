@@ -609,10 +609,17 @@ impl Engine {
                 // may be, and keeps its margin past the pointer: yse_holder.c cut_dma_to)
                 let x_now = x_hw + now.saturating_sub(ns) as f64 / npf;
                 let reach = (self.cfg.holder_tick_ns + self.cfg.holder_late_ns + crate::shm::CUT_MARGIN_NS) as f64 / npf;
+                // (a move of the renderer's timing as a whole, as it says, is known, no noise of
+                // the reads: placed again under the deadband too, once it moves the first frame
+                // by half a frame, the nearest frame a placement puts it to; less, the copy's
+                // speed walks it out with the rest, `Follow::known_step`. Its fit taking new
+                // samples moves the instant a few us as its output settles: not a move of it)
+                let on = Cause::of(&tl, u.w, h_total, delta, c.rout.as_ref());
+                let stepped = on.renderer.map(|r| r.shifts.0) != u.on.renderer.map(|r| r.shifts.0);
                 if (u.slot as f64) < x_now + reach {
                     b.unheard = None;
-                } else if d.abs() > crate::trim::DEADBAND_S * 1e9 {
-                    let why = Cause::of(&tl, u.w, h_total, delta, c.rout.as_ref()).since(&u.on);
+                } else if d.abs() > crate::trim::DEADBAND_S * 1e9 || (stepped && d.abs() > npf / 2.0) {
+                    let why = on.since(&u.on);
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played ({why}): placed again", -d / 1e6, u.w);
                     b.unheard = None;
                     (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
@@ -633,7 +640,7 @@ impl Engine {
                 let ff = c.rout.as_ref().map_or(0.0, |r| r.rate_applied());
                 // (and a move of the renderer's timing as a whole, as it says, once the copy is
                 // placed: its instant stepped by it, every frame heard that much later. Placed
-                // again before its first frame plays past the deadband (`unheard`); otherwise
+                // again before its first frame plays where that is a frame's worth; otherwise
                 // walked out at the speed's limit, whatever its size, a re-placement padding or
                 // skipping programme once it plays. Under the deadband it was left as it was: a
                 // renderer going on 0.29 ms early left the copy 14.5 frames off, the rig 12-11)
