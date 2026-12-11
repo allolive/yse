@@ -148,7 +148,7 @@ fn client_at(st: *mut Stream, t: u64) -> Option<f64> {
 /// within 0.2 of a frame), so the splice's rounding is aimed at
 fn fault_shadow_phase() -> Option<f64> {
     static F: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
-    *F.get_or_init(|| std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("shadow-phase:").and_then(|f| f.parse().ok())))
+    *F.get_or_init(|| crate::engine::core_fault().and_then(|v| v.strip_prefix("shadow-phase:").and_then(|f| f.parse().ok())))
 }
 
 impl Engine {

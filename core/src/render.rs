@@ -463,7 +463,7 @@ pub const HOLD_MAP_GAP_NS: u64 = 2_000_000_000;
 /// (YSE_CORE_WAIT_MOST_NS) is what ends the player's wait
 fn fault_hold_unbounded() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "hold-unbounded"))
+    *ON.get_or_init(|| crate::engine::core_fault() == Some("hold-unbounded"))
 }
 
 /// A hold whose renderer has published no mapping at all since it began ends after this, as
@@ -719,11 +719,6 @@ pub struct RenderOut {
     out_gap_ns: f64,
     /// when a told gap began to show part of the way (`take_out_gap`)
     out_gap_since: Option<f64>,
-    /// a run dry of its output told (`output_gap`): until then (raw ns) each new mapping the core
-    /// reads is said with its sequence and instant, so a mapping made after the run dry was
-    /// published can be told from one made before it (the renderer maps at its own pace)
-    gap_maps_until: u64,
-    gap_map_seq: u32,
     /// the stream's sample format and channels (the live re-land's fade)
     pub format: i32,
     pub channels: usize,
@@ -973,8 +968,6 @@ impl RenderOut {
             ran_out: false,
             out_gap_ns: 0.0,
             out_gap_since: None,
-            gap_maps_until: 0,
-            gap_map_seq: 0,
             format: fmt.format,
             channels: fmt.channels as usize,
             hide_shift: 0,
@@ -1231,16 +1224,6 @@ impl RenderOut {
                 if d > 0.0 { ", owed back at 500 ppm" } else { "" }
             );
         }
-        if self.gap_maps_until != 0 {
-            let t = crate::shm::now_raw_ns();
-            let q = unsafe { (*h).mseq.load(Ordering::Acquire) };
-            if t > self.gap_maps_until {
-                self.gap_maps_until = 0;
-            } else if q != self.gap_map_seq {
-                self.gap_map_seq = q;
-                crate::yse_log!("renderer route: after a run dry of its output, mapping {q} read at {t} raw");
-            }
-        }
         if self.cut_pending {
             if self.h().cut_ack.load(Ordering::Acquire) != self.cut_seq {
                 return;
@@ -1391,7 +1374,6 @@ impl RenderOut {
     pub fn output_gap(&mut self, ns: f64) {
         if self.fit.is_some() {
             self.out_gap_ns += ns;
-            self.gap_maps_until = crate::shm::now_raw_ns() + 200_000_000;
         }
     }
 
@@ -2152,7 +2134,15 @@ enum RingJob {
     Make(RingAsk),
     /// a ring made and not taken (its stream gone or changed): unmapped here
     Drop(RenderOut),
+    /// an HDMI copy's tee (engine/beside.rs) for stream slot `.0`, its id `.1`: `.2` bytes,
+    /// every page touched
+    Buf(u32, u32, usize),
+    /// a tee no longer used: freed here
+    DropBuf(Vec<u8>),
 }
+
+/// a tee made (`RingJob::Buf`): its stream slot, id, size and the buffer
+type TeeBuf = (u32, u32, usize, Vec<u8>);
 
 /// Render rings made off the tick (Y5): memfd_create, ftruncate and an mmap of up to 3 s of
 /// the stream's format (9.2 MB for 7.1 IEC at 192 kHz) ran on the SCHED_FIFO tick at VS On and
@@ -2165,12 +2155,17 @@ pub struct RingMaker {
     rx: std::sync::mpsc::Receiver<(RingAsk, io::Result<RenderOut>)>,
     asked: [Option<RingAsk>; MAX_STREAMS],
     ready: [Option<(RingAsk, io::Result<RenderOut>)>; MAX_STREAMS],
+    /// the HDMI copies' tees, as the rings: asked (id, size), made
+    buf_rx: std::sync::mpsc::Receiver<TeeBuf>,
+    buf_asked: [Option<(u32, usize)>; MAX_STREAMS],
+    buf_ready: [Option<TeeBuf>; MAX_STREAMS],
 }
 
 impl RingMaker {
     pub fn start() -> RingMaker {
         let (tx, jobs) = std::sync::mpsc::sync_channel::<RingJob>(2 * MAX_STREAMS);
         let (done, rx) = std::sync::mpsc::sync_channel(MAX_STREAMS);
+        let (buf_done, buf_rx) = std::sync::mpsc::sync_channel::<TeeBuf>(MAX_STREAMS);
         std::thread::Builder::new()
             .name("yse-rings".into())
             .spawn(move || {
@@ -2184,11 +2179,56 @@ impl RingMaker {
                             }
                         }
                         RingJob::Drop(ro) => drop(ro),
+                        RingJob::Buf(slot, id, n) => {
+                            let mut b = vec![0u8; n];
+                            // (calloc's pages are the zero page until written: each written once
+                            // here, so none faults in on the tick)
+                            for k in (0..n).step_by(4096) {
+                                unsafe { std::ptr::write_volatile(b.as_mut_ptr().add(k), 0) };
+                            }
+                            if buf_done.send((slot, id, n, b)).is_err() {
+                                return;
+                            }
+                        }
+                        RingJob::DropBuf(b) => drop(b),
                     }
                 }
             })
             .expect("the ring maker thread");
-        RingMaker { tx, rx, asked: Default::default(), ready: Default::default() }
+        RingMaker { tx, rx, asked: Default::default(), ready: Default::default(), buf_rx, buf_asked: Default::default(), buf_ready: Default::default() }
+    }
+
+    /// An HDMI copy's tee of `n` bytes for stream slot `slot` (id `id`), if it is made; asked now
+    /// (once) if not. None until it is there. A tee of about a second and the player's ring
+    /// (1.5 MB at 192 kHz in 2 channels of 32 bits) was allocated on the tick at each join
+    pub fn take_buf(&mut self, slot: u32, id: u32, n: usize) -> Option<Vec<u8>> {
+        while let Ok(got) = self.buf_rx.try_recv() {
+            let k = got.0 as usize % MAX_STREAMS;
+            if let Some(old) = self.buf_ready[k].replace(got) {
+                self.drop_buf(old.3);
+            }
+        }
+        let k = slot as usize % MAX_STREAMS;
+        match self.buf_ready[k].take() {
+            Some((_, i, m, b)) if (i, m) == (id, n) => {
+                self.buf_asked[k] = None;
+                return Some(b);
+            }
+            // made for what is no longer asked: freed off the tick
+            Some((_, _, _, old)) => self.drop_buf(old),
+            None => {}
+        }
+        if self.buf_asked[k] != Some((id, n)) && self.tx.try_send(RingJob::Buf(slot, id, n)).is_ok() {
+            self.buf_asked[k] = Some((id, n));
+        }
+        None
+    }
+
+    /// a tee no longer used, freed off the tick (one never made: nothing)
+    pub fn drop_buf(&self, b: Vec<u8>) {
+        if b.capacity() != 0 {
+            let _ = self.tx.try_send(RingJob::DropBuf(b));
+        }
     }
 
     /// The ring asked for, if it is made; asked now (once) if not. None until it is there

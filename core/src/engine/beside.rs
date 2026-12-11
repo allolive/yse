@@ -40,7 +40,7 @@ pub const FADE_NS: u64 = super::reland::FADE_NS;
 /// whose work (a resampled first write of the pipeline target) or wakeup runs past the holder's
 fn fault_beside_slow_place() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "beside-slow-place"))
+    *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-slow-place"))
 }
 
 /// the HDMI copy of a player stream on the renderer route
@@ -306,7 +306,7 @@ impl Engine {
         let fb_out = if f.iec { fb_in } else { channels_out as usize * sb };
         // what the player's ring holds and a second: the frames the HDMI still waits for its
         // instant (the renderer's latency less the HDMI's, under half a second on the box) fit
-        // twice. Its pages are the kernel's zero page until the tee writes them, a few a tick
+        // twice. Made off the tick (`RingMaker::take_buf`, `beside_tee`)
         let cap = rd!(c.st, ring_frames) as u64 + f.rate as u64;
         Some(Beside {
             be: None,
@@ -321,7 +321,7 @@ impl Engine {
             from,
             chmap_out,
             channels_out,
-            buf: vec![0u8; cap as usize * fb_in],
+            buf: Vec::new(),
             cap,
             first: 0,
             end: 0,
@@ -376,9 +376,10 @@ impl Engine {
                 log!("stream {s}: HDMI alongside Virtual Sound ends: faded out, its backend closes");
             }
         }
+        let rings = &mut self.rings;
         let Some(c) = self.streams.get_mut(&s) else { return };
         let inp = c.input();
-        let st = c.st;
+        let (st, id) = (c.st, c.id);
         let Some(b) = c.beside.as_mut() else { return };
         let seq = inp.latch_seq();
         while b.seen != seq {
@@ -422,6 +423,19 @@ impl Engine {
         }
         let w = inp.wpos();
         let ring = rd!(st, ring_frames) as u64;
+        if b.buf.is_empty() {
+            // the tee not made yet (off the tick): the player's ring keeps what it wrote
+            // meanwhile, taken once it is there; past a ring's worth, the copy starts later
+            match rings.take_buf(s as u32, id, b.cap as usize * b.fb_in) {
+                Some(v) => b.buf = v,
+                None => {
+                    if b.end < w.saturating_sub(ring) {
+                        (b.first, b.end) = (w - ring, w - ring);
+                    }
+                    return;
+                }
+            }
+        }
         if b.end < w.saturating_sub(ring) {
             // never on a tick that keeps its pace: the player wrote a ring's worth since the last
             log!("DEFECT stream {s}: HDMI alongside missed {} frames the player wrote (a tick late by a ring): placed again", w - ring - b.end);
@@ -839,6 +853,12 @@ impl Engine {
     /// Leaving: the next frames faded out, the backend write-closed (it plays out what it holds
     /// and the holder closes it); the copy goes
     fn beside_leave(&mut self, s: usize, mut b: Beside) {
+        self.beside_let_go_of(s, &mut b);
+        // (the tee freed off the tick)
+        self.rings.drop_buf(std::mem::take(&mut b.buf));
+    }
+
+    fn beside_let_go_of(&mut self, s: usize, b: &mut Beside) {
         let Some(i) = b.be else { return };
         if let Some(c) = self.streams.get(&s) {
             self.beside_let_go[i] = Some((s, c.id));
@@ -876,7 +896,8 @@ impl Engine {
     }
 
     /// The stream ended (its STREAM_GONE): its HDMI copy plays out what it holds and closes
-    pub(super) fn beside_gone(&mut self, s: usize, b: Beside) {
+    pub(super) fn beside_gone(&mut self, s: usize, mut b: Beside) {
+        self.rings.drop_buf(std::mem::take(&mut b.buf));
         match (b.be, b.opened) {
             (Some(i), true) => {
                 let be = self.be(i);
@@ -1025,6 +1046,7 @@ impl Engine {
             rd - n,
             if fade_left > 0 { ", its fade-in finishing" } else { "" }
         );
+        self.rings.drop_buf(std::mem::take(&mut b.buf));
         Some(Ok(()))
     }
 
@@ -1105,11 +1127,16 @@ fn hdmi_leads(b: &mut Beside, st: *mut Stream, ro: &crate::render::RenderOut, tl
 
 /// `n` frames of silence on the HDMI copy: zeros (PCM), or the stream's pause bursts (a
 /// bitstream: the HDMI's frame is the stream's)
-fn beside_silence(b: &Beside, out: &mut BeOut, pump: Option<&Pump>, n: usize) {
-    match (b.iec, pump) {
-        (true, Some(p)) => p.write_silence(n, out),
-        _ => crate::pump::Output::write(out, &vec![0u8; n * b.fb_out]),
+fn beside_silence(b: &mut Beside, out: &mut BeOut, pump: Option<&Pump>, n: usize) {
+    // (through the copy's scratch, grown once: never an allocation per call on the tick)
+    let mut buf = std::mem::take(&mut b.scratch);
+    buf.clear();
+    buf.resize(n * b.fb_out, 0);
+    if let (true, Some(p)) = (b.iec, pump) {
+        crate::iec::kodi_pause_run(&mut buf, n, b.fb_out, p.pause_rep(), p.chunk.as_deref());
     }
+    crate::pump::Output::write(out, &buf);
+    b.scratch = buf;
 }
 
 #[cfg(test)]

@@ -475,10 +475,17 @@ impl BeOut {
 /// what the player has written into the core ring, what the renderer has read). Off unless
 /// set; handed to a writer thread as `notify_trace` does (never a file write in the tick)
 pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
+    if let Some(tx) = release_trace_q() {
+        let _ = tx.try_send((now, rel, w, r));
+    }
+}
+
+/// `release_trace`'s writer, made once (`read_test_hooks`, before the first tick)
+fn release_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(u64, u64, u64, u64)>> {
     use std::io::Write;
     type Tx = std::sync::mpsc::SyncSender<(u64, u64, u64, u64)>;
     static Q: std::sync::OnceLock<Option<Tx>> = std::sync::OnceLock::new();
-    let q = Q.get_or_init(|| {
+    Q.get_or_init(|| {
         let path = std::env::var_os("YSE_CORE_RELEASE_TRACE")?;
         let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(u64, u64, u64, u64)>(1 << 16);
@@ -494,10 +501,7 @@ pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
             })
             .ok()?;
         Some(tx)
-    });
-    if let Some(tx) = q {
-        let _ = tx.try_send((now, rel, w, r));
-    }
+    })
 }
 
 /// YSE_CORE_NOTIFY_TRACE: every wakeup the core gives a writer (stream slot,
@@ -505,9 +509,16 @@ pub(crate) fn release_trace(now: u64, rel: u64, w: u64, r: u64) {
 /// line to a writer thread (a bounded queue, never waiting, a full queue
 /// drops the line): a file write in the real-time tick ran it 26 ms on the box
 fn notify_trace(slot: usize, r: u64, t: u64) {
+    if let Some(tx) = notify_trace_q() {
+        let _ = tx.try_send((slot, r, t));
+    }
+}
+
+/// `notify_trace`'s writer, made once (`read_test_hooks`, before the first tick)
+fn notify_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(usize, u64, u64)>> {
     use std::io::Write;
     static Q: std::sync::OnceLock<Option<std::sync::mpsc::SyncSender<(usize, u64, u64)>>> = std::sync::OnceLock::new();
-    let q = Q.get_or_init(|| {
+    Q.get_or_init(|| {
         let path = std::env::var_os("YSE_CORE_NOTIFY_TRACE")?;
         let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
         let (tx, rx) = std::sync::mpsc::sync_channel::<(usize, u64, u64)>(1 << 16);
@@ -523,10 +534,22 @@ fn notify_trace(slot: usize, r: u64, t: u64) {
             })
             .ok()?;
         Some(tx)
-    });
-    if let Some(tx) = q {
-        let _ = tx.try_send((slot, r, t));
-    }
+    })
+}
+
+/// The test hooks' environment (YSE_CORE_FAULT, YSE_CORE_SWITCH, the trace files), read once
+/// before the first tick (main): unset, a hook costs a load; no environment read, allocation,
+/// file open or thread made in a tick. Never read (unit tests), every hook is off
+static HOOKS: std::sync::OnceLock<(Option<String>, Vec<String>)> = std::sync::OnceLock::new();
+
+pub fn read_test_hooks() {
+    HOOKS.get_or_init(|| (std::env::var("YSE_CORE_FAULT").ok(), std::env::var("YSE_CORE_SWITCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default()));
+    let _ = (release_trace_q(), notify_trace_q());
+}
+
+/// YSE_CORE_FAULT as read at the start (`read_test_hooks`)
+pub(crate) fn core_fault() -> Option<&'static str> {
+    HOOKS.get().and_then(|h| h.0.as_deref())
 }
 
 /// the holder acts on a soft-hold request in this wakeup (YSE_MSG_KICK);
@@ -581,7 +604,7 @@ fn fault_die_in_commit() {
     static AT: std::sync::OnceLock<(u64, u64, bool)> = std::sync::OnceLock::new();
     static N: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let (at, ms, die) = *AT.get_or_init(|| {
-        let v = std::env::var("YSE_CORE_FAULT").unwrap_or_default();
+        let v = core_fault().unwrap_or("");
         if let Some(n) = v.strip_prefix("die-in-commit:") {
             return (n.parse().unwrap_or(0), 0, true);
         }
@@ -606,7 +629,7 @@ fn fault_die_in_commit() {
 /// has closed, every time
 fn fault_drop_after_close() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "drop-after-close"))
+    *ON.get_or_init(|| core_fault() == Some("drop-after-close"))
 }
 
 /// YSE_CORE_FAULT=late-restart:MS (tests): the core's tick that releases a pause hold (the player's
@@ -616,7 +639,7 @@ fn fault_drop_after_close() -> bool {
 pub(crate) fn fault_late_restart_ns() -> u64 {
     static NS: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
     *NS.get_or_init(|| {
-        std::env::var("YSE_CORE_FAULT").ok().and_then(|v| v.strip_prefix("late-restart:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
+        core_fault().and_then(|v| v.strip_prefix("late-restart:").and_then(|ms| ms.parse::<u64>().ok())).map_or(0, |ms| ms * 1_000_000)
     })
 }
 
@@ -625,10 +648,7 @@ pub(crate) fn fault_late_restart_ns() -> u64 {
 /// (before its generation is acknowledged), the tick its generation is
 /// acknowledged, the first tick its pump took client frames
 fn test_switch_at(point: &str) -> bool {
-    static AT: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
-    AT.get_or_init(|| std::env::var("YSE_CORE_SWITCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default())
-        .iter()
-        .any(|x| x == point)
+    HOOKS.get().is_some_and(|h| h.1.iter().any(|x| x == point))
 }
 
 fn test_switch_at_claim() -> bool {

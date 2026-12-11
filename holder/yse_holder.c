@@ -502,12 +502,16 @@ static struct cview cview_last[YSE_MAX_BACKENDS];
 /* tests: YSE_HOLDER_FAULT=torn-open-view, a backend's first view read after its open found
  * torn (the core inside a commit there, off its CPU for the reader's whole spin): its last
  * consistent view is what the read returns */
+/* the tests' hooks (YSE_HOLDER_FAULT, YSE_HOLDER_UEVENT), read once in main before any
+ * thread starts: the fault checks run in the tick, where a getenv (a walk of the whole
+ * environment) costs on every call; NULL on the box, so each check is a pointer test */
+static const char *holder_fault, *holder_uevent;
 static int torn_open_view[YSE_MAX_BACKENDS];
 static int fault_torn_open_view(void)
 {
 	static int on = -1;
 	if (on < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		on = f && !strcmp(f, "torn-open-view");
 	}
 	return on;
@@ -837,7 +841,7 @@ static void devchange_poll(void)
 		return;
 	devchange_owed = 0;
 	char path[PATH_MAX];
-	const char *t = getenv("YSE_HOLDER_UEVENT");
+	const char *t = holder_uevent;
 	if (t)
 		snprintf(path, sizeof(path), "%s", t);
 	else if (aml_card_index >= 0)
@@ -973,7 +977,7 @@ static void fault_slow_close(void)
 {
 	static long ms = -1;
 	if (ms < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		ms = f && !strncmp(f, "slow-close:", 11) ? atol(f + 11) : 0;
 	}
 	if (ms > 0) {
@@ -989,7 +993,7 @@ static void fault_open_gate(int i)
 {
 	static int on = -1;
 	if (on < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		on = f && !strcmp(f, "open-gate");
 	}
 	if (!on)
@@ -1015,7 +1019,7 @@ static int fault_close_gate(int i)
 	static int on = -1;
 	static uint64_t since[YSE_MAX_BACKENDS];
 	if (on < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		on = f && !strcmp(f, "close-gate");
 	}
 	if (!on)
@@ -1040,7 +1044,7 @@ static int fault_drop_cut(void)
 {
 	static long n = -1, k;
 	if (n < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		n = f && !strncmp(f, "drop-cut:", 9) ? atol(f + 9) : 0;
 	}
 	return n > 0 && ++k == n;
@@ -1054,7 +1058,7 @@ static uint64_t fault_late_release_ns(void)
 {
 	static long us = -1;
 	if (us < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		us = f && !strncmp(f, "late-release:", 13) ? atol(f + 13) : 0;
 	}
 	return (uint64_t)us * 1000ull;
@@ -1067,7 +1071,7 @@ static uint64_t fault_slow_playout_ns(void)
 {
 	static long ms = -1;
 	if (ms < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		ms = f && !strncmp(f, "slow-playout:", 13) ? atol(f + 13) : 0;
 	}
 	return (uint64_t)ms * 1000000ull;
@@ -1080,7 +1084,7 @@ static void fault_late_view(void)
 {
 	static long us = -1;
 	if (us < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		us = f && !strncmp(f, "late-view:", 10) ? atol(f + 10) : 0;
 	}
 	if (us > 0) {
@@ -1099,7 +1103,7 @@ static void fault_slow_publish(void)
 	static long us = -1, every = 2;
 	static unsigned long n;
 	if (us < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		us = f && !strncmp(f, "slow-publish:", 13) ? atol(f + 13) : 0;
 		const char *e = us > 0 ? strchr(f + 13, ':') : NULL;
 		if (e && atol(e + 1) > 0)
@@ -3069,7 +3073,7 @@ static long fault_late_gone_ms(void)
 {
 	static long ms = -1;
 	if (ms < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		ms = f && !strncmp(f, "late-gone:", 10) ? atol(f + 10) : 0;
 	}
 	return ms;
@@ -3785,7 +3789,7 @@ static void fault_late_publish_after_dry(void)
 {
 	static long ms = -1;
 	if (ms < 0) {
-		const char *f = getenv("YSE_HOLDER_FAULT");
+		const char *f = holder_fault;
 		ms = f && !strncmp(f, "late-publish-after-dry:", 23) ? atol(f + 23) : 0;
 	}
 	if (ms <= 0)
@@ -3932,6 +3936,8 @@ static void rig_go(void)
 
 int main(int argc, char **argv)
 {
+	holder_fault = getenv("YSE_HOLDER_FAULT");
+	holder_uevent = getenv("YSE_HOLDER_UEVENT");
 	rig_go();
 	const char *sock = YSE_HOLDER_SOCK_DEFAULT;
 	int rt_cpu = -1;

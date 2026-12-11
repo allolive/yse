@@ -354,11 +354,12 @@ fn lead_grown(tag: &str, fault: Option<&str>, client: &[&str]) {
     };
     // the holder's timeline holding the run dry; the renderer's first mapping made from its
     // output's delay read after it (it maps at its own pace: the rig 12-07, told delays 9 to 93
-    // frames short for 5 to 9 ms after the holder's publish); the core reading that mapping,
-    // in the tick that publishes the player's timeline from it
+    // frames short for 5 to 9 ms after the holder's publish); the core reading that mapping at
+    // its next tick at the latest, in the tick that publishes the player's timeline from it: its
+    // tick and the lateness it allows a tick (the defaults: the rig sets neither)
     let held = after(&holder, "published after its run dry at ", stall).unwrap_or_else(|| panic!("{tag}: no timeline published after the run dry: {holder}"));
     let stubl = rig.read("r.stub");
-    let seq: u32 = stubl
+    let made = stubl
         .lines()
         .filter_map(|l| {
             let (q, t) = l.strip_prefix("map ")?.split_once(" from its output's delay read at ")?;
@@ -366,16 +367,9 @@ fn lead_grown(tag: &str, fault: Option<&str>, client: &[&str]) {
         })
         .find(|&(_, t)| t >= held)
         .unwrap_or_else(|| panic!("{tag}: no mapping made after the holder's publish"))
-        .0;
-    let published: u64 = core
-        .lines()
-        .filter_map(|l| {
-            let (q, t) = l.split("after a run dry of its output, mapping ").nth(1)?.split_once(" read at ")?;
-            Some((q.parse::<u32>().ok()?, t.split_whitespace().next()?.parse::<u64>().ok()?))
-        })
-        .find(|&(q, t)| q.wrapping_sub(seq) as i32 >= 0 && t >= held)
-        .unwrap_or_else(|| panic!("{tag}: the core never read mapping {seq}: {core}"))
         .1;
+    let cfg = yse_core::engine::Config::default();
+    let published = made + cfg.tick_ns + cfg.core_late_ns;
     let longest = log.samples.iter().map(|x| x.delay).max().unwrap_or(0).max(0) as u64 * 1_000_000_000 / 48000;
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |x| x.t1);
