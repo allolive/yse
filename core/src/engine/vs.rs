@@ -198,7 +198,8 @@ impl Engine {
         // in the relock). Content on the declared latency instead would be
         // heard by that latency's error until the landing
         let t0 = t_read + (ahead_old * ro.npf) as u64;
-        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: false, since: crate::shm::now_raw_ns() });
+        let made = crate::shm::now_raw_ns();
+        ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: false, since: made, made, stood: None });
         ro.commit(pump.c_e, pump.generation, pump.latch_applied, None, pump.hide_shift);
         // a landing made on the backend is no ring frame's (its START record says what it landed)
         pump.landed = None;
@@ -820,11 +821,37 @@ impl Engine {
             ro.stood = None;
             log!("stream {s}: no longer held until the player's clock runs: {}", if ro.vs.is_some() { "the pause hold holds it" } else { "held until the renderer's latency is measured" });
         }
+        // The player's stream paused while held: the told line stands (`Hold::stood`), as a
+        // device's pointer does, and goes on at the resume, its promise later by the time it
+        // stood. No pause hold is taken while a latency hold holds the ring (engine/vshold.rs
+        // `vs_players`): before, the line ran on through the pause and the frames told for it
+        // were taken as played, dropped at the resume (review F4). (At the player's pause, not
+        // its clock's stop: Kodi's sink writes on for as long as its pause takes to land, 140 ms
+        // in the rig's player; the line standing from the clock's stop, nothing taken, held its
+        // write until the hold's bound, the pause never landing)
+        if let Some(h) = ro.hold.as_mut() {
+            let paused = inp.state() == state::PAUSED;
+            match h.stood {
+                None if paused && (!h.spot || pump.spot_answered) => {
+                    h.stood = Some(now);
+                    log!("stream {s}: the player paused, held for the renderer's latency: the told line stands");
+                }
+                Some(at) if !paused => {
+                    h.t0 += now - at;
+                    h.stood = None;
+                    log!("stream {s}: the player resumed after {:.1} ms, held for the renderer's latency: the told line goes on, its promise that much later", (now - at) as f64 / 1e6);
+                }
+                _ => {}
+            }
+        }
         // (a timed start's hold lands once it was answered and the player's first frame is
         // there: until then its promise is the instant answered, silence fed meanwhile)
         // (a renderer keeping its latency across the cut: its hold, fed silence at the release
         // clock while Kodi caches, lands once the player's first frame is there)
+        // (none while the player is paused: the frame told for when the content would be heard
+        // is not known until it resumes, `Hold::stood`)
         if let Some(h) = ro.hold
+            && h.stood.is_none()
             && (if h.spot { pump.spot_answered && inp.wpos() > h.c_sw } else { !ro.keeps || inp.wpos() > h.c_sw })
             && let Some(off) = ro.landing_off().filter(|_| !ro.cut_blocks())
         {
@@ -913,13 +940,15 @@ impl Engine {
             // the box soak15 12-11: Kodi's AddPackets timing out, its flushes failing at 2 s).
             // A timed start's hold before its answer tells a promise only (its player's clock
             // stands, its first frame placed by the answer): nothing taken before then
+            // (the line standing with the player's clock, `Hold::stood`: told up to its stop)
             if let Some(h) = ro.hold
+                && let told_at = h.stood.unwrap_or(now)
                 && (!h.spot || pump.spot_answered)
-                && now > h.t0
+                && told_at > h.t0
                 && matches!(inp.state(), state::RUNNING | state::DRAINING)
                 && !render::fault_hold_unbounded()
             {
-                let told = h.c_sw + ((now - h.t0) as f64 / ro.npf) as u64;
+                let told = h.c_sw + ((told_at - h.t0) as f64 / ro.npf) as u64;
                 let taken = pump.skip_to.unwrap_or(pump.rd).max(pump.rd);
                 if told > taken {
                     pump.drop_more(told - taken);
@@ -941,7 +970,7 @@ impl Engine {
             // woken once: its plugin says the underrun the timeline says, as hardware's would
             if let Some(h) = ro.hold.as_mut()
                 && !h.woke
-                && h.c_sw as f64 + (now as f64 - h.t0 as f64) / ro.npf >= inp.wpos() as f64
+                && h.c_sw as f64 + (h.stood.unwrap_or(now) as f64 - h.t0 as f64) / ro.npf >= inp.wpos() as f64
             {
                 h.woke = true;
                 let one = 1u64;
@@ -1118,7 +1147,7 @@ impl Engine {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
                 // (in place of a hold this cut's latch ended: its record of the mapping goes on)
                 let since = ro.hold_since(now);
-                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since });
+                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since, made: now, stood: None });
                 if kept && pump.precut {
                     log!("stream {s}: on the renderer, a timed start: the renderer keeps its latency, fed silence until the first frame, on the instant answered");
                 } else if kept {
@@ -1293,7 +1322,7 @@ mod tests {
         let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
         let mut ro = RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, PROTO, 1_000_000).unwrap();
         let pump = crate::pump::Pump::new(4, false, fmt::S16_LE, 2, 48000, codec::STEREO_PCM);
-        ro.hold = Some(render::Hold { t0: 1_000_000_000, c_sw: 0, applied: 0, woke: false, spot, since: 0 });
+        ro.hold = Some(render::Hold { t0: 1_000_000_000, c_sw: 0, applied: 0, woke: false, spot, since: 0, made: 0, stood: None });
         (ro, pump, MemIn::new(4))
     }
 

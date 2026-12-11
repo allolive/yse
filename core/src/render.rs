@@ -445,6 +445,14 @@ pub struct Hold {
     /// when it began (CLOCK_MONOTONIC_RAW): how long its renderer has had to say when it plays
     /// (`unmeasured`)
     pub since: u64,
+    /// when it was made (`since` may be the start of the hold it took the place of)
+    pub made: u64,
+    /// the player's stream paused from this instant while held: the told line stands there
+    /// (`publish_held`, the paced drops) until it resumes, and then goes on with t0 later by
+    /// the time it stood. A device's output does not play on while its player is paused; told
+    /// so, the frames told for the pause were taken as played and dropped at the resume (review
+    /// F4). Not on a timed start's hold before its answer, whose promise the answer sets
+    pub stood: Option<u64>,
 }
 
 /// A hold for the renderer's latency (`Hold`) whose renderer's mapping stopped: no sample for
@@ -2741,6 +2749,8 @@ unsafe fn publish_paused(st: *mut Stream, ro: &RenderOut, p: &Paused) {
 /// As [`publish_timeline`]: `st` points to a live stream page, the core its
 /// only timeline writer.
 unsafe fn publish_held(st: *mut Stream, ro: &RenderOut, h: &Hold, now: u64) {
+    // (the player paused: the line stands at its pause, `Hold::stood`)
+    let now = h.stood.unwrap_or(now);
     let late = (now as f64 - h.t0 as f64) / ro.npf;
     // ahead by 10 ms: the plugin runs X on between two publishes, and e - X
     // must not reach 0 before the next
@@ -2753,7 +2763,7 @@ unsafe fn publish_held(st: *mut Stream, ro: &RenderOut, h: &Hold, now: u64) {
     let pub_ns = crate::shm::now_raw_ns();
     // SAFETY: the caller's contract on `st`, passed on unchanged
     unsafe { crate::timeline::publish(st, |tl| {
-        std::ptr::write_volatile(&mut (*tl).running, 1);
+        std::ptr::write_volatile(&mut (*tl).running, h.stood.is_none() as u32);
         std::ptr::write_volatile(&mut (*tl).generation, ro.generation);
         std::ptr::write_volatile(&mut (*tl).latch_applied, ro.applied);
         std::ptr::write_volatile(&mut (*tl).x0, x0);
@@ -2803,7 +2813,7 @@ mod tests {
     fn a_hold_in_place_of_another_keeps_the_renderers_record() {
         let mut r = ro();
         let s = 1_000_000_000_000u64;
-        r.hold = Some(Hold { t0: s, c_sw: 0, applied: 1, woke: false, spot: false, since: s });
+        r.hold = Some(Hold { t0: s, c_sw: 0, applied: 1, woke: false, spot: false, since: s, made: s, stood: None });
         // two running samples in the hold (a settled pair, short of LAND_SAMPLES), then none
         map_at(&mut r, 0, s + 10_000_000, true, s + 10_000_000);
         map_at(&mut r, 480, s + 20_000_000, true, s + 20_000_000);
@@ -2814,7 +2824,7 @@ mod tests {
         r.end_hold_for_latch();
         let t = s + 100_000_000;
         let since = r.hold_since(t);
-        r.hold = Some(Hold { t0: t, c_sw: 0, applied: 2, woke: false, spot: false, since });
+        r.hold = Some(Hold { t0: t, c_sw: 0, applied: 2, woke: false, spot: false, since, made: since, stood: None });
         let last = s + 20_000_000;
         assert_eq!(r.unmeasured(last + HOLD_MAP_GAP_NS), None);
         let why = r.unmeasured(last + HOLD_MAP_GAP_NS + 1_000_000).expect("ended 2 s after the renderer's last sample");
@@ -2833,7 +2843,7 @@ mod tests {
     fn a_hold_for_a_cut_not_kept_counts_from_the_renderers_restart() {
         let mut r = ro();
         let s = 1_000_000_000_000u64;
-        r.hold = Some(Hold { t0: s, c_sw: 0, applied: 1, woke: false, spot: false, since: s });
+        r.hold = Some(Hold { t0: s, c_sw: 0, applied: 1, woke: false, spot: false, since: s, made: s, stood: None });
         map_at(&mut r, 0, s + 10_000_000, true, s + 10_000_000);
         map_at(&mut r, 480, s + 20_000_000, true, s + 20_000_000);
         // a seek 3 s after the last sample, the renderer's mapping stale since
@@ -2850,7 +2860,7 @@ mod tests {
         assert!(!r.cut_pending);
         let since = r.hold_since(ack);
         assert_eq!(since, ack, "no record carried across a cut not kept");
-        r.hold = Some(Hold { t0: ack, c_sw: 0, applied: 2, woke: false, spot: false, since });
+        r.hold = Some(Hold { t0: ack, c_sw: 0, applied: 2, woke: false, spot: false, since, made: since, stood: None });
         assert_eq!(r.unmeasured(ack + 1), None, "not ended at once on the old record");
         assert_eq!(r.unmeasured(ack + HOLD_MAP_GAP_NS + 1_000_000), None, "the first mapping's bound, not the gap's");
         let why = r.unmeasured(ack + HOLD_FIRST_MAP_NS + 1_000_000).expect("the first mapping's bound from the acknowledgement");

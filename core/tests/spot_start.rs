@@ -608,3 +608,86 @@ fn a_late_first_write_on_a_renderer_keeping_its_latency_is_heard_where_told() {
     assert!(core.contains("on the renderer, a timed start: the renderer keeps its latency"), "{tag}: {core}");
     assert!((idx as f64 - told).abs() <= 2.0, "{tag}: the first frame heard {idx}, the told line's {told:.1}\n{core}");
 }
+
+/// The instant on a line of the client's log starting with `head` ("# clockstop 123")
+fn client_mark(text: &str, head: &str) -> Option<u64> {
+    text.lines().find_map(|l| l.strip_prefix(head)?.split_whitespace().next()?.parse().ok())
+}
+
+/// What was heard of an E-AC-3 stream: each burst the client wrote carries its seq, one every
+/// 6144 frames (four blocks of 1536) from the client's first frame. (seq, when), in time order
+fn heard_bursts(rig: &Rig) -> Vec<(u32, f64)> {
+    let mut heard: Vec<(u32, f64)> = Vec::new();
+    for i in rig.output() {
+        let d = i.data();
+        let st = iec::check_structure(&d, i.fb, 4);
+        let b = check_bursts(&d, i.fb, &st);
+        let ok: Vec<u64> = st.data.iter().map(|x| x.0).collect();
+        for (q, off) in b.seqs.iter().zip(ok) {
+            heard.push((*q, i.time_of(off)));
+        }
+    }
+    heard.sort_by(|x, y| x.1.partial_cmp(&y.1).unwrap());
+    heard
+}
+
+/// A pause in a hold for the renderer's latency (review F4): Virtual Sound On under a bitstream,
+/// the renderer 3 s from its first read to saying when it plays, and the player's clock stopped
+/// and its sink paused for 1 s inside that (no pause hold is taken while a latency hold holds
+/// the ring). A device's output stands while its player is paused: the frames told played
+/// across the pause (the written frames less the told delay, from the player's last look before
+/// it paused to its first after it resumed) are those of the time it ran, the paused span not
+/// among them, and the first burst heard after the resume is the frame at the pause, where the
+/// told line says for its instant. Before, the told line ran on through the pause: 1 s more told played, taken at that
+/// pace and dropped at the resume. (The sink pauses at the clock's stop, `--late-ms 0`: Kodi's
+/// own pause comes later, and the page's new generation at the stop, a LAND the paced drops
+/// reach first, ends the hold before it, the release then standing for the clock)
+#[test]
+fn a_pause_in_a_hold_for_the_renderers_latency_is_told_as_a_pause() {
+    let tag = "hold_pause";
+    let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
+    let page = rig.page.display().to_string();
+    let mut stub = rig.stub_spawn_gated("r", &["--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--map-after-ms", "3000"]);
+    let mut c = rig.client_spawn("c", &["--device", "yse_hdmi", "--mode", "eac3", "--seconds", "8", "--page", &page, "--settle-after", "0.3", "--script", "2.6:stop:1000", "--late-ms", "0"]);
+    std::thread::sleep(Duration::from_millis(1500));
+    rig.go("r");
+    let ok = c.wait().unwrap().success();
+    let _ = stub.kill();
+    let log = rig.client_log("c");
+    let text = rig.read("c.client");
+    rig.stop();
+    let core = rig.read("core.log");
+    assert!(ok, "{tag}: {}", rig.read("c.stderr"));
+    let (stop, start) = (client_mark(&text, "# held at ").expect("a pause"), client_mark(&text, "# resumed at ").expect("a resume"));
+    let rate = log.opens[0].0 as f64;
+    let before = log.samples.iter().rfind(|s| s.t2 < stop).expect("a look before the stop");
+    let after = log.samples.iter().find(|s| s.t1 > start).expect("a look after the restart");
+    let told = |s: &DelaySample| s.written as f64 - s.delay as f64;
+    let ran = ((after.t2 - before.t2) - (start - stop)) as f64 * rate / 1e9;
+    let heard = heard_bursts(&rig);
+    let first = heard.iter().find(|h| h.1 > start as f64).copied();
+    let (q, t) = first.unwrap_or_else(|| panic!("{tag}: nothing heard after the resume\n{core}"));
+    // the frame at the pause: the client's write position at its clock's stop (the page's new
+    // generation there, a LAND)
+    let paused_at = log.events.iter().find(|e| e.0 == "stop").expect("the pause").3;
+    // the told line at that instant: the player's last look before it, then the time since
+    let s = log.samples.iter().rfind(|s| (s.t2 as f64) < t).expect("a look before it");
+    let line = told(s) + (t - s.t2 as f64) * rate / 1e9;
+    eprintln!("{tag}: {} bursts heard; the first after the resume {q} (frame {}), the frame at the pause {paused_at}, the told line's {line:.0} for its instant", heard.len(), q as u64 * 6144);
+    let moved = told(after) - told(before);
+    eprintln!(
+        "{tag}: told played across the pause {:.1} ms, the player ran {:.1} ms of it (paused {:.1} ms); {}",
+        moved / rate * 1e3,
+        ran / rate * 1e3,
+        (start - stop) as f64 / 1e6,
+        core.lines().filter(|l| l.contains("the player paused") || l.contains("the player resumed") || l.contains("its latency measured") || l.contains("DEFECT")).collect::<Vec<_>>().join(" | ")
+    );
+    assert!(core.contains("the told line stands"), "{tag}: the pause was not in the hold\n{core}");
+    assert!(!core.contains("DEFECT"), "{tag}: {core}");
+    // the first heard after the resume is the frame at the pause, where the told line says (to
+    // the burst it lands in: a bitstream lands on a burst)
+    assert_eq!(q as u64 * 6144, paused_at, "{tag}: the first burst heard after the resume");
+    assert!((q as f64 * 6144.0 - line).abs() <= 6144.0, "{tag}: the first burst heard after the resume is frame {}, the told line's {line:.0}", q as u64 * 6144);
+    // a tick's publish and the player's look each, at the told pace
+    assert!((moved - ran).abs() < 0.004 * rate, "{tag}: told played {:.1} ms across the pause, the player ran {:.1} ms", moved / rate * 1e3, ran / rate * 1e3);
+}
