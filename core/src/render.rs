@@ -549,6 +549,9 @@ impl Fit {
 /// The rate a late release's displacement is owed back at: 500 ppm (binaurald's warp::OWED),
 /// about 0.9 cent, under pitch discrimination
 pub const OWED: f64 = 500e-6;
+// (an ask while something is owed is never none: `owed_ask` tells a renderer that plays no rate
+// by it)
+const _: () = assert!(crate::trim::RENDER_BUDGET < OWED);
 
 pub struct RenderOut {
     map: crate::shm::Map,
@@ -1569,7 +1572,13 @@ impl RenderOut {
         let t = now as f64;
         let paid = (self.repaid_at(t) - self.repaid).min(self.owed).max(0.0);
         self.owed -= paid;
-        let rate = if self.owed > 0.0 { (self.rate_applied() - law).max(0.0) } else { 0.0 };
+        // (a renderer that says it applies none plays no ask of ours, the repay's least of all:
+        // nothing of it repaid. Every ask while something is owed is the law's and OWED, the
+        // law within its budget under OWED: never none. Counted as what it applies less the
+        // law, one playing no rate had the law's own ask, negated, counted repaid: the drift
+        // read 2 ppm off its clock, the content told repaid where it stood)
+        let applied = self.rate_applied();
+        let rate = if self.owed > 0.0 && applied != 0.0 { (applied - law).max(0.0) } else { 0.0 };
         self.repay_line(t, self.repaid + paid, rate);
         if self.owed > 0.0 { OWED } else { 0.0 }
     }
