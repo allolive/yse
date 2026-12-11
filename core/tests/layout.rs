@@ -106,6 +106,9 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_stream", Stream, core_waits);
     of!(r, "yse_stream", Stream, tl_latch);
     of!(r, "yse_stream", Stream, tl_b);
+    of!(r, "yse_stream", Stream, spot_seq);
+    of!(r, "yse_stream", Stream, spot_pub_ns);
+    of!(r, "yse_stream", Stream, spot_at_ns);
     of!(r, "yse_kpage", KPage, seq);
     of!(r, "yse_kpage", KPage, flush_gen);
     of!(r, "yse_kpage", KPage, generation => "gen");
@@ -127,6 +130,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_kpage", KPage, start_frame);
     of!(r, "yse_kpage", KPage, start_grid_ns);
     of!(r, "yse_kpage", KPage, start_period_ns);
+    of!(r, "yse_kpage", KPage, start_offset_ns);
     of!(r, "yse_start_answer", StartAnswer, seq);
     of!(r, "yse_start_answer", StartAnswer, at_ns);
     of!(r, "yse_start_answer", StartAnswer, leadin_ms);
@@ -235,6 +239,7 @@ fn the_rust_mirror_matches_the_c_layout() {
     of!(r, "yse_session", Session, cover_frames);
     of!(r, "yse_session", Session, holder_late_play_ns);
     of!(r, "yse_session", Session, late_play_reset);
+    of!(r, "yse_session", Session, render_input_ended);
     of!(r, "yse_session", Session, core_late_play_ns);
     of!(r, "yse_session", Session, holder_tick_ns);
     of!(r, "yse_msg", Msg, a);

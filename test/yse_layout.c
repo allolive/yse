@@ -21,8 +21,9 @@ int main(void)
 	OF(yse_stream, latch_seq); OF(yse_stream, latch); OF(yse_stream, owner); OF(yse_stream, ack_gen);
 	OF(yse_stream, latch_done); OF(yse_stream, rpos); OF(yse_stream, hide_next); OF(yse_stream, notified); OF(yse_stream, tl);
 	OF(yse_stream, promise_keep); OF(yse_stream, pr_seq); OF(yse_stream, pr_gen); OF(yse_stream, pr_wpos); OF(yse_stream, pr_e); OF(yse_stream, role); OF(yse_stream, core_waits); OF(yse_stream, tl_latch); OF(yse_stream, tl_b);
+	OF(yse_stream, spot_seq); OF(yse_stream, spot_pub_ns); OF(yse_stream, spot_at_ns);
 	SZ(yse_kpage); OF(yse_kpage, seq); OF(yse_kpage, flush_gen); OF(yse_kpage, gen); OF(yse_kpage, sync_state);
-	OF(yse_kpage, start_seq); OF(yse_kpage, start_kind); OF(yse_kpage, start_frame); OF(yse_kpage, start_grid_ns); OF(yse_kpage, start_period_ns);
+	OF(yse_kpage, start_seq); OF(yse_kpage, start_kind); OF(yse_kpage, start_frame); OF(yse_kpage, start_grid_ns); OF(yse_kpage, start_period_ns); OF(yse_kpage, start_offset_ns);
 	SZ(yse_start_answer); OF(yse_start_answer, seq); OF(yse_start_answer, at_ns); OF(yse_start_answer, leadin_ms); OF(yse_start_answer, leadin_cfg_ms);
 	OF(yse_kpage, display_mode); OF(yse_kpage, session_active); OF(yse_kpage, aim_ns); OF(yse_kpage, t_vblank_mono_ns);
 	OF(yse_kpage, pts_us); OF(yse_kpage, clock_us); OF(yse_kpage, clock_raw_ns); OF(yse_kpage, clock_speed);
@@ -49,7 +50,7 @@ int main(void)
 	OF(yse_session, be); OF(yse_session, card_hdmi); OF(yse_session, card_surround71); OF(yse_session, soc_family); OF(yse_session, card_ready); OF(yse_session, delta_seq); OF(yse_session, delta_prev); OF(yse_session, card_caps);
 	OF(yse_session, holder_late); OF(yse_session, holder_run); OF(yse_session, core_late); OF(yse_session, core_run);
 	OF(yse_session, dry_events); OF(yse_session, dry_frames); OF(yse_session, cover_frames);
-	OF(yse_session, holder_late_play_ns); OF(yse_session, late_play_reset); OF(yse_session, core_late_play_ns); OF(yse_session, holder_tick_ns);
+	OF(yse_session, holder_late_play_ns); OF(yse_session, late_play_reset); OF(yse_session, render_input_ended); OF(yse_session, core_late_play_ns); OF(yse_session, holder_tick_ns);
 	SZ(yse_msg); OF(yse_msg, a); OF(yse_msg, b); OF(yse_msg, caps);
 	SZ(yse_render); OF(yse_render, floor_us); OF(yse_render, ring_frames); OF(yse_render, ring_off); OF(yse_render, map_len); OF(yse_render, w);
 	OF(yse_render, rel); OF(yse_render, cut_seq); OF(yse_render, closed); OF(yse_render, cut_to); OF(yse_render, r);

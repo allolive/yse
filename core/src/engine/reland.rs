@@ -81,15 +81,20 @@ pub fn live(pump: &mut Pump, ro: &mut RenderOut, inp: &dyn crate::pump::Input, d
     if ro.vs.is_some() || ro.hold.is_some() || ro.off_hold || ro.cut_pending || ro.orphan {
         return Live::Wait("held");
     }
-    if !ro.reland_slot_free() {
-        return Live::Wait("the renderer not past the record 16 back");
-    }
     let rate = ro.rate;
     let h_was = plugin_hide(pump, inp) + pump.hide_shift;
     let h_now = h_frames(delta, vs_offset_ns, rate);
     let dh = h_now - h_was;
+    // (an offset that moves the content by no whole frame cuts nothing: no record, its slot
+    // left to a re-land that moves something)
+    if dh == 0 {
+        return Live::None("the offset moves the content by no whole frame");
+    }
+    if !ro.reland_slot_free() {
+        return Live::Wait("the renderer not past the record 16 back");
+    }
     // the tail is the end of a fade already when nothing was written since the last cut
-    let faded = pump.iec || dh == 0 || ro.faded_at == Some(ro.core_w);
+    let faded = pump.iec || ro.faded_at == Some(ro.core_w);
     let mut fade = 0;
     if !faded {
         let want = fade_frames(rate);
@@ -360,6 +365,18 @@ mod tests {
         p.finish_fill(0, &mut ro);
         assert_eq!(p.landed, Some((4, w_cut, 0)));
         assert_eq!(ro.core_w, w_cut + 1440, "the whole H once, nothing of the shift again");
+    }
+
+    /// An offset that moves H by no whole frame (here 10 us at 48 kHz) cuts nothing and writes
+    /// no record: a LIVE record of 0 frames took one of the 16 slots a renderer must be past
+    #[test]
+    fn an_offset_of_no_whole_frame_takes_no_record() {
+        let (mut p, mut ro, inp) = rig(0, 48000);
+        landed(&mut p, &mut ro, &inp, 2000);
+        let (w0, seq0) = (ro.core_w, ro.last_reland().map(|r| r.0));
+        let r = live(&mut p, &mut ro, &inp, Some(0.0), 10_000, PROTO);
+        assert!(matches!(r, Live::None(_)), "{r:?}");
+        assert_eq!((ro.core_w, p.hide_shift, ro.last_reland().map(|r| r.0)), (w0, 0, seq0), "nothing cut, no record");
     }
 
     /// Nothing re-lands for a proto-4 renderer, nor before the stream's landing, and a latch

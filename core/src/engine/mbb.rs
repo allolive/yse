@@ -376,6 +376,9 @@ impl Engine {
                     main.write_silence((t.rd - j) as usize, &mut pre.ro);
                 }
                 pre.j0 = t.rd;
+                // (the rounding of j, not of j0: ring frame core_w carries frame j's place
+                // whether j or the silence standing for it is there, the frames to j0 after it
+                // in their own places)
                 pre.land_err = j as f64 - told;
                 pre.tee = Some(t);
                 pre.ro.reanchor();

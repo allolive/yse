@@ -1029,7 +1029,18 @@ static void relands(struct ring *g)
 	uint32_t q = atomic_load_explicit(&h->reland_seq, memory_order_acquire);
 	while (g->rl_seen != q) {
 		uint32_t s = g->rl_seen + 1;
-		struct yse_reland r = h->reland[s % YSE_RELANDS];
+		struct yse_reland r;
+		memcpy(&r, (const void *)&h->reland[s % YSE_RELANDS], sizeof(r));
+		/* (README.md, "The live re-land": record s's only while reland_seq, read again after
+		 * it, is under s + YSE_RELANDS - 1; else the core wrote the slot under the read) */
+		atomic_thread_fence(memory_order_acquire);
+		uint32_t n = atomic_load_explicit(&h->reland_seq, memory_order_relaxed);
+		if (n - s >= YSE_RELANDS - 1) {
+			LOG("DEFECT reland %u overwritten under the read (reland_seq %u): the newest taken", s, n);
+			g->rl_seen = n - 1;
+			q = n;
+			continue;
+		}
 		LOG("reland %u kind %u mark %llu count %lld vs %lld at %llu", s, r.kind, (unsigned long long)r.mark, (long long)r.count,
 		    (long long)r.vs_offset_ns, (unsigned long long)now_raw());
 		if (r.kind == YSE_RELAND_LIVE && !g->rl_pend) {

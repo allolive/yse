@@ -2816,6 +2816,12 @@ impl Engine {
         if let Some(w) = self.spot_wait.take() {
             log!("timed start {}: replaced by {seq} before it was answered", w.seq);
         }
+        // (the first frame before the clock's start is not one the player can be asked for: its
+        // clock reads the start value at at_ns, before which it shows nothing; played from the
+        // clock's start, and said)
+        if self.start_offset < 0 {
+            log!("timed start {seq}: its offset {:.3} ms is before the clock's start: the first frame at the clock's start", self.start_offset as f64 / 1e6);
+        }
         let offset = self.start_offset.max(0) as u64;
         let mut ready = 0u64;
         let mut takers = [0usize; crate::shm::MAX_STREAMS];
