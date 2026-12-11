@@ -196,6 +196,9 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("hold_replay", offset_of!(Backend, hold_replay)),
         ("hw_frac_mframes", offset_of!(Backend, hw_frac_mframes)),
         ("hold_pad", offset_of!(Backend, hold_pad)),
+        ("place_seq", offset_of!(Backend, place_seq)),
+        ("place_from", offset_of!(Backend, place_from)),
+        ("place_at", offset_of!(Backend, place_at)),
     ] {
         r.push((format!("yse_backend.{n}"), o));
     }

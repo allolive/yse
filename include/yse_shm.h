@@ -502,6 +502,17 @@ struct yse_backend {
 	 * that, so the delay told while stopped is long by the pad it did not need until the
 	 * release, and exact from then on. hold_lead stays what was heard past the stop */
 	YSE_ATOMIC(int64_t) hold_pad;
+	/* core-written with a commit (under cseq): a placement. The core frame at place_from goes
+	 * at DMA frame place_at: the holder takes the core frames before it as they come, then
+	 * pads up to place_at, or takes back its own pads past it (never a core frame, never
+	 * inside its rewind margin: then the frame goes as early as the DMA allows, said).
+	 * place_seq moves with each placement; place_at 0 is none (an open writes it). The frame
+	 * lands where the core placed it however many holder ticks pass between the core's read
+	 * of the DMA and its commit: a placement told as "after the frames written" moves by each
+	 * pad the holder adds in between */
+	uint32_t place_seq;
+	uint64_t place_from;
+	uint64_t place_at;
 };
 
 struct yse_stream_slot {

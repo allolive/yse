@@ -44,6 +44,14 @@ fn fault_beside_order0() -> bool {
     *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "beside-order0"))
 }
 
+/// YSE_CORE_FAULT=beside-slow-place (the rig): a placement's tick outlasts the holder's next
+/// tick between its read of the DMA and its commit (two holder ticks asleep there), as a tick
+/// whose work (a resampled first write of the pipeline target) or wakeup runs past the holder's
+fn fault_beside_slow_place() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("YSE_CORE_FAULT").is_ok_and(|v| v == "beside-slow-place"))
+}
+
 /// the HDMI copy of a player stream on the renderer route
 pub(super) struct Beside {
     /// the backend: posted (OPEN) until `opened`
@@ -527,6 +535,9 @@ impl Engine {
                 b.next = None;
             }
         }
+        // the first frame placed again in this tick (its instant moved before it played): what
+        // the HDMI holds past its driver point goes with the placement's commit
+        let mut again = false;
         if let Some(n) = b.next
             && before_stop(n, b)
             && n < b.end
@@ -558,12 +569,16 @@ impl Engine {
                     let why = Cause::of(&tl, u.w, h_total, delta, c.rout.as_ref()).since(&u.on);
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played ({why}): placed again", -d / 1e6, u.w);
                     b.unheard = None;
-                    let w = out.written();
-                    crate::pump::Output::commit(out, b.end, b.generation, 0, Some(w), 0);
                     (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
-                    return;
+                    again = true;
                 }
             }
+        }
+        if let Some(n) = b.next
+            && before_stop(n, b)
+            && n < b.end
+        {
+            let d = displacement_ns(t_next, due_ns(&tl, n as f64 + b.frac, h_total, delta));
             if b.trims {
                 self.trim.residual_measured(0.0, d, now);
             } else if !b.iec {
@@ -589,24 +604,45 @@ impl Engine {
             }
         }
         if b.next.is_none() {
-            let exact = frame_due_at(&tl, t_next, h_total, delta);
+            // The first frame goes at a DMA frame named in the commit (yse_shm.h place_at), the
+            // holder padding up to it or taking back its pads past it: told as "after what is
+            // written", it moved by each pad the holder added between this read of the DMA and
+            // the commit (a tick's work outlasting the holder's next tick: the next tick saw it
+            // a tick late, placed it again, and so on for as long as the two ticks kept their
+            // phase). It goes no earlier than the frames written (none, placed again: the cut
+            // takes them), nor than the holder's next tick can still reach
+            let x_now = x_hw + now.saturating_sub(ns) as f64 / npf;
+            let reach = (self.cfg.holder_tick_ns + self.cfg.holder_late_ns + crate::shm::CUT_MARGIN_NS) as f64 / npf;
+            let earliest = if again { (x_now + reach).ceil() as u64 } else { next_at };
+            let t_first = ns as f64 + (earliest as f64 - x_hw + fifo) * npf;
+            let exact = frame_due_at(&tl, t_first, h_total, delta);
             // never a frame before the oldest kept, nor one written already (a resume, or the
             // frames running out at the stream's end, goes on from the first not written, its
             // instant ahead: silence up to it); a frame whose instant passed is not played late
             let mut w = exact.ceil().max(b.first.max(b.unwritten) as f64) as u64;
+            // (placed again with nothing to place yet: the cut goes now, the frames it takes
+            // written again when they are placed)
+            let cut_now = |out: &mut BeOut| {
+                if again {
+                    let at = out.written();
+                    crate::pump::Output::commit(out, b.end, b.generation, 0, Some(at), 0);
+                }
+            };
             if b.iec {
                 match b.burst_at_or_after(w) {
                     Some(k) => w = k,
-                    None => return, // its next burst not written yet
+                    None => return cut_now(out), // its next burst not written yet
                 }
             }
             if w >= b.end || !before_stop(w, b) {
-                return; // its frame not written yet, or a latch before it not applied yet
+                return cut_now(out); // its frame not written yet, or a latch before it not applied yet
             }
-            let lead = (w as f64 - exact).round().max(0.0) as usize;
-            if lead > 0 {
-                beside_silence(b, out, pump, lead);
+            let lead = (w as f64 - exact).round().max(0.0) as u64;
+            let at = earliest + lead;
+            if fault_beside_slow_place() {
+                std::thread::sleep(std::time::Duration::from_nanos(2 * self.cfg.holder_tick_ns));
             }
+            out.commit_placed(w, b.generation, again, at);
             (b.next, b.frac) = (Some(w), 0.0);
             if !b.joined {
                 b.joined = true;
@@ -616,8 +652,8 @@ impl Engine {
                 self.trim.reanchor();
             }
             b.follow.reanchor();
-            b.unheard = Some(Unheard { slot: next_at + lead as u64, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
-            log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_next - now as f64) / 1e6);
+            b.unheard = Some(Unheard { slot: at, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
+            log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_first - now as f64) / 1e6);
         }
         let Some(n) = b.next else { return };
         let limit = b.stop_at.map_or(b.end, |(at, _)| at.min(b.end));
@@ -928,6 +964,12 @@ fn dma_next(be: *mut Backend, written: u64) -> Option<u64> {
         let (r, end) = core_pos(be)?;
         let appl = unsafe { (*be).hw_appl.load(Ordering::Acquire) };
         if core_pos(be) == Some((r, end)) {
+            // a placement not taken yet: its frames go where it put them
+            if let Some((from, at)) = crate::engine::placement(be, r)
+                && written >= from
+            {
+                return Some(at + (written - from));
+            }
             return Some(end.max(appl) + (written - r));
         }
     }

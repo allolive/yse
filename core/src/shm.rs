@@ -392,6 +392,11 @@ pub struct Backend {
     /// holder-written with hold_lead: frames past it the release puts before the first held
     /// frame, in thousandths (yse_shm.h)
     pub hold_pad: AtomicI64,
+    /// core-written under cseq: a placement, core frame place_from at DMA frame place_at
+    /// (yse_shm.h); place_at 0 is none
+    pub place_seq: u32,
+    pub place_from: u64,
+    pub place_at: u64,
 }
 
 /// a card control the holder sets before a backend's prepare

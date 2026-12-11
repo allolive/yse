@@ -339,6 +339,7 @@ struct hbe {
 	int tail_open;          /* the DMA ends inside a core unit (a burst copied in part) */
 	int cut_pending;        /* a cut waits for that unit to be completed */
 	uint64_t cut_from;
+	uint32_t place_seen;    /* the core's last placement taken (place_seq) */
 	uint64_t pad_phase;   /* IEC: frames into the current pad slot */
 	/* the core frames of the DMA since the last pad or cut, contiguous: the
 	 * appl and core positions where they start and where the next follows */
@@ -347,7 +348,7 @@ struct hbe {
 	/* the soft hold (yse_shm.h) */
 	uint32_t hold_seen;
 	int hold_active;
-	int hold_placed;      /* released: the first held frames are placed, no promise cut before them */
+	int hold_placed;      /* released (or the core's placement taken): the first frames are placed, no promise cut before them */
 	/* released: the stream goes on (the release is the clock's restart), and
 	 * one still paused then is about to: its frames follow the held ones, so
 	 * no carrier is padded behind them as for a pause, only as for a late
@@ -490,8 +491,8 @@ static void session_create(void)
 
 /* the backend's core-written state, consistent */
 struct cview {
-	uint32_t c_gen, latch_applied, cut_seq, write_closed, any_boundary;
-	uint64_t core_w, c_e, cut_from;
+	uint32_t c_gen, latch_applied, cut_seq, write_closed, any_boundary, place_seq;
+	uint64_t core_w, c_e, cut_from, place_from, place_at;
 	int64_t hide_shift;
 };
 
@@ -545,6 +546,9 @@ static int cview_read(struct yse_backend *b, struct cview *v)
 		t.c_e = b->c_e;
 		t.cut_from = b->cut_from;
 		t.hide_shift = b->hide_shift;
+		t.place_seq = b->place_seq;
+		t.place_from = b->place_from;
+		t.place_at = b->place_at;
 		atomic_thread_fence(memory_order_acquire);
 		if (atomic_load_explicit(&b->cseq, memory_order_relaxed) == s1) {
 			*v = t;
@@ -1583,6 +1587,7 @@ static int be_open_finish(int i)
 	 * done (the core's next landing here waits for cut_done = cut_seq; a cut seen and left
 	 * undone held it 2 s, the box 12-05) */
 	h->cut_seen = b->cut_seq;
+	h->place_seen = b->place_seq;
 	atomic_store(&b->cut_done, h->cut_seen);
 	cutlog_note(i, CE_OPEN, b->cut_seq, b->cut_from);
 	/* the last consistent view, for a first read found torn (the core inside a commit there, off
@@ -2108,6 +2113,36 @@ static void place_pads(int i)
 		h->place_to = 0;
 }
 
+/* a placement (yse_shm.h place_at), its frame next in the core ring: the pads before it up to
+ * place_at, or its own pads past it taken back (never a core frame, never inside the rewind
+ * margin: then as early as the DMA allows, said). A bitstream's pads are whole pause bursts:
+ * up to the last that fits, as a release places (hold_end) */
+static void place_apply(int i, const struct cview *v)
+{
+	struct yse_backend *b = &S->be[i];
+	struct hbe *h = &hb[i];
+	h->place_seen = v->place_seq;
+	h->hold_placed = 1; /* no promise cut before it (cleared once its frames are read) */
+	uint64_t at = v->place_at;
+	if (h->appl > at)
+		cut_dma_to(i, at > h->appl_core_end ? at : h->appl_core_end);
+	if (h->appl > at) {
+		/* (a bitstream's DMA goes back to a unit start: up to a pause burst past it is that) */
+		if (h->appl - at >= (b->iec && h->rep ? h->rep : 1))
+			LOG("backend %d: a placement %.2f ms late: the DMA no longer goes back to it", i, (double)(h->appl - at) * 1e3 / b->rate);
+		return;
+	}
+	uint64_t n = at - h->appl;
+	if (b->iec && h->rep)
+		n = n / h->rep * h->rep;
+	DBG("backend %d: placement %u: core frame %llu at DMA frame %llu, %llu frames of pads before it (pointer %llu)", i, v->place_seq,
+	    (unsigned long long)v->place_from, (unsigned long long)at, (unsigned long long)n, (unsigned long long)h->hw_total);
+	if (n) {
+		h->place_to = h->appl + n;
+		place_pads(i);
+	}
+}
+
 /* the timed start's lead-in: the core frames before the first held frame,
  * still in the core ring (the core chose them inside it), are taken again:
  * core_r moves back, the release places the first of them, the held frames
@@ -2541,8 +2576,9 @@ static void be_service(int i)
 	}
 	hold_service(i);
 	/* the first frames after a carrier: pads past the promise go first
-	 * (not after a release: the first held frame is placed already) */
-	if (h->started && !h->cut_pending && !h->hold_active && !h->hold_placed && v.core_w > atomic_load(&b->core_r) &&
+	 * (not after a release, nor with the core's placement: the first frame is placed already) */
+	if (h->started && !h->cut_pending && !h->hold_active && !h->hold_placed && v.place_seq == h->place_seen &&
+	    v.core_w > atomic_load(&b->core_r) &&
 	    h->appl > h->appl_core_end)
 		promise_cut(i);
 	uint64_t fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
@@ -2554,12 +2590,21 @@ static void be_service(int i)
 		cr = v.core_w - b->ring_frames;
 		unread = b->ring_frames;
 	}
+	/* the core's placement: its frame goes where it was placed, the frames before it first */
+	int placing = v.place_seq != h->place_seen && v.place_at && !h->cut_pending && !h->hold_active;
+	if (placing && cr > v.place_from)
+		h->place_seen = v.place_seq; /* a cut took the ring past it: nothing of it to place */
+	else if (placing && cr == v.place_from)
+		place_apply(i, &v);
+	placing = v.place_seq != h->place_seen;
 	if (h->place_to && !h->cut_pending) {
 		place_pads(i);
 		fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
 		room = b->buffer_frames > fill ? b->buffer_frames - fill : 0;
 	}
 	uint64_t n = unread < room ? unread : room;
+	if (placing && n > v.place_from - cr)
+		n = v.place_from - cr;
 	if (h->cut_pending || h->hold_active || h->place_to)
 		n = 0;
 	if (n) {
@@ -2574,6 +2619,11 @@ static void be_service(int i)
 		room -= c;
 		fill += c;
 		unread -= c;
+		if (placing && cr + c == v.place_from) {
+			place_apply(i, &v);
+			fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
+			room = b->buffer_frames > fill ? b->buffer_frames - fill : 0;
+		}
 	}
 	if (!h->hold_active && !h->place_to && (n || !unread))
 		h->hold_placed = 0;

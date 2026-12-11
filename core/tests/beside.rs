@@ -273,9 +273,30 @@ fn a_renderer_resuming_early_keeps_the_hdmi_on_its_instant() {
     seek_and_pause("beside_resume_early", &["--resume-late-ms", "-6"], Some(false));
 }
 
+/// A placement whose tick outlasts the holder's next tick between its read of the DMA and its
+/// commit (YSE_CORE_FAULT=beside-slow-place): the holder pads once more before it sees the
+/// placement, and the first frame still goes where the core placed it (yse_shm.h place_at), so
+/// the copy is on its instant from the join, after the seek and after the pause, and is never
+/// placed again. Placed as "after what is written", each such placement moved by a holder tick
+/// of pads, the next tick placed it again and moved again: the copy never played (the rig's
+/// late resume 12-10, its core ticks run late by a phase that kept it so for seconds)
+#[test]
+fn a_placement_outlasting_the_holders_tick_keeps_the_hdmi_on_its_instant() {
+    seek_and_pause_env("beside_slow_place", &[], None, &[("YSE_CORE_FAULT", "beside-slow-place")]);
+}
+
 /// `late`: the stand-in goes on off the instant asked, late or early, and says it
 fn seek_and_pause(name: &str, extra: &[&str], late: Option<bool>) {
+    seek_and_pause_env(name, extra, late, &[]);
+}
+
+/// [`seek_and_pause`] with the core started with `env`
+fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&str, &str)]) {
     let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
+    if !env.is_empty() {
+        rig.reap_core();
+        rig.start_core_env(env);
+    }
     let page = rig.page.display().to_string();
     let mut stub = rig.stub_spawn("r", &[&["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"], extra].concat());
     wait_for(&rig, "core.log", "renderer attached", 1, 5);

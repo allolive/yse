@@ -319,6 +319,14 @@ pub(crate) fn hw_line(be: *mut Backend) -> (f64, u64) {
     (0.0, 0)
 }
 
+/// a backend's last placement while the holder has not taken its frame yet (`r`, its core
+/// read position, at or before it): (the core frame placed, the DMA frame it goes at). The
+/// fields are the core's own (written under cseq by this thread)
+pub(crate) fn placement(be: *mut Backend, r: u64) -> Option<(u64, u64)> {
+    let (from, at) = (rd!(be, place_from), rd!(be, place_at));
+    (at != 0 && r <= from).then_some((from, at))
+}
+
 /// a backend's core read position and the DMA position after its last core frame, the pair
 /// the holder publishes under hw_seq (`pub_core_pos`); None if it is mid-write throughout
 pub(crate) fn core_pos(be: *mut Backend) -> Option<(u64, u64)> {
@@ -370,6 +378,12 @@ impl Output for BeOut {
         // go in, or were told (and then are in the delay, not the pipeline)
         let appl = be.hw_core_end.load(Ordering::Acquire);
         let moved = if ns != 0 { (now_raw_ns().saturating_sub(ns) as u128 * self.rate as u128 / 1_000_000_000) as u64 } else { 0 };
+        // a placement the holder has not taken yet: the frames from it end where it put them
+        if let Some((from, at)) = placement(self.be, be.core_r.load(Ordering::Acquire))
+            && self.core_w >= from
+        {
+            return (at + (self.core_w - from)).saturating_sub(hw + moved);
+        }
         let dma = appl.saturating_sub(hw + moved);
         ring + dma
     }
@@ -396,7 +410,7 @@ impl Output for BeOut {
         self.write_frames(b);
     }
     fn commit(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
-        self.commit_frames(c_e, generation, applied, cut_from, hide_shift);
+        self.commit_frames(c_e, generation, applied, cut_from, hide_shift, None);
     }
 }
 
@@ -423,10 +437,23 @@ impl BeOut {
         }
         self.core_w += frames;
     }
-    fn commit_frames(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64) {
+    /// a commit that places: the core frame written next goes at DMA frame `at` (yse_shm.h
+    /// place_at), whatever the holder adds before it sees this commit; with a cut, what the
+    /// backend holds past its driver point goes first
+    pub(crate) fn commit_placed(&mut self, c_e: u64, generation: u32, cut: bool, at: u64) {
+        let w = self.core_w;
+        self.commit_frames(c_e, generation, 0, cut.then_some(w), 0, Some((w, at)));
+    }
+    fn commit_frames(&mut self, c_e: u64, generation: u32, applied: u32, cut_from: Option<u64>, hide_shift: i64, place: Option<(u64, u64)>) {
         let be = self.be;
         let w = self.core_w;
         seq_write(unsafe { &(*be).cseq }, || {
+            if let Some((from, at)) = place {
+                wr!(be, from, place_from);
+                wr!(be, at.max(1), place_at);
+                let q = rd!(be, place_seq).wrapping_add(1);
+                wr!(be, q, place_seq);
+            }
             wr!(be, w, core_w);
             fault_die_in_commit();
             wr!(be, c_e, c_e);
@@ -1577,6 +1604,7 @@ impl Engine {
         wr!(be, (YSE_RING_BYTES as usize / fb) as u32, ring_frames);
         seq_write(unsafe { &(*be).cseq }, || {
             wr!(be, 0u64, core_w);
+            wr!(be, 0u64, place_at);
             wr!(be, 0u32, write_closed);
             wr!(be, (!class.iec) as u32, any_boundary);
         });
