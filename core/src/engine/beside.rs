@@ -87,6 +87,9 @@ pub(super) struct Beside {
     follow: crate::resample::Follow,
     /// the renderer's speed asked while the HDMI leads (a bitstream on a clock no trim reaches)
     vs_follow: crate::resample::Follow,
+    /// the holder's pad frames on the backend when last read (`pad_total`): silence it put into
+    /// the copy's stream steps the copy's displacement, which is not its clock's drift
+    pads_seen: u64,
     /// the player is told from the copy's clock (`hdmi_leads`)
     leads: bool,
     /// the copy stopped (a pause, the player's frames run out): placed again when it goes on
@@ -310,6 +313,7 @@ impl Engine {
             frac: 0.0,
             follow: Default::default(),
             vs_follow: Default::default(),
+            pads_seen: 0,
             leads: false,
             held: false,
             align: false,
@@ -500,6 +504,21 @@ impl Engine {
             return;
         }
         let Some(next_at) = dma_next(be, out.written()) else { return };
+        // The holder padded (the core's frames ran out before the DMA: a tick held past the
+        // lead, or a placement's own lead): the copy's displacement stepped by that silence. It
+        // is followed as any displacement, but the step is not the clock's drift: the drift is
+        // measured from here, as at a placement. Measured across it, a 5 ms step read as 0.05
+        // of drift over its 100 ms window, filtered over TAU_DRIFT_S to some 200 ppm the clock
+        // never had: the speed caught the step up and ran on past the instant, 15 frames late
+        // and still 11 four seconds later (the rig, a 15 ms tick after a seek)
+        let pads = unsafe { (*be).pad_total.load(Ordering::Acquire) };
+        if pads != b.pads_seen {
+            b.pads_seen = pads;
+            b.follow.reanchor();
+            if b.trims {
+                self.trim.reanchor();
+            }
+        }
         let m = unsafe { (*be).fifo_live_mframes.load(Ordering::Acquire) };
         let fifo = if m != 0 { m as f64 / 1000.0 } else { rd!(be, fifo_frames) as f64 };
         let npf = 1e9 / b.rate as f64;

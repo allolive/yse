@@ -219,6 +219,16 @@ pub fn time_error_mean(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) 
 }
 
 fn time_error_samples(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> Vec<f64> {
+    time_error_series_h(p, log, keep, h).into_iter().map(|(_, e)| e).collect()
+}
+
+/// [`time_errors`]' errors one by one, each with its sample's instant (t1, CLOCK_MONOTONIC_RAW
+/// ns), in the order the player took them
+pub fn time_error_series(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool) -> Vec<(u64, f64)> {
+    time_error_series_h(p, log, keep, |_| 0.0)
+}
+
+fn time_error_series_h(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h: impl Fn(u64) -> f64) -> Vec<(u64, f64)> {
     let mut v = Vec::new();
     for s in &log.samples {
         if !keep(s.t1) {
@@ -235,7 +245,7 @@ fn time_error_samples(p: &Played, log: &ClientLog, keep: impl Fn(u64) -> bool, h
         if std::env::var_os("YSE_DUMP").is_some() {
             eprintln!("time t {} written {} told {} err {err:.2}", s.t1, s.written, s.delay);
         }
-        v.push(err);
+        v.push((s.t1, err));
     }
     v
 }

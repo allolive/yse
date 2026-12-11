@@ -7,7 +7,7 @@
 //! Sound off. Both fakes run on one clock (30 ppm off the player's: no clock trim on the rig,
 //! and the HDMI's drift is the trim's on the box), so what is measured is the placement.
 mod common;
-use common::hold::{time_error_mean, time_errors, time_errors_h};
+use common::hold::{time_error_mean, time_error_series, time_errors, time_errors_h};
 use common::*;
 use std::time::{Duration, Instant};
 
@@ -285,6 +285,99 @@ fn a_renderer_resuming_early_keeps_the_hdmi_on_its_instant() {
 #[test]
 fn a_placement_outlasting_the_holders_tick_keeps_the_hdmi_on_its_instant() {
     seek_and_pause_env("beside_slow_place", &[], None, &[("YSE_CORE_FAULT", "beside-slow-place")]);
+}
+
+/// A core tick held 15 ms (test/late_shim.c, once, 1 s after the seek), longer than the
+/// stand-in's 10 ms lead: the holder pads the HDMI copy's DMA and the copy comes back off its
+/// instant by the stall less the lead. It is not placed again for that (a cut and a new
+/// placement would be a second gap); its speed takes it back, at most 0.2 %
+/// (`resample::MOST`): about the step over 0.2 %, well under the 30 s allowed, and from there
+/// it stays on its instant to the end. The step went into the speed's drift estimate as some
+/// 190 ppm the clock never had: the copy ran 15 frames past its instant and was 11 off still
+/// at the end of the run. The copy's speed by whole frames (YSE_CORE_FAULT=beside-order0), so
+/// what it played is read from the content's tags
+#[test]
+fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
+    let Some(mut rig) = Rig::new("beside_stall_catch_up", &fakes(), CORE).rt() else { return };
+    let shim = build_dir().join("late_shim.so").display().to_string();
+    let at_file = rig.run.join("late_tick_at");
+    let at_path = at_file.display().to_string();
+    rig.reap_core();
+    // (its speed by whole frames: the content's tags stay whole, when each was heard read)
+    rig.start_core_env(&[("LD_PRELOAD", &shim), ("YSE_LATE_TICK_US", "15000"), ("YSE_LATE_TICK_AT_FILE", &at_path), ("YSE_CORE_FAULT", "beside-order0")]);
+    let page = rig.page.display().to_string();
+    let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
+    wait_for(&rig, "core.log", "renderer attached", 1, 5);
+    // the stall's instant: the seek (1.5 s into the client's run) and 1 s more, the copy
+    // placed again after the seek and on its instant by then
+    let raw = || {
+        let mut t = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+        // SAFETY: a valid timespec to fill
+        unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC_RAW, &mut t) };
+        t.tv_sec as u64 * 1_000_000_000 + t.tv_nsec as u64
+    };
+    std::fs::write(&at_file, format!("{}\n", raw() + 2_500_000_000)).unwrap();
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "17", "--page", &page, "--script", "1.5:flush"]].concat());
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let _ = stub.kill();
+    let _ = stub.wait();
+    let core = rig.read("core.log");
+    rig.stop();
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("late_shim")).collect::<Vec<_>>().join("\n"));
+    let stall_line = core.lines().find(|l| l.contains("late_shim: a core tick woke")).unwrap_or_else(|| panic!("no stall injected: {core}"));
+    let num = |after: &str, before: &str| stall_line.split(after).nth(1).and_then(|r| r.split(before).next()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap();
+    let (stall, held_us) = (num("woke at ", " ns"), num("held ", " us"));
+    let flush = log.events.iter().find(|e| e.0 == "flush").map(|e| e.2).unwrap_or_else(|| panic!("no flush event: {:?}", log.events));
+    let end = log.samples.last().map(|s| s.t1).unwrap();
+    // the stall where it was meant: after the seek's placement, with most of the run after it
+    assert!(stall > flush + 200_000_000 && stall + 8_000_000_000 < end, "the stall {} ms after the seek, {} ms before the end", (stall as i64 - flush as i64) / 1_000_000, (end as i64 - stall as i64) / 1_000_000);
+    // longer than the lead, or this is not the case
+    assert!(held_us > 10_000, "the tick held {held_us} us, not past the 10 ms lead");
+    let inst = rig.output();
+    let hdmi = Played::new(&played_on(&inst, "yfake_a"));
+    let vs = Played::new(&played_on(&inst, "yfake_c"));
+    // a sample tells the frame the player writes next, heard its told delay later: the stall
+    // reaches the samples from its instant less that
+    let rate = 48000.0;
+    let ahead = log.samples.iter().map(|s| s.delay).max().unwrap_or(0) as f64 / rate * 1e9;
+    let reach = stall - ahead as u64;
+    // on its instant between the seek's placement and the stall
+    let (bn, _, bmax) = time_errors(&hdmi, &log, |t| t > flush + 200_000_000 && t < reach);
+    assert!(bn >= 5 && bmax < HDMI_EXACT_FRAMES, "before the stall: {bn} {bmax}");
+    // not placed again for the stall
+    assert!(!core.contains("DEFECT"), "{core}");
+    let moved: Vec<&str> = core.lines().filter(|l| l.contains("HDMI alongside: its instant moved ")).collect();
+    assert!(moved.is_empty(), "placed again: {moved:#?}");
+    let after = time_error_series(&hdmi, &log, |t| t >= reach);
+    let (_, peak) = after.iter().fold((0u64, 0.0f64), |m, &(t, e)| if e.abs() > m.1.abs() { (t, e) } else { m });
+    // displaced (the stall reached the HDMI), never by more than the stall itself
+    assert!(peak.abs() >= HDMI_EXACT_FRAMES && peak.abs() <= held_us as f64 * rate / 1e6, "after the stall at most {peak:.1} frames off (held {held_us} us)");
+    // back on its instant: from the first sample after which none is off it again to the end
+    // (the speed walks the last of the step out over TAU_S, so the edge of the bound is crossed
+    // inside the reads' own spread: the first sample inside it is not yet "back")
+    let last_off = after.iter().rposition(|&(_, e)| e.abs() >= HDMI_EXACT_FRAMES).unwrap();
+    let back = after.get(last_off + 1).map(|&(t, _)| t).unwrap_or_else(|| panic!("never back on its instant after {peak:.1} frames off: {after:?}"));
+    let took = (back - reach) as f64 / 1e9;
+    let at_most = peak.abs() / rate / yse_core::resample::MOST;
+    let stayed = (end - back) as f64 / 1e9;
+    let tail: Vec<f64> = after[last_off + 1..].iter().map(|&(_, e)| e).collect();
+    let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+    eprintln!("stall: held {held_us} us, the copy {peak:+.1} frames off at worst, back on its instant {took:.2} s after it reached the samples (0.2 % all the way: {at_most:.2} s; 30 s allowed), on it the last {stayed:.2} s, {mean:+.2} frames on average");
+    assert!(took < 30.0, "back on its instant only {took:.2} s after the stall");
+    // and it stays there to the end, a long stretch of the run, centred on it: nothing left
+    // walking it back out (a drift learned from the step: past its instant and slowly back)
+    assert!(stayed >= 5.0 && tail.len() >= 100, "on its instant only the last {stayed:.2} s ({} samples)", tail.len());
+    assert!(mean.abs() < HDMI_EXACT_FRAMES - RENDER_EXACT_FRAMES, "on its instant {mean:+.2} frames off on average");
+    // the speed by whole frames: catching a late step up leaves out the step's frames, net of
+    // any given twice (the speed's last walk inside the reads' spread may go either way by a
+    // frame; running past the instant would give the overshoot twice on top); the renderer's
+    // output untouched
+    let (lost, twice, _) = holes(&hdmi);
+    let (_, vd, _) = holes(&vs);
+    eprintln!("stall: the copy left out {lost} frames, gave {twice} twice");
+    assert_eq!(vd, 0, "the renderer's output played twice");
+    let net = lost as f64 - twice as f64;
+    assert!((net - peak.abs()).abs() < HDMI_EXACT_FRAMES, "left out {lost} frames and {twice} twice for a step of {peak:.1}");
 }
 
 /// `late`: the stand-in goes on off the instant asked, late or early, and says it
