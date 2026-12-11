@@ -176,7 +176,7 @@ mod tests {
     /// player's frames tagged with their index (left) and 1000 (right)
     fn rig(h: i64, frames: u64) -> (Pump, RenderOut, MemIn) {
         let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
-        let ro = RenderOut::new(&f, 4, 0, 1, 10_000_000, 20_000_000, PROTO).unwrap();
+        let ro = RenderOut::new(&f, 4, 0, 1, 10_000_000, 20_000_000, PROTO, 1_000_000).unwrap();
         let mut inp = MemIn::new(4);
         let mut b = Vec::new();
         for i in 0..frames {

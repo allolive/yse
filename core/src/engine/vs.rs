@@ -89,7 +89,7 @@ impl Engine {
         let mut f = c.format();
         f.codec = Self::codec_of(&f);
         let fb = rd!(c.st, frame_bytes) as usize;
-        let ask = render::RingAsk { slot: s as u32, id: c.id, fmt: f, fb, lead_ns: r.lead_ns, declared_ns: r.declared_ns, proto: r.proto };
+        let ask = render::RingAsk { slot: s as u32, id: c.id, fmt: f, fb, lead_ns: r.lead_ns, declared_ns: r.declared_ns, proto: r.proto, tick_ns: self.cfg.tick_ns };
         let ro = match self.rings.take(ask)? {
             Ok(ro) => ro,
             Err(e) => {

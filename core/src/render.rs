@@ -689,8 +689,12 @@ pub struct RenderOut {
     repay_rate: f64,
     /// the repay's earlier lines (repay_t, repaid, repay_rate), oldest first: what was repaid by
     /// the read of a frame read before `repay_t` (`repaid_by`), kept back to the read of the
-    /// last frame the mapping told
+    /// last frame the mapping told, and never further back than the read of the oldest frame
+    /// the ring still holds (`owed_ask`). Made with room for a line each tick over that span
+    /// (`repay_room`), off the tick; full, its two oldest lines are made one (`repay_line`):
+    /// nothing allocated on the tick
     repay_past: VecDeque<(f64, f64, f64)>,
+    repay_room: usize,
     /// what was repaid (ns) by the read of the frame the timeline was last told for, its
     /// player's write point (`publish_timeline`): the frames before it are heard later than the
     /// told line says by what is repaid between their reads and its (`told_repay_ns`). None: a
@@ -856,8 +860,11 @@ pub const LAND_SAMPLES: usize = 16;
 
 impl RenderOut {
     /// a ring of `seconds` of the stream's format
-    pub fn new(fmt: &crate::route::StreamFormat, fb: usize, slot: u32, id: u32, lead_ns: i64, declared_ns: i64, proto: u32) -> io::Result<RenderOut> {
+    pub fn new(fmt: &crate::route::StreamFormat, fb: usize, slot: u32, id: u32, lead_ns: i64, declared_ns: i64, proto: u32, tick_ns: u64) -> io::Result<RenderOut> {
         let ring_frames = (fmt.rate as u64 * 3).max(4096);
+        // (the repay's lines over the reads of the frames the ring holds: one a tick, `owed_ask`,
+        // and the line those start from)
+        let repay_room = (ring_frames as u128 * 1_000_000_000 / fmt.rate.max(1) as u128).div_ceil(tick_ns.max(1) as u128) as usize + 1;
         let hdr_len = std::mem::size_of::<Render>().next_multiple_of(4096);
         let len = hdr_len + ring_frames as usize * fb;
         let name = std::ffi::CString::new("yse-render").unwrap();
@@ -958,7 +965,8 @@ impl RenderOut {
             repaid: 0.0,
             repay_t: 0.0,
             repay_rate: 0.0,
-            repay_past: VecDeque::new(),
+            repay_past: VecDeque::with_capacity(repay_room),
+            repay_room,
             told_repay: std::cell::Cell::new(None),
             speed: crate::trim::RenderRate::default(),
             extra_to: None,
@@ -1482,9 +1490,25 @@ impl RenderOut {
     fn repay_line(&mut self, t: f64, repaid: f64, rate: f64) {
         // (a tick that leaves the line as it ran keeps it: one line for a steady repay)
         if repaid != self.repaid_at(t) || rate != self.repay_rate {
+            if self.repay_past.len() >= self.repay_room {
+                self.repay_merge_oldest();
+            }
             self.repay_past.push_back((self.repay_t, self.repaid, self.repay_rate));
         }
         (self.repay_t, self.repaid, self.repay_rate) = (t, repaid, rate);
+    }
+
+    /// The two oldest lines made one, from the first's start to where the line after them
+    /// starts: exact at both ends, straight between (a line a tick: within the tick's own
+    /// change of rate there). Only when the lines kept fill their room, which a line each tick
+    /// over the ring's reads does not: the lines an event adds (`owe`, `placed_again`,
+    /// `rate_asked_elsewhere`) on the same ticks
+    fn repay_merge_oldest(&mut self) {
+        let (Some(&(t0, r0, _)), Some(&(_, _, rate1))) = (self.repay_past.front(), self.repay_past.get(1)) else { return };
+        let (t2, r2) = self.repay_past.get(2).map_or((self.repay_t, self.repaid), |l| (l.0, l.1));
+        let rate = if t2 > t0 { (r2 - r0) / (t2 - t0) } else { rate1 };
+        self.repay_past.pop_front();
+        self.repay_past[0] = (t0, r0, rate);
     }
 
     /// what was repaid by `t` (ns), all repays together: the last tick's, run on at the rate
@@ -1604,6 +1628,11 @@ impl RenderOut {
         let applied = self.rate_applied();
         let rate = if self.owed > 0.0 && applied != 0.0 { (applied - law).max(0.0) } else { 0.0 };
         self.repay_line(t, self.repaid + paid, rate);
+        // (no mapping told needs a line from before the read of the oldest frame the ring holds:
+        // the ring keeps every frame the renderer read and has not played out, `room`. Forgotten
+        // only at a mapping, a renderer that stops publishing them while something is owed kept
+        // a line a tick for as long as it lasted)
+        self.repay_forget_before(self.read_time(self.read_pos().saturating_sub(self.ring_frames) as f64, now));
         if self.owed > 0.0 { OWED } else { 0.0 }
     }
 
@@ -2128,6 +2157,8 @@ pub struct RingAsk {
     pub declared_ns: i64,
     /// the renderer's proto, the ring's
     pub proto: u32,
+    /// the core's tick (`Config::tick_ns`): the room the ring's repay lines are made with
+    pub tick_ns: u64,
 }
 
 enum RingJob {
@@ -2173,7 +2204,7 @@ impl RingMaker {
                 for j in jobs {
                     match j {
                         RingJob::Make(a) => {
-                            let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns, a.proto).inspect(|ro| ro.prefault());
+                            let r = RenderOut::new(&a.fmt, a.fb, a.slot, a.id, a.lead_ns, a.declared_ns, a.proto, a.tick_ns).inspect(|ro| ro.prefault());
                             if done.send((a, r)).is_err() {
                                 return;
                             }
@@ -2572,7 +2603,7 @@ mod tests {
 
     fn ro() -> RenderOut {
         let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
-        RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, PROTO).unwrap()
+        RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, PROTO, 1_000_000).unwrap()
     }
 
     fn map(r: &mut RenderOut, k: i64, t_k: u64, running: bool) {
@@ -2671,7 +2702,7 @@ mod tests {
     /// a renderer that keeps its latency, its fit measured: the ring written past the release
     fn kept_cut_ro(proto: u32) -> RenderOut {
         let f = StreamFormat { format: fmt::S16_LE, rate: 48000, channels: 2, iec: false, codec: codec::STEREO_PCM };
-        let mut r = RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, proto).unwrap();
+        let mut r = RenderOut::new(&f, 4, 0, 1, 10_000_000, 80_000_000, proto, 1_000_000).unwrap();
         r.keeps = true;
         r.write(&vec![0u8; 4800 * 4]);
         r.release(1_000_000_000);
@@ -3399,6 +3430,50 @@ mod tests {
         let heard = a.1 + (t as f64 - lat - a.0) / (b.0 - a.0) * (b.1 - a.1);
         let d_true = (t - t0) as f64 - lat - heard * npf;
         (worst, law.drift(), d_true / 1e6)
+    }
+
+    /// A release 6 ms late owed back (12 s at 500 ppm) by a renderer that plays the rate and
+    /// publishes no mapping all that while, the law's ask changing every tick (a line a tick):
+    /// the repay's lines stay within the room they were made with (the reads over the ring's
+    /// 3 s, a line a tick), never reallocated, and what was repaid by the read of a frame the
+    /// ring still holds is told on the line that ran then. Forgotten only at a mapping, they
+    /// grew a line a tick for the 12 s (12 000)
+    #[test]
+    fn a_repay_with_no_mapping_keeps_its_lines_bounded() {
+        let mut r = ro();
+        let npf = r.npf;
+        let room = r.repay_room;
+        let cap = r.repay_past.capacity();
+        assert!(room <= cap && room < 4000, "{room} {cap}");
+        let (step, t0) = (1_000_000u64, 2_000_000_000u64);
+        let (mut p, mut applied) = (0.0f64, 0.0f64);
+        let mut t = t0;
+        r.owe(6e6, t0);
+        let mut most = 0usize;
+        // (what was repaid by each tick as told then, and the frame read then)
+        let mut truth: Vec<(f64, f64, f64)> = Vec::new();
+        while t < t0 + 12_500_000_000 {
+            t += step;
+            p += step as f64 * (1.0 + applied) / npf;
+            r.h().r.store(p.floor() as u64, Ordering::Release);
+            unsafe { (*r.hdr).rate_applied_ppb.store((applied * 1e9).round() as i64, Ordering::Release) };
+            // (the law's own ask, a few ppm either way each tick)
+            let law = if (t / step) % 2 == 0 { 3e-6 } else { -2e-6 };
+            applied = law + r.owed_ask(t, law);
+            truth.push((t as f64, p.floor(), r.repaid_at(t as f64)));
+            most = most.max(r.repay_past.len());
+            assert_eq!(r.repay_past.capacity(), cap, "reallocated at {} s", (t - t0) as f64 / 1e9);
+        }
+        eprintln!("12.5 s of repay, no mapping: at most {most} lines kept (room {room})");
+        assert!(most <= room, "{most} lines, room {room}");
+        assert!(r.owed == 0.0 && (r.repaid_at(t as f64) - 6e6).abs() < 1e3, "{} {}", r.owed, r.repaid_at(t as f64));
+        // a frame the ring holds, read 1 s and 2.5 s ago (during the repay): told as repaid then
+        for back in [1_000_000_000u64, 2_500_000_000] {
+            let at = (t - back) as f64;
+            let &(_, k, want) = truth.iter().find(|x| x.0 >= at).unwrap();
+            let got = r.repaid_by_read(k, t);
+            assert!((got - want).abs() < 1e3, "{back}: {got} {want}");
+        }
     }
 
     /// A release measured 6 ms late, owed back at 500 ppm by a renderer that plays the rate,
