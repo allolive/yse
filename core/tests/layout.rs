@@ -301,6 +301,11 @@ fn the_rust_mirror_matches_the_c_layout() {
         ("YSE_PAD_HALF", YSE_PAD_HALF as usize),
         ("YSE_CUT_MARGIN_NS", CUT_MARGIN_NS as usize),
         ("YSE_CUT_SKIP_SAID", CUT_SKIP_SAID as usize),
+        // the promise: one formula in each, held equal (the holder pads to it, the core keeps it)
+        ("YSE_PROMISE_FRAMES(1000000, 48000)", promise_frames(1_000_000, 48000) as usize),
+        ("YSE_PROMISE_FRAMES(2000000, 44100)", promise_frames(2_000_000, 44100) as usize),
+        ("YSE_PROMISE_FRAMES(1500000, 192000)", promise_frames(1_500_000, 192000) as usize),
+        ("YSE_PROMISE_FRAMES(333333, 32000)", promise_frames(333_333, 32000) as usize),
     ] {
         r.push((k.to_string(), v));
     }
