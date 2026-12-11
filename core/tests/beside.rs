@@ -442,19 +442,6 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     // back on its instant: from the first sample after which none is off it again to the end
     // (the speed walks the last of the step out over TAU_S, so the edge of the bound is crossed
     // inside the reads' own spread: the first sample inside it is not yet "back")
-    let last_off = after.iter().rposition(|&(_, e)| e.abs() >= HDMI_EXACT_FRAMES).unwrap();
-    let back = after.get(last_off + 1).map(|&(t, _)| t).unwrap_or_else(|| panic!("never back on its instant after {peak:.1} frames off: {after:?}"));
-    let took = (back - reach) as f64 / 1e9;
-    let at_most = peak.abs() / rate / yse_core::resample::MOST;
-    let stayed = (end - back) as f64 / 1e9;
-    let tail: Vec<f64> = after[last_off + 1..].iter().map(|&(_, e)| e).collect();
-    let mean = tail.iter().sum::<f64>() / tail.len() as f64;
-    eprintln!("stall: held {held_us} us, the copy {peak:+.1} frames off at worst, back on its instant {took:.2} s after it reached the samples (0.2 % all the way: {at_most:.2} s; 30 s allowed), on it the last {stayed:.2} s, {mean:+.2} frames on average");
-    assert!(took < 30.0, "back on its instant only {took:.2} s after the stall");
-    // and it stays there to the end, a long stretch of the run, centred on it: nothing left
-    // walking it back out (a drift learned from the step: past its instant and slowly back)
-    assert!(stayed >= 5.0 && tail.len() >= 100, "on its instant only the last {stayed:.2} s ({} samples)", tail.len());
-    assert!(mean.abs() < HDMI_EXACT_FRAMES - RENDER_EXACT_FRAMES, "on its instant {mean:+.2} frames off on average");
     // the copy's content played on through the pads and the catch-up, read between its frames:
     // nothing left out, nothing played twice (the step is the pads, then the speed); the
     // renderer's output untouched
@@ -466,6 +453,45 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     eprintln!("stall: {} frames of pads in the copy; the content read after them stepped {steps:?}", pads[0].1);
     assert!(steps.is_empty(), "the copy's content stepped after the stall: {steps:?}");
     assert_eq!(vd, 0, "the renderer's output played twice");
+    let last_off = after.iter().rposition(|&(_, e)| e.abs() >= HDMI_EXACT_FRAMES).unwrap();
+    let at_most = peak.abs() / rate / yse_core::resample::MOST;
+    let Some(back) = after.get(last_off + 1).map(|&(t, _)| t) else {
+        // the run ended before the copy could be back: the step walked out at the most speed
+        // takes longer than the run had left after it (a host stall on top of the shim's: a
+        // tick measured 29.6 ms late, 14.8 s to walk out, the run 8 s past it). Only on its way
+        // then: each half second from its worst no further off than the one before (to the
+        // reads' spread), the last nearer than the worst
+        let left = (end - reach) as f64 / 1e9;
+        assert!(left < at_most, "never back on its instant after {peak:.1} frames off, {left:.2} s left of the run for {at_most:.2} s at the most speed: {after:?}");
+        let t_peak = after.iter().find(|x| x.1 == peak).map_or(0, |x| x.0);
+        let halves: Vec<f64> = after
+            .iter()
+            .filter(|x| x.0 >= t_peak)
+            .fold(Vec::<(u64, f64, usize)>::new(), |mut v, &(t, e)| {
+                match v.last_mut() {
+                    Some(w) if t < w.0 + 500_000_000 => (w.1, w.2) = (w.1 + e.abs(), w.2 + 1),
+                    _ => v.push((t, e.abs(), 1)),
+                }
+                v
+            })
+            .into_iter()
+            .map(|w| w.1 / w.2 as f64)
+            .collect();
+        eprintln!("stall: held {held_us} us (measured {late_ms:.3} ms late), the copy {peak:+.1} frames off at worst, the run ended {left:.2} s after it reached the samples (0.2 % all the way: {at_most:.2} s): each half second from its worst {halves:.1?}");
+        assert!(halves.windows(2).all(|w| w[1] <= w[0] + RENDER_EXACT_FRAMES), "further off again on its way back: {halves:.1?}");
+        assert!(halves.last().is_some_and(|&l| l < peak.abs()), "no nearer its instant by the end: {halves:.1?}");
+        return;
+    };
+    let took = (back - reach) as f64 / 1e9;
+    let stayed = (end - back) as f64 / 1e9;
+    let tail: Vec<f64> = after[last_off + 1..].iter().map(|&(_, e)| e).collect();
+    let mean = tail.iter().sum::<f64>() / tail.len() as f64;
+    eprintln!("stall: held {held_us} us, the copy {peak:+.1} frames off at worst, back on its instant {took:.2} s after it reached the samples (0.2 % all the way: {at_most:.2} s; 30 s allowed), on it the last {stayed:.2} s, {mean:+.2} frames on average");
+    assert!(took < 30.0, "back on its instant only {took:.2} s after the stall");
+    // and it stays there to the end, a long stretch of the run, centred on it: nothing left
+    // walking it back out (a drift learned from the step: past its instant and slowly back)
+    assert!(stayed >= 5.0 && tail.len() >= 100, "on its instant only the last {stayed:.2} s ({} samples)", tail.len());
+    assert!(mean.abs() < HDMI_EXACT_FRAMES - RENDER_EXACT_FRAMES, "on its instant {mean:+.2} frames off on average");
 }
 
 /// `late`: the stand-in goes on off the instant asked, late or early, and says it
