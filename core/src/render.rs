@@ -1463,11 +1463,36 @@ impl RenderOut {
     /// played `OWED` faster by the renderer (`owed_ask`) until repaid, as binaurald owes back
     /// a late pass (warp::OWED: 500 ppm, about 0.9 cent, under pitch discrimination)
     pub fn owe(&mut self, ns: f64, now: u64) {
-        let t = now as f64;
-        let repaid = self.repaid_at(t);
-        self.repay_line(t, repaid, self.repay_rate);
+        self.settle_repay(now as f64);
         self.owed += ns;
     }
+
+    /// A release's place measured again (vshold.rs `vs_place_tick`): what it is late against
+    /// the place asked went from `was` to `late` ns. The ring's timing moves by the change, as
+    /// at the first measure (`release_placed`), and what is owed for it by the late part's
+    /// change, max(0, late) - max(0, was): owed more, or less down to none left (what was
+    /// repaid of it beyond its lateness stands told, as an early release's place does).
+    /// Shifted alone, a measure later than the first was never owed back and one earlier
+    /// repaid what was not late
+    pub fn placed_again(&mut self, was: f64, late: f64, now: u64, why: &'static str) {
+        self.shift_timing(late - was, why);
+        let d = late.max(0.0) - was.max(0.0);
+        if d > 0.0 {
+            self.owe(d, now);
+        } else if d < 0.0 {
+            self.settle_repay(now as f64);
+            self.owed = (self.owed + d).max(0.0);
+        }
+    }
+
+    /// what was repaid since the last tick (`owed_ask`) taken off what is owed, up to it, and the
+    /// repay's line carried to `t`: a change of what is owed counts from there
+    fn settle_repay(&mut self, t: f64) {
+        let paid = (self.repaid_at(t) - self.repaid).min(self.owed).max(0.0);
+        self.owed -= paid;
+        self.repay_line(t, self.repaid + paid, self.repay_rate);
+    }
+
 
     /// the repay's line from `t` on: `repaid` by then, `rate` since; the line before kept for
     /// the frames read under it (`repay_past`)
@@ -3311,6 +3336,38 @@ mod tests {
         let heard = a.1 + (t as f64 - lat - a.0) / (b.0 - a.0) * (b.1 - a.1);
         let d_true = (t - t0) as f64 - lat - heard * npf;
         (worst, law.drift(), d_true / 1e6)
+    }
+
+    /// A release measured 6 ms late, owed back at 500 ppm by a renderer that plays the rate,
+    /// measured again 50 ms on (vshold.rs `vs_place_tick`) at 9, 2 and -1 ms: what is repaid by
+    /// the repay's end is the release's lateness as last measured, none of an early one past
+    /// what was repaid before it was measured early. The second measure moved the ring's timing
+    /// alone: the 9 ms release repaid 6, the 2 ms one 6 as well (4 ms early for good)
+    #[test]
+    fn a_release_measured_again_is_owed_its_last_lateness() {
+        for (late, want) in [(9e6, 9e6), (2e6, 2e6), (-1e6, 50e6 * OWED)] {
+            let mut r = ro();
+            let npf = r.npf;
+            let (step, t0) = (1_000_000u64, 2_000_000_000u64);
+            let (mut p, mut applied) = (0.0f64, 0.0f64);
+            let mut t = t0;
+            while t < t0 + 30_000_000_000 {
+                t += step;
+                p += step as f64 * (1.0 + applied) / npf;
+                r.h().r.store(p.floor() as u64, Ordering::Release);
+                unsafe { (*r.hdr).rate_applied_ppb.store((applied * 1e9).round() as i64, Ordering::Release) };
+                if t == t0 + 1_000_000_000 {
+                    r.release_placed(6e6, t, "test");
+                }
+                if t == t0 + 1_050_000_000 {
+                    r.placed_again(6e6, late, t, "test");
+                }
+                applied = r.owed_ask(t, 0.0);
+            }
+            let paid = r.repaid_at(t as f64);
+            assert!(r.owed == 0.0, "{late}: repaid within the run: {} ns left", r.owed);
+            assert!((paid - want).abs() < 1e3, "{late}: repaid {:.3} ms, the release {:.3} ms late (want {:.3})", paid / 1e6, late / 1e6, want / 1e6);
+        }
     }
 
     /// A renderer that plays the rate where it reads (a resampler) and tells where the frame it

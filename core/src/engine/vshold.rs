@@ -102,6 +102,9 @@ pub(crate) struct VsPlace {
     k_stop: KStop,
     /// ns after the stop the stop's frame plays at, as the ring's timing has it now
     at: f64,
+    /// ns after the stop the release asked it to play at: what `at` is past it is owed
+    /// (`RenderOut::placed_again`)
+    asked: f64,
 }
 
 /// The output frame at the driver point at the stop (`k`), and a point of the line its
@@ -745,7 +748,7 @@ impl Engine {
         let place = (!late)
             .then_some(())
             .and(g.k_stop.zip(measured).zip(out.map(|(s, id, c)| (s, id, c.pump.as_ref().map_or(0, |p| p.stats.cuts)))))
-            .map(|((k_stop, at), (s, id, cuts))| VsPlace { players: g.players.clone(), out: (s, id), cuts, t_stop: g.t_stop, k_stop, at });
+            .map(|((k_stop, at), (s, id, cuts))| VsPlace { players: g.players.clone(), out: (s, id), cuts, t_stop: g.t_stop, k_stop, at, asked: g.shift });
         self.vs_place = place;
         for (s, id) in g.players {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()) {
@@ -776,11 +779,10 @@ impl Engine {
             self.vs_place = None;
             return;
         };
-        let d = m - r.at;
-        let (players, done) = (r.players.clone(), r.t_stop as f64 + m <= now as f64);
+        let (players, done, was, late) = (r.players.clone(), r.t_stop as f64 + m <= now as f64, r.at - r.asked, m - r.asked);
         for (s, id) in players {
             if let Some(ro) = self.streams.get_mut(&s).filter(|c| c.id == id).and_then(|c| c.rout.as_mut()).filter(|ro| ro.vs.is_none()) {
-                ro.shift_timing(d, "the release placed again where its stop frame plays");
+                ro.placed_again(was, late, now, "the release placed again where its stop frame plays");
             }
         }
         let r = self.vs_place.as_mut().unwrap();
