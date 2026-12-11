@@ -545,22 +545,30 @@ impl Pump {
         (0..frames).all(|f| iec::Header::parse(&b[f * self.fb..]).is_none_or(|h| !h.is_data()))
     }
 
-    /// whether the player's next n frames (from `rd`) are verified silence, read through the
+    /// whether the player's next n frames (from `rd`, past a drop still running: `skip_to`) are
+    /// verified silence, read through the
     /// pump's own buffer: it grows to the largest n once and is reused, never allocated per
     /// tick (P5: the renderer route's pause hold allocated n frames at every tick once its
     /// ring was full)
     pub fn due_is_silence(&mut self, inp: &dyn Input, n: usize) -> bool {
         let mut b = std::mem::take(&mut self.buf);
         b.resize(n * self.fb, 0);
-        inp.read(self.rd, n, &mut b);
+        inp.read(self.skip_to.unwrap_or(self.rd), n, &mut b);
         let quiet = self.is_silence(&b);
         self.buf = b;
         quiet
     }
 
     /// n frames of verified silence the player wrote are dropped (a soft
-    /// hold's core ring is full): taken, never played, and not told
+    /// hold's core ring is full): taken, never played, and not told. A drop still running
+    /// (`skip_to`) takes them after its own (`due_is_silence` verified those): the read
+    /// position moved past it instead, the drop's end stood behind it and its c_e was lost
+    /// (the live re-land's give-back read `skip_to - rd` from it, engine/reland.rs)
     pub fn drop_silence(&mut self, n: u64, out: &mut dyn Output) {
+        if self.skip_to.is_some() {
+            self.drop_more(n);
+            return;
+        }
         self.rd += n;
         self.c_e = self.rd;
         self.stats.dropped_frames += n;
@@ -848,7 +856,8 @@ impl PacedHold {
         }
         let paced = (now.saturating_sub(self.pace_from) as u128 * rate as u128 / 1_000_000_000) as u64;
         let t = base + paced.saturating_sub(self.dropped);
-        let due = t.saturating_sub(out.fill()).min(inp.wpos().saturating_sub(pump.rd));
+        // (the frames due past a drop still running: those up to its end are not played)
+        let due = t.saturating_sub(out.fill()).min(inp.wpos().saturating_sub(pump.skip_to.unwrap_or(pump.rd)));
         if inp.state() == state::RUNNING && out.room() < period.max(1) && due > 0 && inp.latch_seq() == pump.latch_done {
             if pump.due_is_silence(inp, due as usize) {
                 pump.drop_silence(due, out);
@@ -1017,6 +1026,33 @@ mod tests {
         assert!(!keep.is_kept());
         p.stats.cuts -= 1;
         assert_eq!(keep.target(target, p.stats.cuts), 480, "gone for good");
+    }
+
+    /// A paced hold dropping the player's silence while a drop runs (a live re-land's sooner,
+    /// `skip_to`): the silence is verified and dropped past the drop's end, which moves on by
+    /// it. The read position moved past the drop's end instead, its c_e lost with it, and the
+    /// re-land's give-back read `skip_to - rd` below zero (engine/reland.rs)
+    #[test]
+    fn a_paced_holds_silence_drop_goes_after_a_running_drop() {
+        let mut inp = MemIn::new(4);
+        gen1(&mut inp);
+        inp.push(&[0u8; 4800 * 4]);
+        let mut out = MemOut::new(4);
+        let mut p = Pump::new(4, false, fmt::S16_LE, 2, 48000, codec::STEREO_PCM);
+        run(&mut p, &inp, &mut out, 1000);
+        assert_eq!((p.rd, out.fill()), (1000, 1000));
+        p.drop_more(100);
+        let mut hold = PacedHold::new(0, p.stats.cuts);
+        let mut keep = KeepFill::default();
+        // 20 ms paced on the output's target of 480: 1440, the output holding 1000: 440 due
+        let r = hold.step(20_000_000, 48000, 1 << 31, 480, &mut keep, &mut p, &inp, &mut out);
+        assert_eq!(r, Paced::Take(1440));
+        assert_eq!((p.rd, p.skip_to, p.c_e), (1000, Some(1540), 1540), "the silence after the running drop");
+        let (Paced::Take(t) | Paced::Overflowed(t) | Paced::Over(t)) = r;
+        run(&mut p, &inp, &mut out, t);
+        // the drop and the silence taken (540), then the output filled to the target from there
+        assert_eq!((p.skip_to, p.stats.dropped_frames, p.rd - out.fill()), (None, 540, 1540 - 1000));
+        assert_eq!(p.c_e, p.rd);
     }
 
     /// a step and, as the engine does once the holder cut, the latch's second half (no fill)

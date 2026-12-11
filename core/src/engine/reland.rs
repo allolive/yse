@@ -111,7 +111,7 @@ pub fn live(pump: &mut Pump, ro: &mut RenderOut, inp: &dyn crate::pump::Input, d
         // later: a drop still running gives back what it has not taken, the rest is silence
         let mut ins = dh as u64;
         if let Some(to) = pump.skip_to {
-            let back = (to - pump.rd).min(ins);
+            let back = to.saturating_sub(pump.rd).min(ins);
             pump.c_e -= back;
             pump.skip_to = (to - back > pump.rd).then_some(to - back);
             if pump.skip_to.is_none() {
