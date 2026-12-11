@@ -29,6 +29,10 @@
 //!   leaves: the two clocks' own difference. Left to the loop, the HDMI walked off the told
 //!   instant at the renderer's rate until the deadband, 24 frames (the rig: 3.9 to 21 frames
 //!   off in 12 s, the renderer's card and the HDMI's on one clock, the renderer asked -30 ppm).
+//! - A step of the instant the caller knows (`known_step`: the renderer's timing moved as a
+//!   whole, as it says) is no noise of the reads: it is walked out at once at the speed's limit
+//!   (`MOST`, less what the rest of the speed takes), whatever its size, inside the deadband too,
+//!   and kept out of what the loop sees (its displacement, its drift) until it is.
 //!
 //! Nothing here allocates once made.
 
@@ -167,6 +171,12 @@ pub struct Follow {
     n: u32,
     since: u64,
     last: Option<(f64, u64)>,
+    /// a known step not walked out yet (ns, as `step`'s displacement), the part of the speed
+    /// walking it, and the last step's instant and interval
+    walk: f64,
+    walk_rate: f64,
+    at: Option<u64>,
+    dt: u64,
 }
 
 impl Follow {
@@ -174,14 +184,22 @@ impl Follow {
     /// fraction, positive: its content sooner and sooner) against the clock the copy is read on
     /// as far as that is known: the speed, `ff` at once and the loop's own once a window is full
     pub fn step(&mut self, d_ns: f64, now: u64, ff: f64) -> f64 {
+        // what the walk moved the copy by since the last step, at its part of the speed
+        if let Some(t0) = self.at {
+            self.dt = now.saturating_sub(t0);
+            let left = self.walk - self.walk_rate * self.dt as f64;
+            self.walk = if left * self.walk > 0.0 { left } else { 0.0 };
+        }
+        self.at = Some(now);
+        // (the loop sees what is not the known step)
+        let d_ns = d_ns - self.walk;
         if self.n == 0 {
             self.since = now;
         }
         self.sum += d_ns;
         self.n += 1;
         if now.saturating_sub(self.since) < WINDOW_NS {
-            self.rate = (ff + self.corr).clamp(-MOST, MOST);
-            return self.rate;
+            return self.speed(ff);
         }
         let d = self.sum / self.n as f64 / 1e9;
         let t = (self.since + now) / 2;
@@ -198,13 +216,36 @@ impl Follow {
         self.last = Some((d, t));
         self.engaged |= d.abs() > crate::trim::DEADBAND_S;
         self.corr = if self.engaged { (self.drift + d / TAU_S).clamp(-MOST, MOST) } else { 0.0 };
-        self.rate = (ff + self.corr).clamp(-MOST, MOST);
+        self.speed(ff)
+    }
+
+    /// the speed: fed forward, the loop's own, and the known step's walk with what the limit
+    /// leaves of it, no further than is left of it over a step's interval
+    fn speed(&mut self, ff: f64) -> f64 {
+        let base = (ff + self.corr).clamp(-MOST, MOST);
+        let room = if self.walk > 0.0 { MOST - base } else { -MOST - base };
+        let want = if self.dt > 0 { self.walk / self.dt as f64 } else { room };
+        self.walk_rate = if self.walk > 0.0 { want.min(room) } else if self.walk < 0.0 { want.max(room) } else { 0.0 };
+        self.rate = base + self.walk_rate;
         self.rate
     }
 
     /// a placement (a seek, a resume): the displacement counts from here, the drift is the clock's
     pub fn reanchor(&mut self) {
         (self.sum, self.n, self.last) = (0.0, 0, None);
+    }
+
+    /// a placement: on the instant as it is now, nothing known left to walk; the displacement
+    /// counts from here
+    pub fn placed(&mut self) {
+        self.reanchor();
+        (self.walk, self.walk_rate) = (0.0, 0.0);
+    }
+
+    /// The instant stepped by `d_ns` (as `step`'s displacement) by a move the caller knows of:
+    /// walked out at the speed's limit from the next step on, kept out of the loop meanwhile
+    pub fn known_step(&mut self, d_ns: f64) {
+        self.walk += d_ns;
     }
 }
 
@@ -290,6 +331,47 @@ mod tests {
                 assert!(frames < 0.1 && !f.engaged, "{frames}");
             } else {
                 assert!(frames > 2.0, "{frames}");
+            }
+        }
+    }
+
+    /// A step of the instant the caller knows, under the deadband (a renderer going on 0.29 ms
+    /// early: 14 frames) and over it (6 ms), the copy reading on the same clock: walked out at
+    /// the speed's limit, the copy on its instant within a hundredth of a frame once the step's
+    /// size over MOST has passed (0.146 s and 3.0 s), the loop never engaged and its drift
+    /// never told it. Left to the loop, the step under the deadband stayed whole (read as a
+    /// drift for a while, never engaging)
+    #[test]
+    fn a_known_step_is_walked_out_at_the_speeds_limit() {
+        let npf = 1e9 / 48000.0;
+        for (frames, known) in [(14.0, true), (288.0, true), (14.0, false)] {
+            let mut f = Follow::default();
+            let (mut d, dt) = (0.0f64, 1_000_000u64);
+            let step = frames * npf / 1e9;
+            let at = 1_000u64;
+            let took = step / MOST;
+            let mut after = 0.0f64;
+            for k in 0..(at + 10_000) {
+                let now = k * dt;
+                if k == at {
+                    d += step;
+                    if known {
+                        f.known_step(step * 1e9);
+                    }
+                }
+                let r = f.step(d * 1e9, now, 0.0);
+                assert!(r.abs() <= MOST + 1e-12, "{r}");
+                d -= r * dt as f64 / 1e9;
+                if k > at && (k - at) as f64 * dt as f64 / 1e9 > took + 2.0 * dt as f64 / 1e9 {
+                    after = after.max(d.abs() * 1e9 / npf);
+                }
+            }
+            eprintln!("{frames} frames, known {known}: walked out in {took:.3} s, at most {after:.4} frames off after, drift {:.2e}, engaged {}", f.drift, f.engaged);
+            assert!(!f.engaged, "engaged");
+            if known {
+                assert!(after < 0.01 && f.drift.abs() < 1e-9, "{after} {}", f.drift);
+            } else {
+                assert!((after - frames).abs() < 1e-6, "{after}");
             }
         }
     }

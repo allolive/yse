@@ -663,6 +663,8 @@ pub struct RenderOut {
     /// the timing moved as a whole (`shift_timing`): each time, and why the last time (`line`)
     shifts: u64,
     shift_cause: &'static str,
+    /// what they moved it by, all of them (ns, positive: later)
+    shifted: f64,
     /// the audio's displacement since the landing, from the mapping (ns,
     /// positive: heard later): what the fit's offset moved by within each
     /// fit, a fit's start (a jump: a new latency, the renderer's output
@@ -951,6 +953,7 @@ impl RenderOut {
             fit_cause: "",
             shifts: 0,
             shift_cause: "",
+            shifted: 0.0,
             meter: None,
             disp_ns: 0.0,
             owed: 0.0,
@@ -1083,6 +1086,12 @@ impl RenderOut {
     /// last started over), or its declared latency (None); and its timing's moves as a whole
     /// (`shift_timing`). A line that moved between two looks moved for these or, under one
     /// epoch with no move, as the fit took its samples
+    /// what the moves of its timing as a whole moved its line by, all of them (ns, positive:
+    /// every frame heard later; `shift_timing`)
+    pub fn shifted_ns(&self) -> f64 {
+        self.shifted
+    }
+
     pub fn line(&self) -> RLine {
         RLine { fit: (self.fit.is_some() && !self.cut_blocks()).then_some((self.fit_epoch, self.fit_cause)), shifts: (self.shifts, self.shift_cause) }
     }
@@ -1979,7 +1988,7 @@ impl RenderOut {
     /// as measured (`unpause`; and the release's placement measured after
     /// it, when it took effect elsewhere than asked)
     pub fn shift_timing(&mut self, shift: f64, why: &'static str) {
-        (self.shifts, self.shift_cause) = (self.shifts + 1, why);
+        (self.shifts, self.shift_cause, self.shifted) = (self.shifts + 1, why, self.shifted + shift);
         if let Some((t, f)) = self.clock {
             self.clock = Some(((t as f64 + shift).max(0.0) as u64, f));
         }

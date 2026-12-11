@@ -106,6 +106,9 @@ pub(super) struct Beside {
     /// the last placement's first frame while the HDMI has not played it: a step of the
     /// timeline seen before then places it again (`beside_write`)
     unheard: Option<Unheard>,
+    /// what the renderer's timing moves had moved its line by (`RenderOut::shifted_ns`) when
+    /// the copy was placed, or last walked: a move since is a known step of its instant
+    shifted: Option<f64>,
 }
 
 /// A placement's first frame not played yet: its slot in the backend's DMA, its client frame,
@@ -339,6 +342,7 @@ impl Engine {
             scratch: Vec::new(),
             said: (0.0, 0),
             unheard: None,
+            shifted: None,
         })
     }
 
@@ -627,6 +631,20 @@ impl Engine {
                 // (the told timeline moves at what the renderer applies, the engine's ask: fed
                 // forward, so the copy goes with it at once, not once it is a deadband off)
                 let ff = c.rout.as_ref().map_or(0.0, |r| r.rate_applied());
+                // (and a move of the renderer's timing as a whole, as it says, once the copy is
+                // placed: its instant stepped by it, every frame heard that much later. Placed
+                // again before its first frame plays past the deadband (`unheard`); otherwise
+                // walked out at the speed's limit, whatever its size, a re-placement padding or
+                // skipping programme once it plays. Under the deadband it was left as it was: a
+                // renderer going on 0.29 ms early left the copy 14.5 frames off, the rig 12-11)
+                let shifted = c.rout.as_ref().map(|r| r.shifted_ns());
+                if let (Some(now_s), Some(was)) = (shifted, b.shifted)
+                    && now_s != was
+                {
+                    b.follow.known_step(was - now_s);
+                    log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms (the renderer's timing moved: {}): walked out at the speed's limit over {:.0} ms", (now_s - was) / 1e6, c.rout.as_ref().map_or("", |r| r.line().shifts.1), (now_s - was).abs() / crate::resample::MOST / 1e6);
+                }
+                b.shifted = shifted;
                 b.follow.step(d, now, ff);
             } else if self.render_by_trim != Some(true)
                 && let Some(ro) = c.rout.as_ref()
@@ -696,7 +714,8 @@ impl Engine {
             if b.trims {
                 self.trim.reanchor();
             }
-            b.follow.reanchor();
+            b.follow.placed();
+            b.shifted = c.rout.as_ref().map(|r| r.shifted_ns());
             b.unheard = Some(Unheard { slot: at, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_first - now as f64) / 1e6);
         }
