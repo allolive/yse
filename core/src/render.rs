@@ -723,6 +723,8 @@ pub struct RenderOut {
     out_gap_ns: f64,
     /// when a told gap began to show part of the way (`take_out_gap`)
     out_gap_since: Option<f64>,
+    /// the last mapping traced (`engine::map_trace`)
+    traced_map: Option<u32>,
     /// the stream's sample format and channels (the live re-land's fade)
     pub format: i32,
     pub channels: usize,
@@ -977,6 +979,7 @@ impl RenderOut {
             ran_out: false,
             out_gap_ns: 0.0,
             out_gap_since: None,
+            traced_map: None,
             format: fmt.format,
             channels: fmt.channels as usize,
             hide_shift: 0,
@@ -1225,6 +1228,14 @@ impl RenderOut {
         }) else {
             return;
         };
+        // (each mapping's first read, its instant: YSE_CORE_MAP_TRACE, a test's; off, a load)
+        if crate::engine::map_trace_on() {
+            let q = unsafe { (*h).mseq.load(Ordering::Acquire) };
+            if self.traced_map != Some(q) {
+                self.traced_map = Some(q);
+                crate::engine::map_trace(unsafe { (*h).slot }, q, crate::shm::now_raw_ns());
+            }
+        }
         // (read after the mapping: one the renderer published after its word comes with it)
         if let Some(d) = self.take_resumed(now) {
             crate::yse_log!(

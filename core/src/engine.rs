@@ -537,6 +537,44 @@ fn notify_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(usize, u64, 
     })
 }
 
+/// YSE_CORE_MAP_TRACE: every renderer mapping the core reads, the first time it reads it (the
+/// mapping's sequence, the stream slot, the raw instant of the read). Off unless set; handed to
+/// a writer thread as `release_trace` does. capture_paced tells by it when the core read the
+/// renderer's first mapping made after a run dry
+pub(crate) fn map_trace_on() -> bool {
+    map_trace_q().is_some()
+}
+
+pub(crate) fn map_trace(slot: u32, seq: u32, t: u64) {
+    if let Some(tx) = map_trace_q() {
+        let _ = tx.try_send((slot, seq, t));
+    }
+}
+
+/// `map_trace`'s writer, made once (`read_test_hooks`, before the first tick)
+fn map_trace_q() -> &'static Option<std::sync::mpsc::SyncSender<(u32, u32, u64)>> {
+    use std::io::Write;
+    type Tx = std::sync::mpsc::SyncSender<(u32, u32, u64)>;
+    static Q: std::sync::OnceLock<Option<Tx>> = std::sync::OnceLock::new();
+    Q.get_or_init(|| {
+        let path = std::env::var_os("YSE_CORE_MAP_TRACE")?;
+        let mut f = std::io::BufWriter::new(std::fs::OpenOptions::new().create(true).append(true).open(path).ok()?);
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(u32, u32, u64)>(1 << 16);
+        std::thread::Builder::new()
+            .name("yse-trace".into())
+            .spawn(move || {
+                while let Ok((s, q, t)) = rx.recv() {
+                    let _ = writeln!(f, "map {q} read at {t} slot {s}");
+                    if rx.try_recv().is_err() {
+                        let _ = f.flush();
+                    }
+                }
+            })
+            .ok()?;
+        Some(tx)
+    })
+}
+
 /// The test hooks' environment (YSE_CORE_FAULT, YSE_CORE_SWITCH, the trace files), read once
 /// before the first tick (main): unset, a hook costs a load; no environment read, allocation,
 /// file open or thread made in a tick. Never read (unit tests), every hook is off
@@ -544,7 +582,7 @@ static HOOKS: std::sync::OnceLock<(Option<String>, Vec<String>)> = std::sync::On
 
 pub fn read_test_hooks() {
     HOOKS.get_or_init(|| (std::env::var("YSE_CORE_FAULT").ok(), std::env::var("YSE_CORE_SWITCH").map(|v| v.split(',').map(String::from).collect()).unwrap_or_default()));
-    let _ = (release_trace_q(), notify_trace_q());
+    let _ = (release_trace_q(), notify_trace_q(), map_trace_q());
 }
 
 /// YSE_CORE_FAULT as read at the start (`read_test_hooks`)

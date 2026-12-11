@@ -77,12 +77,18 @@ fn run(tag: &str, secs: &str, script: &str, stub: &[&str]) -> Option<(Rig, Clien
 
 /// `run`, the holder given `env` (the late shim)
 fn run_holder_env(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&str, &str)]) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
-    run_holder_env_client(tag, secs, script, stub, env, &[])
+    run_holder_env_client(tag, secs, script, stub, env, &[], false)
 }
 
 /// `run_holder_env`, the player given `client` too
-fn run_holder_env_client(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&str, &str)], client: &[&str]) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
+/// (`map_trace`: the core started again tracing every mapping it reads, `map.trace`)
+fn run_holder_env_client(tag: &str, secs: &str, script: &str, stub: &[&str], env: &[(&str, &str)], client: &[&str], map_trace: bool) -> Option<(Rig, ClientLog, String, Vec<Second>)> {
     let mut rig = Rig::new_with_holder_env(tag, &fakes(), CORE, env).rt()?;
+    if map_trace {
+        rig.reap_core();
+        let trace = rig.dir.join("map.trace").display().to_string();
+        rig.start_core_env(&[("YSE_CORE_MAP_TRACE", &trace)]);
+    }
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
     let mut s = rig.stub_spawn("r", &[&["--codecs", "0x1bc"], stub].concat());
@@ -331,7 +337,7 @@ fn lead_grown(tag: &str, fault: Option<&str>, client: &[&str]) {
     if let Some(f) = fault {
         env.push(("YSE_HOLDER_FAULT", f));
     }
-    let Some((rig, log, text, s)) = run_holder_env_client(tag, "40", "", &[AFTER, &["--log-maps"]].concat(), &env, client) else { return };
+    let Some((rig, log, text, s)) = run_holder_env_client(tag, "40", "", &[AFTER, &["--log-maps"]].concat(), &env, client, true) else { return };
     let core = rig.read("core.log");
     let holder = rig.read("holder.log");
     let grown: Vec<&str> = core.lines().filter(|l| l.contains("now allows for it")).collect();
@@ -354,12 +360,12 @@ fn lead_grown(tag: &str, fault: Option<&str>, client: &[&str]) {
     };
     // the holder's timeline holding the run dry; the renderer's first mapping made from its
     // output's delay read after it (it maps at its own pace: the rig 12-07, told delays 9 to 93
-    // frames short for 5 to 9 ms after the holder's publish); the core reading that mapping at
-    // its next tick at the latest, in the tick that publishes the player's timeline from it: its
-    // tick and the lateness it allows a tick (the defaults: the rig sets neither)
+    // frames short for 5 to 9 ms after the holder's publish); the core reading that mapping, in
+    // the tick that publishes the player's timeline from it (when it read it, as it traces each
+    // mapping's first read: YSE_CORE_MAP_TRACE)
     let held = after(&holder, "published after its run dry at ", stall).unwrap_or_else(|| panic!("{tag}: no timeline published after the run dry: {holder}"));
     let stubl = rig.read("r.stub");
-    let made = stubl
+    let seq: u32 = stubl
         .lines()
         .filter_map(|l| {
             let (q, t) = l.strip_prefix("map ")?.split_once(" from its output's delay read at ")?;
@@ -367,9 +373,17 @@ fn lead_grown(tag: &str, fault: Option<&str>, client: &[&str]) {
         })
         .find(|&(_, t)| t >= held)
         .unwrap_or_else(|| panic!("{tag}: no mapping made after the holder's publish"))
+        .0;
+    let trace = rig.read("map.trace");
+    let published: u64 = trace
+        .lines()
+        .filter_map(|l| {
+            let (q, t) = l.strip_prefix("map ")?.split_once(" read at ")?;
+            Some((q.parse::<u32>().ok()?, t.split_whitespace().next()?.parse::<u64>().ok()?))
+        })
+        .find(|&(q, t)| q.wrapping_sub(seq) as i32 >= 0 && t >= held)
+        .unwrap_or_else(|| panic!("{tag}: the core never read mapping {seq} ({} mappings traced)", trace.lines().count()))
         .1;
-    let cfg = yse_core::engine::Config::default();
-    let published = made + cfg.tick_ns + cfg.core_late_ns;
     let longest = log.samples.iter().map(|x| x.delay).max().unwrap_or(0).max(0) as u64 * 1_000_000_000 / 48000;
     let played = Played::new(&rig.output());
     let t0 = log.samples.first().map_or(0, |x| x.t1);
