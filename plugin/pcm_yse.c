@@ -603,8 +603,11 @@ static int yse_pause(snd_pcm_ioplug_t *io, int enable)
 		 * reads the pointer while paused; a read right after the resume, the engine not
 		 * yet taking the stream again (the core's hold on the renderer route released a
 		 * holder tick later), counted the whole pause: the renderer's output, paused 4.0 s
-		 * in a long hold on the rig, was put in XRUN at its resume and what it held cut */
+		 * in a long hold on the rig, was put in XRUN at its resume and what it held cut.
+		 * The core's wait on purpose counts from the resume as well (waits_ns): a pause
+		 * longer than YSE_CORE_WAIT_MOST_NS counted into it bounded the wait at once */
 		y->r_seen_ns = 0;
+		y->waits_ns = 0;
 		atomic_store(&y->st->state, YSE_ST_RUNNING);
 	}
 	if (y->verbose)
@@ -690,6 +693,7 @@ static int engine_stalled(struct yse *y, uint64_t now)
 		return 0;
 	if (atomic_load(&y->st->state) != YSE_ST_RUNNING) {
 		y->r_seen_ns = 0;
+		y->waits_ns = 0;
 		return 0;
 	}
 	uint64_t w = atomic_load(&y->st->wpos), r = atomic_load(&y->st->rpos);
@@ -1084,6 +1088,7 @@ static int yse_prepare_do(snd_pcm_ioplug_t *io)
 	}
 	y->xrun = 0;
 	y->r_seen_ns = 0;
+	y->waits_ns = 0;
 	page_map(y);
 	/* Order: state, wpos, the GEN latch and generation, the consumer's
 	 * acknowledgement. wpos goes to 0 first (B16 had it last): a consumer
