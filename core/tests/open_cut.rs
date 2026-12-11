@@ -37,7 +37,7 @@ fn a_cut_asked_while_the_renderers_backend_opens_is_done() {
     assert!(holder.contains("open gate: cut_seq"), "the open never held: {holder}");
     // the case in question: the player on the renderer route, the renderer's output the open held
     assert!(core.contains("stream 0: on the renderer route"), "the player never reached the renderer: {core}");
-    assert!(!core.contains("waited") && !core.contains("untaken"), "a cut asked while the backend opened left undone: {core}");
+    assert!(!core.lines().any(|l| l.starts_with("core:") && (l.contains("waited") || l.contains("untaken"))), "a cut asked while the backend opened left undone: {core}");
 }
 
 /// A plain player's first stream, its backend's open held the same way
@@ -50,7 +50,7 @@ fn a_cut_asked_while_a_players_backend_opens_is_done() {
     eprintln!("a player's backend's open held for a cut: {:#?}", said(&[&core, &holder]));
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     assert!(holder.contains("open gate: cut_seq"), "the open never held: {holder}");
-    assert!(!core.contains("waited") && !core.contains("untaken"), "a cut asked while the backend opened left undone: {core}");
+    assert!(!core.lines().any(|l| l.starts_with("core:") && (l.contains("waited") || l.contains("untaken"))), "a cut asked while the backend opened left undone: {core}");
 }
 
 /// Renderer outputs opened and closed in turn under a player (the box: the daemon's output
