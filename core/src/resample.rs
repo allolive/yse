@@ -21,7 +21,14 @@
 //! - It reads frame for frame, the stream bit for bit, until the displacement leaves the trim's
 //!   deadband (trim::DEADBAND_S, 0.5 ms: what the trim holds the HDMI inside with Virtual Sound
 //!   off, the picture's genlock phase noise); from then on (`engaged`) it follows the clock.
-//!   Two clocks that do not drift apart are never resampled.
+//!   Two clocks that do not drift apart, their instant not moving, are never resampled.
+//! - What the instant itself is known to move at is fed forward (`step`'s `ff`): on the renderer
+//!   route the told timeline follows the renderer, which plays the rate the engine asks of it
+//!   (its clock's correction and a late release's repay, what it says it applies). That speed is
+//!   applied at once, each step, and the loop above (its drift, its deadband) sees only what it
+//!   leaves: the two clocks' own difference. Left to the loop, the HDMI walked off the told
+//!   instant at the renderer's rate until the deadband, 24 frames (the rig: 3.9 to 21 frames
+//!   off in 12 s, the renderer's card and the HDMI's on one clock, the renderer asked -30 ppm).
 //!
 //! Nothing here allocates once made.
 
@@ -148,8 +155,10 @@ pub fn put(b: &mut [u8], format: i32, v: f64) {
 /// faster, heard sooner)
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Follow {
-    /// the speed applied (fraction)
+    /// the speed applied (fraction): what is fed forward and the loop's own
     pub rate: f64,
+    /// the loop's own part of it (what the feed-forward leaves)
+    corr: f64,
     /// the clock's own drift measured (fraction: positive, the copy later and later)
     pub drift: f64,
     /// the displacement left the deadband once: the loop follows the clock from then
@@ -161,14 +170,17 @@ pub struct Follow {
 }
 
 impl Follow {
-    /// One displacement `d_ns` (positive: heard late) at `now`; the speed once a window is full
-    pub fn step(&mut self, d_ns: f64, now: u64) -> f64 {
+    /// One displacement `d_ns` (positive: heard late) at `now`, the instant moving at `ff` (a
+    /// fraction, positive: its content sooner and sooner) against the clock the copy is read on
+    /// as far as that is known: the speed, `ff` at once and the loop's own once a window is full
+    pub fn step(&mut self, d_ns: f64, now: u64, ff: f64) -> f64 {
         if self.n == 0 {
             self.since = now;
         }
         self.sum += d_ns;
         self.n += 1;
         if now.saturating_sub(self.since) < WINDOW_NS {
+            self.rate = (ff + self.corr).clamp(-MOST, MOST);
             return self.rate;
         }
         let d = self.sum / self.n as f64 / 1e9;
@@ -177,14 +189,16 @@ impl Follow {
         if let Some((d0, t0)) = self.last {
             let dt = (t - t0) as f64 / 1e9;
             if dt > 0.0 {
-                // what the copy moved by, the speed applied over it added back: the clock's own
-                let own = (d - d0) / dt + self.rate;
+                // what the copy moved by, the loop's speed over it added back: the clocks' own
+                // (the feed-forward moved the copy as the instant moved, nothing of it seen here)
+                let own = (d - d0) / dt + self.corr;
                 self.drift += (own - self.drift) * (dt / TAU_DRIFT_S).min(1.0);
             }
         }
         self.last = Some((d, t));
         self.engaged |= d.abs() > crate::trim::DEADBAND_S;
-        self.rate = if self.engaged { (self.drift + d / TAU_S).clamp(-MOST, MOST) } else { 0.0 };
+        self.corr = if self.engaged { (self.drift + d / TAU_S).clamp(-MOST, MOST) } else { 0.0 };
+        self.rate = (ff + self.corr).clamp(-MOST, MOST);
         self.rate
     }
 
@@ -240,9 +254,44 @@ mod tests {
         let mut f = Follow::default();
         for k in 0..20_000u64 {
             let jitter = ((k * 7919) % 41) as f64 - 20.0; // +-20 us of read noise
-            assert_eq!(f.step(jitter * 1e3, k * 1_000_000), 0.0);
+            assert_eq!(f.step(jitter * 1e3, k * 1_000_000, 0.0), 0.0);
         }
         assert!(!f.engaged);
+    }
+
+    /// The instant moving as the renderer route's told timeline does with the renderer's card
+    /// and the HDMI's on one clock: the renderer asked -30 ppm (the law's slew to it over 5 s)
+    /// and, at 8 s, a 6 ms late release owed back at 500 ppm, all of it fed forward as the
+    /// renderer says it applies it. The copy stays on its instant to a tenth of a frame, never
+    /// engaging the loop; without the feed-forward it walked off to the deadband (24 frames)
+    #[test]
+    fn an_instant_moving_at_a_known_rate_is_followed_at_once() {
+        let npf = 1e9 / 48000.0;
+        for fed in [true, false] {
+            let mut f = Follow::default();
+            let (mut d, dt) = (0.0f64, 1_000_000u64);
+            let mut worst = 0.0f64;
+            let mut owed = 6e-3;
+            for k in 0..30_000u64 {
+                let now = k * dt;
+                let s = now as f64 / 1e9;
+                let law = -30e-6 * (s / 5.0).min(1.0);
+                let repay = if s >= 8.0 && owed > 0.0 { crate::render::OWED } else { 0.0 };
+                owed -= repay * dt as f64 / 1e9;
+                let applied = law + repay;
+                let r = f.step(d * 1e9, now, if fed { applied } else { 0.0 });
+                // the instant moves at what the renderer applies; the copy at its speed
+                d += (applied - r) * dt as f64 / 1e9;
+                worst = worst.max(d.abs());
+            }
+            let frames = worst * 1e9 / npf;
+            eprintln!("fed forward {fed}: the copy at most {frames:.3} frames off its instant, engaged {}", f.engaged);
+            if fed {
+                assert!(frames < 0.1 && !f.engaged, "{frames}");
+            } else {
+                assert!(frames > 2.0, "{frames}");
+            }
+        }
     }
 
     #[test]
@@ -253,7 +302,7 @@ mod tests {
         let mut worst = 0.0f64;
         for k in 0..120_000u64 {
             let now = k * dt;
-            let r = f.step(d * 1e9, now);
+            let r = f.step(d * 1e9, now, 0.0);
             assert!(r.abs() <= MOST);
             d += (200e-6 - r) * dt as f64 / 1e9;
             worst = worst.max(d.abs());

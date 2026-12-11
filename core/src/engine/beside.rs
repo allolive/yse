@@ -609,7 +609,10 @@ impl Engine {
             if b.trims {
                 self.trim.residual_measured(0.0, d, now);
             } else if !b.iec {
-                b.follow.step(d, now);
+                // (the told timeline moves at what the renderer applies, the engine's ask: fed
+                // forward, so the copy goes with it at once, not once it is a deadband off)
+                let ff = c.rout.as_ref().map_or(0.0, |r| r.rate_applied());
+                b.follow.step(d, now, ff);
             } else if self.render_by_trim != Some(true)
                 && let Some(ro) = c.rout.as_ref()
             {
@@ -1030,7 +1033,7 @@ fn hdmi_leads(b: &mut Beside, st: *mut Stream, ro: &crate::render::RenderOut, tl
     unsafe { crate::render::publish_at(st, ro, now, x, true) };
     if let Some(heard) = ro.heard_at(now) {
         let d = (x - heard) * npf;
-        ro.ask_rate(b.vs_follow.step(d, now));
+        ro.ask_rate(b.vs_follow.step(d, now, 0.0));
     }
 }
 
