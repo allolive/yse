@@ -2447,6 +2447,32 @@ mod tests {
         r
     }
 
+    /// A kept cut's skip goes where the ring's proto reads it: 4 and 5 read the one record
+    /// (`cut_skip`), 6 each cut's own (`cut[q]`) and never `cut_skip` (yse_shm.h: the core writes
+    /// none on a ring of 6; there it would say the move at the newest cut alone, which a reader
+    /// of 4 and 5 takes as counted from the release at the last cut it took). `cut_to` for all
+    #[test]
+    fn cut_skip_is_written_for_4_and_5_only() {
+        for proto in [4, 5, crate::shm::PROTO_CUTS] {
+            let mut r = kept_cut_ro(proto);
+            let untouched = 0x5a5a_5a5a;
+            r.h().cut_skip.store(untouched, Ordering::Relaxed);
+            let (rel, f) = (r.released(), r.written());
+            r.commit(f, 2, 3, Some(f), 0);
+            let h = r.h();
+            let said = crate::shm::CUT_SKIP_SAID | (f - rel) as u32;
+            assert_eq!(h.cut_to.load(Ordering::Relaxed), f, "proto {proto}: cut_to");
+            if proto >= crate::shm::PROTO_CUTS {
+                assert_eq!(h.cut_skip.load(Ordering::Relaxed), untouched, "proto {proto}: cut_skip not written");
+                let q = h.cut_seq.load(Ordering::Acquire);
+                let c = &h.cut[q as usize % crate::shm::CUTS];
+                assert_eq!((c.seq.load(Ordering::Acquire), c.skip, c.to), (q, said, f), "proto {proto}: its own record");
+            } else {
+                assert_eq!(h.cut_skip.load(Ordering::Relaxed), said, "proto {proto}: the one record");
+            }
+        }
+    }
+
     /// Proto 5. Kodi's seek is two cuts at one ring frame in one tick (its FLUSH, then its GEN), on a
     /// renderer that keeps its latency: the renderer, taking the cut after both, reads one
     /// record. It must say the skip from the release it last took a cut at (the first cut's),
