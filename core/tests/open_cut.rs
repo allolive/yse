@@ -215,5 +215,8 @@ fn a_cut_left_undone_is_said_by_both_sides_with_what_led_to_it() {
     let waited = core.lines().find(|l| l.contains("a landing waited")).expect("no landing waited for the cut");
     assert!(waited.contains(&format!("cut_seq {dropped} done {}", dropped - 1)) && waited.contains(&format!("seq {dropped} at -")), "{waited}");
     let undone = holder.lines().find(|l| l.contains("a cut asked and not done")).expect("the holder never said it");
-    assert!(undone.contains(&format!("cut_seq {dropped}, seen {dropped}, done {}", dropped - 1)) && undone.contains("taken -"), "{undone}");
+    assert!(undone.contains(&format!("cut_seq {dropped}, seen {dropped}, done {}", dropped - 1)), "{undone}");
+    // its events, one to a line after it: the cut taken among them
+    let events: Vec<&str> = holder.lines().skip_while(|l| !l.contains("a cut asked and not done")).skip(1).take_while(|l| l.contains(": cut event: ")).collect();
+    assert!(events.iter().any(|l| l.contains(": cut event: taken -") && l.contains(&format!("seq {dropped} "))), "{events:#?}");
 }

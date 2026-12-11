@@ -1426,18 +1426,18 @@ static void cut_undone(int i)
 	if (now - cut_undone_since[i] < CUT_UNDONE_NS || cut_undone_said[i] == seq + 1)
 		return;
 	cut_undone_said[i] = seq + 1;
-	char evs[CUTLOG_N * 72] = "";
-	size_t o = 0;
+	/* one record per line: the events joined on one line passed the log's line (LOGL) and
+	 * were cut short, the newest (the ones that say why) lost */
 	static const char *const name[] = { "?", "open", "taken", "done", "torn", "moot" };
 	unsigned n = cutlog_n[i];
-	for (unsigned k = n > CUTLOG_N ? n - CUTLOG_N : 0; k < n && o + 72 < sizeof(evs); k++) {
-		struct cutev *e = &cutlog[i][k % CUTLOG_N];
-		o += snprintf(evs + o, sizeof(evs) - o, "%s%s -%.1f ms seq %u seen %u done %u from %llu", o ? "; " : "", name[e->ev < 6 ? e->ev : 0],
-			      (now - e->t) / 1e6, e->seq, e->seen, e->done, (unsigned long long)e->from);
-	}
-	LOG("backend %d: a cut asked and not done for %.0f ms (cut_seq %u, seen %u, done %u, pending %d, tail open %d, opening %d, open %d, state %u); its last cut events: %s",
+	LOG("backend %d: a cut asked and not done for %.0f ms (cut_seq %u, seen %u, done %u, pending %d, tail open %d, opening %d, open %d, state %u); its last %u cut events follow",
 	    i, (now - cut_undone_since[i]) / 1e6, seq, h->cut_seen, done, h->cut_pending, h->tail_open, (int)atomic_load(&h->opening), h->pcm != NULL,
-	    atomic_load(&b->hstate), o ? evs : "none");
+	    atomic_load(&b->hstate), n > CUTLOG_N ? CUTLOG_N : n);
+	for (unsigned k = n > CUTLOG_N ? n - CUTLOG_N : 0; k < n; k++) {
+		struct cutev *e = &cutlog[i][k % CUTLOG_N];
+		LOG("backend %d: cut event: %s -%.1f ms seq %u seen %u done %u from %llu", i, name[e->ev < 6 ? e->ev : 0], (now - e->t) / 1e6, e->seq,
+		    e->seen, e->done, (unsigned long long)e->from);
+	}
 }
 
 /* A backend with no PCM has no DMA and no unread core frames of its own: a cut asked of it
@@ -2082,17 +2082,15 @@ static unsigned holdlog_n[YSE_MAX_BACKENDS];
 
 static void holdlog_say(int i)
 {
-	char out[HOLDLOG_N * 170] = "";
-	size_t o = 0;
+	/* one record per line: joined, they passed the log's line (LOGL) and were cut short */
 	unsigned n = holdlog_n[i];
-	for (unsigned k = n > HOLDLOG_N ? n - HOLDLOG_N : 0; k < n && o + 170 < sizeof(out); k++) {
+	LOG("backend %d: its last %u releases follow (frames past the driver point at the restart asked)", i, n > HOLDLOG_N ? HOLDLOG_N : n);
+	for (unsigned k = n > HOLDLOG_N ? n - HOLDLOG_N : 0; k < n; k++) {
 		struct holdrec *r = &holdlog[i][k % HOLDLOG_N];
-		o += snprintf(out + o, sizeof(out) - o,
-			      "%sacted on %.3f ms after the restart, the driver point moved %.1f frames; lead told %.1f, FIFO %.1f, rewindable %lld; to %.1f, lowest %.1f (%+.1f frames late)",
-			      o ? "; " : "", (r->t_proc - r->t_req) / 1e6, r->x_proc - r->x_req, r->lead, r->fifo, (long long)r->rw, r->to - r->x_req,
-			      r->lowest - r->x_req, r->lowest - r->to);
+		LOG("backend %d: release: acted on %.3f ms after the restart, the driver point moved %.1f frames; lead told %.1f, FIFO %.1f, rewindable %lld; to %.1f, lowest %.1f (%+.1f frames late)",
+		    i, (r->t_proc - r->t_req) / 1e6, r->x_proc - r->x_req, r->lead, r->fifo, (long long)r->rw, r->to - r->x_req, r->lowest - r->x_req,
+		    r->lowest - r->to);
 	}
-	LOG("backend %d: its last releases (frames past the driver point at the restart asked): %s", i, o ? out : "none");
 }
 
 /* a release's placement: pads up to place_to as far as the DMA has room */
