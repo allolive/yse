@@ -1192,6 +1192,7 @@ impl RenderOut {
         self.merged = 0;
         self.fit = None;
         self.forget_declared();
+        self.forget_repay();
     }
 
     /// the mapping, read under its seqlock; the fit updated (and, until it
@@ -1255,6 +1256,7 @@ impl RenderOut {
             self.merged = 0;
             (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a cut not kept");
             self.fit = None;
+            self.forget_repay();
             self.last_t_k = t_k;
             return;
         }
@@ -1493,7 +1495,6 @@ impl RenderOut {
         self.repay_line(t, self.repaid + paid, self.repay_rate);
     }
 
-
     /// the repay's line from `t` on: `repaid` by then, `rate` since; the line before kept for
     /// the frames read under it (`repay_past`)
     fn repay_line(&mut self, t: f64, repaid: f64, rate: f64) {
@@ -1573,10 +1574,26 @@ impl RenderOut {
     /// corrects the renderer against the HDMI's clock, a late release's step in what it
     /// measures; owed here as well, it would be repaid twice. What was repaid stays counted
     pub fn rate_asked_elsewhere(&mut self, now: u64) {
+        self.owe_none(now);
+    }
+
+    /// nothing owed from `now` on, the repay's line stopped there: what was repaid stays
+    /// counted (the fit's offsets have it taken out)
+    fn owe_none(&mut self, now: u64) {
         let t = now as f64;
         let repaid = self.repaid_at(t);
         self.repay_line(t, repaid, 0.0);
         self.owed = 0.0;
+    }
+
+    /// The fit dropped (a cut not kept, a renderer back after one was lost): the content a
+    /// late release displaced is gone with it, and the offsets a new fit measures have nothing
+    /// repaid taken out. Kept, the repay ran on into the content after the cut (500 ppm fast
+    /// from its landing on) and the new fit's offsets had the old repay taken out
+    fn forget_repay(&mut self) {
+        (self.owed, self.repaid, self.repay_t, self.repay_rate) = (0.0, 0.0, 0.0, 0.0);
+        self.repay_past.clear();
+        self.told_repay.set(None);
     }
 
     /// What the renderer applies of the law's own (`trim::RenderRate::set_applied`): what it
@@ -1608,7 +1625,11 @@ impl RenderOut {
         if self.owed > 0.0 { OWED } else { 0.0 }
     }
 
-    /// a new landing: the displacement counts from here
+    /// a new landing: the displacement counts from here. What a late release owes stays owed:
+    /// a landing (a resume's LAND among them, and every tick until it settles) keeps the ring's
+    /// timeline, which the lateness moved; only a cut the fit is dropped at ends it
+    /// (`forget_repay`). Ended here, a resume 6 ms late was left 5.9 ms off for good and the
+    /// HDMI copy placed on the repaid timeline 4 to 5 frames off it (the beside rig, 12-11)
     pub fn reanchor(&mut self) {
         self.disp_ns = 0.0;
         self.speed.reanchor();
@@ -2102,6 +2123,7 @@ impl RenderOut {
         self.h().r.store(self.rel, Ordering::Release);
         self.fit = None;
         self.forget_declared();
+        self.forget_repay();
         self.samples.clear();
         self.merged = 0;
         (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a renderer back after one was lost");
@@ -2313,6 +2335,7 @@ impl crate::pump::Output for RenderOut {
             self.samples.clear();
             self.merged = 0;
             self.forget_declared();
+            self.forget_repay();
             (self.fit_epoch, self.fit_cause) = (self.fit_epoch + 1, "a cut");
             self.last_running_off = None;
             self.settled_off = None;
@@ -3368,6 +3391,27 @@ mod tests {
             assert!(r.owed == 0.0, "{late}: repaid within the run: {} ns left", r.owed);
             assert!((paid - want).abs() < 1e3, "{late}: repaid {:.3} ms, the release {:.3} ms late (want {:.3})", paid / 1e6, late / 1e6, want / 1e6);
         }
+    }
+
+    /// A release 6 ms late being owed back (500 ppm asked) and then a seek (a cut the renderer
+    /// does not keep its latency across): nothing is owed after it, the content after the seek
+    /// is not played fast, and the cut's new fit has no repay taken out of its offsets. Before,
+    /// the repay ran on into the content after the seek until the old release's 6 ms were
+    /// through. Apart, a landing (a resume's LAND) keeps the timeline: still owed
+    #[test]
+    fn a_seek_ends_a_repay_a_landing_does_not() {
+        let ms = 1_000_000u64;
+        let mut r = ro();
+        r.release_placed(6e6, 1000 * ms, "test");
+        assert_eq!(r.owed_ask(1010 * ms, 0.0), OWED, "owed back");
+        crate::pump::Output::commit(&mut r, 0, 1, 0, Some(0), 0);
+        assert_eq!(r.owed_ask(1020 * ms, 0.0), 0.0, "the seek's content played fast");
+        assert_eq!((r.repaid_at(1030e6), r.repaid_by_read(0.0, 1030 * ms)), (0.0, 0.0), "the new fit's offsets have a repay taken out");
+        let mut r = ro();
+        r.release_placed(6e6, 1000 * ms, "test");
+        assert_eq!(r.owed_ask(1010 * ms, 0.0), OWED, "owed back");
+        r.reanchor();
+        assert_eq!(r.owed_ask(1020 * ms, 0.0), OWED, "a landing (a resume's) ends no repay");
     }
 
     /// A renderer that plays the rate where it reads (a resampler) and tells where the frame it
