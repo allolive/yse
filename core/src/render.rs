@@ -627,6 +627,11 @@ pub struct RenderOut {
     pub hold: Option<Hold>,
     /// what the mapping gave while a switch is held (`hold_report`)
     hold_diag: Option<HoldDiag>,
+    /// the start of a hold a latch or a timed start's cut ended (`end_hold_for_latch`), while
+    /// the cut that ended it is still to make its own hold: that hold takes its place, and
+    /// the record of what the mapping gave in it (`unmeasured`). None once a sample came with
+    /// no hold, or the cut is done with no hold made
+    pub hold_carry: Option<u64>,
     /// Off: the backend the stream goes to is placed and fed silence until it
     /// runs; the replay then starts from the content frame the renderer would
     /// have played when the backend's next frame plays (measured, not assumed)
@@ -944,6 +949,7 @@ impl RenderOut {
             orphan: false,
             hold: None,
             hold_diag: None,
+            hold_carry: None,
             off_hold: false,
             takeover: false,
             vs: None,
@@ -1292,6 +1298,7 @@ impl RenderOut {
             }
         } else {
             self.hold_diag = None;
+            self.hold_carry = None;
         }
         // The same content frame told heard again far from where it was told before is no
         // estimate of its departure: the renderer's reads stopped (its output plays its own
@@ -1688,6 +1695,25 @@ impl RenderOut {
     /// the offsets in the fit since it started (what `landing_off` counts to LAND_SAMPLES)
     pub fn fit_samples(&self) -> usize {
         self.samples.len() + self.merged
+    }
+
+    /// A hold ended by a latch, or by a timed start's cut, applied since it was made: the hold
+    /// that cut makes takes its place (`hold_since`)
+    pub fn end_hold_for_latch(&mut self) {
+        if let Some(h) = self.hold.take() {
+            self.hold_carry = Some(h.since);
+        }
+    }
+
+    /// When a hold made now began, as `unmeasured` counts it: the start of the hold it takes the
+    /// place of (`end_hold_for_latch`), else now. The renderer's mapping does not start over
+    /// with the player's latch: "no sample for 2 s" counts from its last sample in the hold
+    /// before, and "no mapping in 6 s" from that hold's start. Counted from the new hold's start,
+    /// with the record before filtered out as another hold's, a renderer whose mapping stopped
+    /// in the hold before was given the 6 s of a renderer not yet mapping (the box, soak15
+    /// 12-11: 77 holds of 6001 ms, their samples all in the hold before)
+    pub fn hold_since(&mut self, now: u64) -> u64 {
+        self.hold_carry.take().unwrap_or(now)
     }
 
     /// A hold whose renderer stopped saying when it plays (`HOLD_MAP_GAP_NS`,
@@ -2739,6 +2765,34 @@ mod tests {
             (*h).t_k = t_k;
         });
         r.read_mapping(now);
+    }
+
+    /// A hold made in place of one a latch ended (`end_hold_for_latch`, `hold_since`) goes on
+    /// with that hold's record of the renderer's mapping: a renderer that published two samples
+    /// in the first and none since is ended 2 s after its last sample (HOLD_MAP_GAP_NS), not
+    /// given 6 s from the new hold's start as one that never mapped (HOLD_FIRST_MAP_NS). The box
+    /// (soak15 12-11): 77 holds of 6001 ms, their only samples in the hold before
+    #[test]
+    fn a_hold_in_place_of_another_keeps_the_renderers_record() {
+        let mut r = ro();
+        let s = 1_000_000_000_000u64;
+        r.hold = Some(Hold { t0: s, c_sw: 0, applied: 1, woke: false, spot: false, since: s });
+        // two running samples in the hold (a settled pair, short of LAND_SAMPLES), then none
+        map_at(&mut r, 0, s + 10_000_000, true, s + 10_000_000);
+        map_at(&mut r, 480, s + 20_000_000, true, s + 20_000_000);
+        assert!(r.landing_off().is_none() && r.settled_off.is_some());
+        // a latch 100 ms in: its cut's hold takes this one's place
+        r.end_hold_for_latch();
+        let t = s + 100_000_000;
+        let since = r.hold_since(t);
+        r.hold = Some(Hold { t0: t, c_sw: 0, applied: 2, woke: false, spot: false, since });
+        let last = s + 20_000_000;
+        assert_eq!(r.unmeasured(last + HOLD_MAP_GAP_NS), None);
+        let why = r.unmeasured(last + HOLD_MAP_GAP_NS + 1_000_000).expect("ended 2 s after the renderer's last sample");
+        assert!(why.contains("its mapping stopped"), "{why}");
+        // a hold made with none ended before it counts from its own start
+        r.hold = None;
+        assert_eq!(r.hold_since(t), t);
     }
 
     /// A renderer whose reads stand still tells the same frame's departure again at each

@@ -806,7 +806,7 @@ impl Engine {
             log!("stream {s}: the timed start's first frame {ms:.2} ms later on the hold's promise");
         }
         if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
-            ro.hold = None;
+            ro.end_hold_for_latch();
             log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
         }
         // the release's wait for the clock (`Stood`) is the pause hold's or the latency hold's
@@ -1092,12 +1092,14 @@ impl Engine {
             // next timed start started the renderer over (the box, soak14 12-10: a seek 2 ms
             // after a timed start's answer, before its first frame)
             if ro.hold.is_some_and(|h| h.applied != pump.latch_applied) {
-                ro.hold = None;
+                ro.end_hold_for_latch();
                 log!("stream {s}: a latch while the renderer's latency was measured: no landing, on as after a seek");
             }
             if (seek || kept) && !renderer_gone && ro.hold.is_none() && (ro.settled_off.is_none() || pump.precut || kept) && pump.pending_fill.is_none() {
                 let t0 = now + ((ahead + (ro.core_w - w0) as f64) * ro.npf) as u64;
-                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since: now });
+                // (in place of a hold this cut's latch ended: its record of the mapping goes on)
+                let since = ro.hold_since(now);
+                ro.hold = Some(render::Hold { t0, c_sw: pump.c_e, applied: pump.latch_applied, woke: false, spot: pump.precut, since });
                 if kept && pump.precut {
                     log!("stream {s}: on the renderer, a timed start: the renderer keeps its latency, fed silence until the first frame, on the instant answered");
                 } else if kept {
@@ -1108,6 +1110,10 @@ impl Engine {
                     log!("stream {s}: on the renderer, a seek: held on its promise until the renderer's latency is measured again");
                 }
             }
+        }
+        // a cut done with no hold made: the hold a latch ended has nothing to hand its record on to
+        if pump.pending_fill.is_none() {
+            ro.hold_carry = None;
         }
         // (the HDMI copy leading, engine/beside.rs `hdmi_leads`: it publishes the timeline from its
         // own clock in this tick, outside the pause hold and the latency hold; never one of the

@@ -2973,7 +2973,7 @@ impl Engine {
             // a seek's hold still waiting for its content (a renderer keeping its latency: fed
             // silence while Kodi caches) gives way to the timed start's own, made after this cut
             if ro.hold.is_some_and(|h| !h.spot) {
-                ro.hold = None;
+                ro.end_hold_for_latch();
             }
             if ro.kept_cut {
                 log!("stream {s}: the timed start's cut at client frame {}: the renderer keeps its latency", pump.rd);
