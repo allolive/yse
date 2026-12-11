@@ -895,42 +895,79 @@ fn off_with_hdmi_alongside_never_waits_for_a_held_backend() {
 /// stream's (`set_stream_slot` clears the let-go), and the film waits for the PCM as for any
 /// other stream on it. Kept, the let-go outlived its backend's next owner and the film's Off
 /// was said held by "its HDMI copy still lets go of the PCM" while the sound played. The film
-/// goes to a backend after the Off, every write of either player taken
+/// goes to a backend after the Off, every write of either player taken.
+///
+/// The sound plays on the renderer when the Off comes (the renderer's BYE given once the rig
+/// saw the film held in its pause and the sound on the renderer route): it leaves the renderer
+/// with the film, and the backend the copy let go is the one it is given whichever of the two
+/// streams the core moves first (before the let-go the copy still carries that PCM, and the
+/// sound waits for it). A sound started from the let-go has the backend's play-out to come in
+/// (its lead and the fade, some 16 ms), less than a player takes to open; one that came after it
+/// opened a backend of its own, and the moment asked for was not tested
 #[test]
 fn a_backend_its_copy_let_go_given_to_a_gui_sound_holds_the_film_no_more() {
     let tag = "beside_gui_sounds";
     let Some(mut rig) = Rig::new(tag, &fakes(), CORE).rt() else { return };
     let page = rig.page.display().to_string();
     let start = rig.start_file().display().to_string();
-    let mut stub = rig.stub_spawn_gated("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--bye-after-ms", "3200"]);
+    let bye = rig.start_file().with_file_name("r.bye");
+    let _ = std::fs::remove_file(&bye);
+    let bye_s = bye.display().to_string();
+    let mut stub = rig.stub_spawn_gated("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--offset-ms", "5", "--beside", "--bye-file", &bye_s]);
     rig.go("r");
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
     let mut film = rig.client_spawn("c", &[PCM, &["--seconds", "6", "--seg", "1", "--page", &page, "--start-file", &start, "--script", "3.0:stop:1500"]].concat());
-    // GUI sounds, 50 ms each, 150 ms apart from just before the Off to after the resume
-    std::thread::sleep(Duration::from_millis(3100));
+    // the film held in its pause, its copy on the HDMI; the long sound on the renderer route
+    wait_for(&rig, "c.client", "# held at", 1, 10);
+    let mut long = rig.client_spawn("g0", &[PCM, &["--seconds", "2", "--seg", "2"]].concat());
+    wait_for(&rig, "core.log", "stream 1: on the renderer", 1, 5);
+    std::fs::write(&bye, b"").unwrap();
+    // short sounds after it, one after another, 150 ms apart
+    wait_for(&rig, "core.log", "HDMI alongside let go of backend", 1, 5);
     let mut sounds = Vec::new();
-    for k in 0..12u32 {
-        // (the first one long: it holds a backend it is given past the second an Off may wait)
-        let secs = if k == 0 { "2" } else { "0.05" };
-        let (out, _) = rig.client(&format!("g{k}"), &[PCM, &["--seconds", secs, "--seg", &(k + 2).to_string()]].concat());
+    for k in 1..12u32 {
+        let (out, _) = rig.client(&format!("g{k}"), &[PCM, &["--seconds", "0.05", "--seg", &(k + 2).to_string()]].concat());
         sounds.push(out);
         std::thread::sleep(Duration::from_millis(150));
     }
+    let long_ok = long.wait().unwrap().success();
     let _ = stub.wait();
     let ok = film.wait().unwrap().success();
     let core = rig.read("core.log");
     let err = rig.read("c.stderr");
     let text = rig.read("c.client");
     rig.stop();
-    eprintln!("{tag}: {}", core.lines().filter(|l| l.contains("HDMI") || l.contains("to backend") || l.contains("to the renderer") || l.contains("detached") || l.contains("Off not followed") || l.contains("let go") || l.contains("stream 0") && l.contains("backend")).collect::<Vec<_>>().join("\n"));
+    eprintln!("{tag}: {}", core.lines().filter(|l| l.contains("HDMI") || l.contains("backend") || l.contains("to the renderer") || l.contains("detached") || l.contains("Off not followed") || l.contains("let go")).collect::<Vec<_>>().join("\n"));
     assert!(ok, "{tag}: {err}");
+    assert!(long_ok, "{tag}: the long GUI sound: {}", rig.read("g0.stderr"));
     for (k, out) in sounds.iter().enumerate() {
-        assert!(out.status.success(), "{tag}: GUI sound {k}: {}", String::from_utf8_lossy(&out.stderr));
+        assert!(out.status.success(), "{tag}: GUI sound {}: {}", k + 1, String::from_utf8_lossy(&out.stderr));
     }
-    let det = core.find("renderer detached").unwrap_or_else(|| panic!("{tag}: no Off: {core}"));
-    assert!(core[..det].contains("HDMI alongside placed"), "{tag}: the copy never played before the Off: {core}");
-    assert!(core[det..].contains("stream 0: to backend"), "{tag}: the film stayed on the renderer route after the Off: {core}");
-    assert!(core.contains("stream 1: to backend 0"), "{tag}: the sound was not given the copy's backend: {core}");
+    // what the HDMI played: the copy (the film's segment, 1), the long sound (2); runs of more
+    // than a frame (a faded frame's two scaled samples read as a tag now and then: `holes`)
+    let hdmi = played_on(&rig.output(), "yfake_a");
+    let all = Played::new(&hdmi);
+    let runs = |p: &Played, seg: u32| p.runs.iter().copied().filter(|r| r.0 == seg && r.3 > 1).collect::<Vec<_>>();
+    let span = |r: (u32, u32, u64, u64)| (all.time_of(r.2).unwrap(), all.time_of(r.2 + r.3 - 1).unwrap());
+    let sound: Vec<_> = runs(&all, 2).into_iter().map(span).collect();
+    let film_runs: Vec<_> = runs(&all, 1).into_iter().map(span).collect();
+    let (Some(s0), Some(s1)) = (sound.first().map(|s| s.0), sound.last().map(|s| s.1)) else { panic!("{tag}: the long sound never played on the HDMI: {:?}", all.runs) };
+    // the sound given the backend the copy let go: it plays in the PCM the copy played in, on
+    // from it (no close and open between them)
+    let given = hdmi.iter().any(|i| {
+        let p = Played::new(std::slice::from_ref(i));
+        let (film, sound) = (runs(&p, 1), runs(&p, 2));
+        sound.first().is_some_and(|s| film.iter().any(|f| f.2 < s.2))
+    });
+    let segs = |i: &Instance| {
+        let p = Played::new(std::slice::from_ref(i));
+        p.runs.iter().filter(|r| r.3 > 1).map(|r| (r.0, r.3)).collect::<Vec<_>>()
+    };
+    assert!(given, "{tag}: the long sound was not given the backend the film's copy let go (each PCM open's (segment, frames)): {:?}", hdmi.iter().map(segs).collect::<Vec<_>>());
+    // the film not on the HDMI while the sound holds it (no backend of its own reopened on that
+    // PCM), and on it after
+    assert!(!film_runs.iter().any(|f| f.1 >= s0 && f.0 <= s1), "{tag}: the film played on the HDMI while the sound held it");
+    assert!(film_runs.iter().any(|f| f.0 > s1), "{tag}: the film never went to a backend after the Off");
     assert!(!core.contains("its HDMI copy still lets go of the PCM"), "{tag}: the let-go outlived the backend's next owner: {core}");
     // (the only wait: the PCM the sound plays on, one stream on it at a time)
     assert!(core.lines().filter(|l| l.contains("Off not followed")).all(|l| l.contains("its PCM carries another stream")), "{tag}: {core}");

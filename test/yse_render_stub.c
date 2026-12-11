@@ -15,7 +15,10 @@
  *                   [--no-pause] [--follow-rate] [--paced T --block B]
  *                   [--keep-out 1] [--tail N] [--buffer N] [--restart-at-resume]
  *                   [--pointer-at-pause] [--keeps] [--resume-late-ms N]
- *                   [--close-before-bye-ms N]
+ *                   [--close-before-bye-ms N] [--bye-file FILE]
+ *
+ * --bye-file FILE: its BYE once FILE exists (checked each pass of its loop), as --bye-after-ms
+ * at a moment the rig picks from what it observed rather than a time.
  *
  * --keeps: it keeps its latency across a cut, PCM or bitstream (its HELLO says
  * YSE_RFLAG_KEEPS): at a cut the core says (cut_skip) its output plays on, the
@@ -1275,6 +1278,7 @@ int main(int argc, char **argv)
 	long linger_ms = 0, quit_after = -1, close_before_bye = -1;
 	int beside = 0, beside_n = 0, beside_k = 0;
 	long beside_at[8];
+	const char *bye_file = NULL;
 	long bye_after = -1, die_after = -1, freeze_after = -1, declare_after = -1, gap_at = -1, gap_ms = 0, offset_after = -1;
 	double declare_ms = 0, offset_to_ms = 0;
 	unsigned codecs = 0;
@@ -1334,6 +1338,7 @@ int main(int argc, char **argv)
 		else if (!strcmp(a, "--offset-ms")) offset_ms = atof(v);
 		else if (!strcmp(a, "--codecs")) codecs = strtoul(v, NULL, 0);
 		else if (!strcmp(a, "--bye-after-ms")) bye_after = atol(v);
+		else if (!strcmp(a, "--bye-file")) bye_file = v;
 		else if (!strcmp(a, "--linger-ms")) linger_ms = atol(v);
 		else if (!strcmp(a, "--close-before-bye-ms")) close_before_bye = atol(v);
 		else if (!strcmp(a, "--quit-after-ms")) quit_after = atol(v);
@@ -1489,7 +1494,7 @@ int main(int argc, char **argv)
 			LOG("closed at %llu", (unsigned long long)now_raw());
 			_exit(0);
 		}
-		if (bye_after >= 0 && (long)ms >= bye_after) {
+		if ((bye_after >= 0 && (long)ms >= bye_after) || (bye_file && access(bye_file, F_OK) == 0)) {
 			/* --close-before-bye-ms N: its output closed first and its BYE N ms after (a
 			 * renderer whose player is torn down before it says goodbye, or one preempted
 			 * between the two): the output's stream goes before the renderer does */
