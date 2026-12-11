@@ -116,20 +116,29 @@ struct Unheard {
     on: Cause,
 }
 
-/// What a placement's instant stands on: the player's timeline (its line, its hide), the
-/// landing's delta, and on the renderer route the renderer's line (`RenderOut::line`: its fit's
-/// epoch and why it last started over; None: its declared latency)
+/// What a placement's instant stands on: the player's timeline (where its line puts the placed
+/// frame, its hide), the landing's delta, and on the renderer route the renderer's line
+/// (`RenderOut::line`: its fit's epoch and why it last started over; None: its declared latency)
 #[derive(Clone, Copy, PartialEq)]
 struct Cause {
-    line: (i64, u64, u64),
+    /// the instant the timeline's line tells for the placed frame, ns (hide and delta apart).
+    /// Not the line's anchor (x0, t0): every publish moves the anchor along the same line
+    line: f64,
     hide: i64,
     delta: f64,
     renderer: Option<crate::render::RLine>,
 }
 
 impl Cause {
-    fn of(tl: &crate::timeline::Snapshot, hide: i64, delta: f64, ro: Option<&crate::render::RenderOut>) -> Cause {
-        Cause { line: (tl.x0, tl.t0_ns, tl.ns_per_frame.to_bits()), hide, delta, renderer: ro.map(|r| r.line()) }
+    /// what client frame `w`'s instant stands on
+    fn of(tl: &crate::timeline::Snapshot, w: u64, hide: i64, delta: f64, ro: Option<&crate::render::RenderOut>) -> Cause {
+        Cause { line: due_ns(tl, w as f64, 0, 0.0), hide, delta, renderer: ro.map(|r| r.line()) }
+    }
+
+    /// the line moved the placed frame: by more than the anchor's own resolution (t0_ns is a
+    /// whole nanosecond, so the same line published again tells the frame to within one)
+    fn line_moved(&self, was: &Cause) -> bool {
+        (self.line - was.line).abs() > 1.0
     }
 
     /// why the instant moved from `was` to this, said
@@ -146,11 +155,11 @@ impl Cause {
                 if b.shifts.0 != a.shifts.0 {
                     why.push(format!("the renderer's timing moved: {}", b.shifts.1));
                 }
-                if why.is_empty() && self.line != was.line {
+                if why.is_empty() && self.line_moved(was) {
                     why.push("the renderer's fit took its samples".to_string());
                 }
             }
-            _ if self.line != was.line => why.push("the player's timeline".to_string()),
+            _ if self.line_moved(was) => why.push("the player's timeline".to_string()),
             _ => {}
         }
         if self.hide != was.hide {
@@ -546,7 +555,7 @@ impl Engine {
                 if (u.slot as f64) < x_now + reach {
                     b.unheard = None;
                 } else if d.abs() > crate::trim::DEADBAND_S * 1e9 {
-                    let why = Cause::of(&tl, h_total, delta, c.rout.as_ref()).since(&u.on);
+                    let why = Cause::of(&tl, u.w, h_total, delta, c.rout.as_ref()).since(&u.on);
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played ({why}): placed again", -d / 1e6, u.w);
                     b.unheard = None;
                     let w = out.written();
@@ -607,7 +616,7 @@ impl Engine {
                 self.trim.reanchor();
             }
             b.follow.reanchor();
-            b.unheard = Some(Unheard { slot: next_at + lead as u64, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, h_total, delta, c.rout.as_ref()) });
+            b.unheard = Some(Unheard { slot: next_at + lead as u64, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_next - now as f64) / 1e6);
         }
         let Some(n) = b.next else { return };
@@ -969,6 +978,24 @@ mod tests {
 
     fn tl() -> Snapshot {
         Snapshot { running: true, generation: 1, x0: 1000, t0_ns: 5_000_000_000, ns_per_frame: 1e9 / 48000.0, e: 1480, c_e: 2000, ..Default::default() }
+    }
+
+    /// A placement's cause is the line, not its anchor: the same line published again from
+    /// another anchor (every publish moves x0 and t0 along it) moved nothing, a line stepped by
+    /// a millisecond moved the placed frame. The anchors compared, every republish read as the
+    /// timeline moving, whatever had moved the frame
+    #[test]
+    fn a_placements_cause_is_the_line_not_its_anchor() {
+        let a = tl();
+        let npf = a.ns_per_frame;
+        // the same line, anchored 481 frames on (t0 rounded to its nanosecond, as published)
+        let b = Snapshot { x0: a.x0 + 481, t0_ns: a.t0_ns + (481.0 * npf).round() as u64, ..a };
+        let (ca, cb) = (Cause::of(&a, 2100, 0, 0.0, None), Cause::of(&b, 2100, 0, 0.0, None));
+        assert!(!cb.line_moved(&ca));
+        assert_eq!(cb.since(&ca), "");
+        // the line stepped by 1 ms
+        let c = Snapshot { t0_ns: b.t0_ns + 1_000_000, ..b };
+        assert_eq!(Cause::of(&c, 2100, 0, 0.0, None).since(&ca), "the player's timeline");
     }
 
     /// A frame's HDMI instant is the instant the player was told for it, plus δ: H (δ less the
