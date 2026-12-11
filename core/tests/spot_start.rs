@@ -71,7 +71,8 @@ fn run(tag: &str, args: &[&str], script: &str, extra: &[&str]) -> Option<(Rig, C
     let mut a: Vec<&str> = args.to_vec();
     a.extend_from_slice(&["--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", script, "--start-file", &start]);
     a.extend_from_slice(extra);
-    let (out, log) = rig.client("c", &a);
+    // (verbose: the plugin says where each timed start's first frame went)
+    let (out, log) = rig.client_env("c", &a, &[("YSE_PLUGIN_VERBOSE", "1")]);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let text = rig.read("c.client");
     rig.stop();
@@ -489,7 +490,7 @@ fn a_timed_start_preempted_while_placed_is_said_as_it_plays() {
     wait_for(&rig, "core.log", "renderer attached", 5);
     let args = ["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "2", "--rate", "48000", "--seconds", "3", "--page", &page, "--settle-after", "0.3", "--script", "1.0:spot:300", "--start-file", &start, "--spot-kodi-ms", "5"];
     let shim = build_dir().join("late_shim.so").display().to_string();
-    let (out, log) = rig.client_env("c", &args, &[("LD_PRELOAD", shim.as_str()), ("YSE_LATE_PLUGIN_CLOCK_US", "200")]);
+    let (out, log) = rig.client_env("c", &args, &[("LD_PRELOAD", shim.as_str()), ("YSE_LATE_PLUGIN_CLOCK_US", "200"), ("YSE_PLUGIN_VERBOSE", "1")]);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     let text = rig.read("c.client");
     let _ = stub.kill();

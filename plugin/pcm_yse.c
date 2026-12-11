@@ -933,10 +933,13 @@ static snd_pcm_sframes_t yse_transfer(snd_pcm_ioplug_t *io, const snd_pcm_channe
 		 * it there and never stops a bitstream unit short for it */
 		if (n > 0)
 			latch_push_spot(y, YSE_LATCH_SPOT, w, n);
-		if (n >= 0)
-			SNDERR("yse: timed start %u: the first frame %.2f ms after where it would go, at the instant answered (%.2f ms from now)",
-			       spot_q, (double)n * 1e3 / st->rate, want * 1e3 / st->rate);
-		else
+		/* (a timed start placed as answered is the normal case: said when verbose; one
+		 * that came too late is the defect, said always) */
+		if (n >= 0) {
+			if (y->verbose)
+				fprintf(stderr, "yse: timed start %u: the first frame %.2f ms after where it would go, at the instant answered (%.2f ms from now)\n",
+					spot_q, (double)n * 1e3 / st->rate, want * 1e3 / st->rate);
+		} else
 			SNDERR("yse: DEFECT: timed start %u: the first frame came %.2f ms too late for the instant answered: it plays that much after it",
 			       spot_q, (double)-n * 1e3 / st->rate);
 	}
