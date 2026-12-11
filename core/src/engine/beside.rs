@@ -70,6 +70,9 @@ pub(super) struct Beside {
     seen: u32,
     /// a latch whose frames wait for it to be applied: (its first client frame, its seq)
     stop_at: Option<(u64, u32)>,
+    /// the marks of the LAND and SPOT latches seen after it, in order: each the stop in turn,
+    /// so the frames from each are placed again where the timeline with it applied says
+    stops_after: std::collections::VecDeque<(u64, u32)>,
     /// the client frame written next; None: placed again before the next write
     next: Option<u64>,
     /// where between `next` and the frame after it the next frame is read (the copy's speed)
@@ -325,6 +328,7 @@ impl Engine {
             generation: 0,
             seen: 0,
             stop_at: None,
+            stops_after: std::collections::VecDeque::with_capacity(8),
             next: None,
             frac: 0.0,
             follow: Default::default(),
@@ -388,6 +392,7 @@ impl Engine {
                     b.unwritten = 0;
                     b.cut_owed = true;
                     b.stop_at = Some((l.wpos, q));
+                    b.stops_after.clear();
                 }
                 latch::FLUSH | latch::DROP => {
                     // the player flushed: nothing before its mark plays; the HDMI's tail is cut
@@ -398,12 +403,18 @@ impl Engine {
                     b.next = None;
                     b.cut_owed = true;
                     b.stop_at = Some((l.wpos, q));
+                    b.stops_after.clear();
                 }
                 _ => {
                     // a landing or a timed start: the frames from its mark go where the timeline
-                    // with it applied says (a backend inserts or drops there)
+                    // with it applied says (a backend inserts or drops there); one seen while an
+                    // earlier mark waits is queued behind it, its frames placed again in turn
+                    // (kept to the first, a second LAND's step was walked out by the copy's
+                    // speed at 0.2 %)
                     if b.stop_at.is_none() {
                         b.stop_at = Some((l.wpos, q));
+                    } else {
+                        b.stops_after.push_back((l.wpos, q));
                     }
                 }
             }
@@ -562,7 +573,12 @@ impl Engine {
         // frames, so for a part of one it put a frame of silence before the mark or left one
         // out, which the two latches after every resume did in the rig's seek and pause (12-11)
         if let Some(at) = applied {
-            b.stop_at = None;
+            // the next mark the stop, past those applied with this one (their frames on from
+            // this mark, placed again by the check below)
+            b.stop_at = b.stops_after.pop_front();
+            while b.stop_at.is_some_and(|(_, q)| (tl.latch_applied.wrapping_sub(q) as i32) >= 0) {
+                b.stop_at = b.stops_after.pop_front();
+            }
             if let Some(n) = b.next
                 && n >= at
                 && displacement_ns(t_next, due_heard(&tl, n as f64 + b.frac, h_total, delta, c.rout.as_ref(), now)).abs() >= npf
