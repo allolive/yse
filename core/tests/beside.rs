@@ -297,7 +297,6 @@ fn with_a_picture_delta_each_output_lands_its_own() {
     let text = rig.read("core.log");
     rig.stop();
     let _ = std::fs::remove_file(&file);
-    assert!(text.contains("landed with delta_prev 25.000 ms"), "the second stream did not land with the learned delta: {text}");
     let inst = rig.output();
     let hdmi = Played::new(&played_on(&inst, "yfake_a"));
     let vs = Played::new(&played_on(&inst, "yfake_c"));
@@ -307,6 +306,12 @@ fn with_a_picture_delta_each_output_lands_its_own() {
     let (hn, _, hmax) = time_errors_h(&hdmi, &log, after, |_| delta);
     let (vn, _, vmax) = time_errors_h(&vs, &log, after, |_| delta - 240.0);
     let (hn0, _, h0max) = time_errors(&hdmi, &log, after);
+    // landed with it: its first half second already heard at told + δ, as played (not the
+    // core's once-a-second stats line, whose first may already say "settled at delta": the
+    // second stream landed with δ and its line said settled, 1 run in the suite 12-11)
+    let (ln, _, lmax) = time_errors_h(&hdmi, &log, |t| after(t) && t < t0 + 600_000_000, |_| delta);
+    eprintln!("delta: its first half second {ln} samples, max {lmax:.2} frames off told + δ");
+    assert!(ln >= 5 && lmax < HDMI_EXACT_FRAMES, "the second stream did not land with the learned δ: {ln} samples, {lmax:.2} frames off told + δ; {text}");
     eprintln!("delta: HDMI {hn} samples, max {hmax:.2} frames off told + δ ({hn0} samples max {h0max:.2} off told); renderer {vn} samples max {vmax:.2} off told + δ - offset");
     assert!(hn >= 40 && hmax < HDMI_EXACT_FRAMES, "the HDMI off told + δ: {hn} {hmax}");
     assert!(vn >= 40 && vmax < RENDER_EXACT_FRAMES, "the renderer off told + δ - offset: {vn} {vmax}");
