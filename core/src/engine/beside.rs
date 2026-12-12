@@ -43,6 +43,25 @@ fn fault_beside_slow_place() -> bool {
     *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-slow-place"))
 }
 
+/// The holder's start fill of the copy's backend to `start` (the lead's, `Engine::start_frames`):
+/// at once when it does not rise or the backend does not play yet, else once the copy's frames
+/// committed reach it. The holder pads the copy up to its start fill on any tick its core ring
+/// is empty: raised before the frames over it are committed (a late tick's `relead`, the
+/// holder's tick before this tick's write, or between two of its chunks), the copy got that
+/// much silence and was that much further off its instant. Stored after the commit, with
+/// release: the holder reads it before the commits (acquire, yse_holder.c be_service), so a
+/// start fill it sees raised comes with the frames over it
+fn beside_start(out: &BeOut, start: u32) {
+    let be = out.be;
+    let now = rd!(be, start_frames);
+    if now == start || (start > now && hw_line(be).1 != 0 && crate::pump::Output::fill(out) < start as u64) {
+        return;
+    }
+    // SAFETY: the backend's slot is mapped for the engine's life; an aligned u32 the core alone writes
+    unsafe { std::sync::atomic::AtomicU32::from_ptr(std::ptr::addr_of_mut!((*be).start_frames)) }.store(start, Ordering::Release);
+    log!("HDMI alongside: the holder's start fill {now} -> {start} frames, the copy's frames committed over it");
+}
+
 /// the HDMI copy of a player stream on the renderer route
 pub(super) struct Beside {
     /// the backend: posted (OPEN) until `opened`
@@ -84,6 +103,9 @@ pub(super) struct Beside {
     /// the holder's pad frames on the backend when last read (`pad_total`): silence it put into
     /// the copy's stream steps the copy's displacement, which is not its clock's drift
     pads_seen: u64,
+    /// the holder padded since the last write: the next resampled write's first commit covers
+    /// the holder's next wake (`beside_resampled`)
+    catch_up: bool,
     /// the player is told from the copy's clock (`hdmi_leads`)
     leads: bool,
     /// the copy stopped (a pause, the player's frames run out): placed again when it goes on
@@ -376,6 +398,7 @@ impl Engine {
             follow: Default::default(),
             vs_follow: Default::default(),
             pads_seen: 0,
+            catch_up: false,
             leads: false,
             held: false,
             align: false,
@@ -561,10 +584,14 @@ impl Engine {
         // The holder pads a backend no stream of its own plays on (a carrier) up to its start fill
         // whenever its core ring is empty, and the copy's next frames go after the pads: so the
         // core's frames keep the DMA over the start fill until the next tick (the pipeline target
-        // past it), and no pad goes in while the HDMI plays
+        // past it), and no pad goes in while the HDMI plays. The start fill the lead asks now
+        // (grown by a late tick: `relead`, which leaves this backend's to the copy) is the one
+        // written to; the holder's is raised to it once the frames are committed over it
         let Some(mut out) = b.out.take() else { return };
-        let target = rd!(out.be, start_frames) as u64 + Self::target_frames(&self.cfg, b.rate);
+        let start = Self::start_frames(&self.cfg, b.rate, rd!(out.be, buffer_frames) as u64);
+        let target = rd!(out.be, start_frames).max(start) as u64 + Self::target_frames(&self.cfg, b.rate);
         self.beside_write(s, b, &mut out, target, now);
+        beside_start(&out, start);
         b.out = Some(out);
     }
 
@@ -603,6 +630,7 @@ impl Engine {
         let pads = unsafe { (*be).pad_total.load(Ordering::Acquire) };
         if pads != b.pads_seen {
             b.pads_seen = pads;
+            b.catch_up = true;
             b.follow.reanchor();
             if b.trims {
                 self.trim.reanchor();
@@ -808,6 +836,8 @@ impl Engine {
                 self.trim.reanchor();
             }
             b.follow.placed();
+            // (its first frames go as they are made: no catch-up of pads the placement takes in)
+            b.catch_up = false;
             b.shifted = c.rout.as_ref().map(|r| r.shifted_ns());
             b.unheard = Some(Unheard { slot: at, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_first - now as f64) / 1e6);
@@ -854,8 +884,14 @@ impl Engine {
         let mut made = 0u64;
         let t = crate::resample::table();
         // (committed a holder tick's frames at a time: a long read, the catch-up after a stall
-        // when the target has grown, is the holder's as it is made, not after it)
+        // when the target has grown, is the holder's as it is made, not after it. The first
+        // commit after the holder padded (`catch_up`) is what the DMA plays until the holder's
+        // next wake, a tick and its lateness, as the holder's own low water: the pads left the
+        // DMA at the holder's pad level, and its tick after a first commit of one tick's frames,
+        // a few us late, found the frames short of that level by those us and padded a frame or
+        // two after them, the stall's silence in two (the rig 1 run in 6))
         let chunk = (self.cfg.holder_tick_ns * b.rate as u64).div_ceil(1_000_000_000).max(1);
+        let first = if std::mem::take(&mut b.catch_up) { ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * b.rate as u64).div_ceil(1_000_000_000).max(chunk) } else { chunk };
         while made < want {
             let (i, f) = pos;
             if i + (crate::resample::HALF as u64) >= limit.min(b.end) {
@@ -888,7 +924,7 @@ impl Engine {
                 p = p.round();
             }
             pos = (i + p.floor() as u64, p - p.floor());
-            if made.is_multiple_of(chunk) && made < want {
+            if made >= first && (made - first).is_multiple_of(chunk) && made < want {
                 crate::pump::Output::write(out, &buf);
                 buf.clear();
                 crate::pump::Output::commit(out, pos.0, b.generation, 0, None, 0);

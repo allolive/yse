@@ -659,6 +659,16 @@ fn fault_die_in_commit() {
     }
 }
 
+/// YSE_CORE_FAULT=relead-slow (the rig): the tick that grows the lead (`relead`) sleeps
+/// `RELEAD_SLOW_TICKS` holder ticks after it, before its work: the holder ticks between the lead
+/// grown and the frames that tick writes, as it does when the tick's work after it outlasts the
+/// holder's next tick (a loaded host)
+fn fault_relead_slow() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| core_fault() == Some("relead-slow"))
+}
+const RELEAD_SLOW_TICKS: u64 = 3;
+
 /// YSE_CORE_FAULT=drop-after-close (tests): a stream's DROP latch (its PCM's drop, as its close
 /// drops) held while its backend is open, applied once the holder has closed it. The order the
 /// rig and the box met by chance (12-05, 12-06: a renderer's output closed with no player
@@ -1636,7 +1646,7 @@ impl Engine {
         // both within the DMA buffer: a pipeline longer than it keeps the rest in
         // the core ring (a start fill past it would never be reached)
         let dma = (period * self.cfg.periods) as u64;
-        wr!(be, Self::target_frames(&self.cfg, rate).min(dma) as u32, start_frames);
+        wr!(be, Self::start_frames(&self.cfg, rate, dma), start_frames);
         wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
         wr!(be, class.codec, codec);
         wr!(be, class.iec as u32, iec);
@@ -2534,7 +2544,12 @@ impl Engine {
 
     /// The lead the backends hold, from the lateness allowed now (it only grows): their start
     /// fill (the pipeline target) and the low water a carrier is padded under, rewritten on each
-    /// backend in use; the holder reads them every tick
+    /// backend in use; the holder reads them every tick. Not the start fill of a backend an HDMI
+    /// copy plays on: the holder pads that one up to it whenever its core ring is empty, so the
+    /// copy raises it itself once its frames are committed over it (`beside_start`). Raised here,
+    /// the holder's next tick before the copy's write padded the copy up to it: silence in the
+    /// programme, the copy that much further off its instant (the rig: a 15 ms tick, 5 ms past
+    /// the lead, padded 5 ms, then 6 ms more for the lead it grew, 12 ms for the speed to walk out)
     fn relead(&mut self) {
         for i in 0..MAX_BACKENDS {
             if !matches!(self.hstate(i), bstate::PREPARED | bstate::RUNNING) {
@@ -2543,9 +2558,22 @@ impl Engine {
             let be = self.be(i);
             let rate = rd!(be, rate);
             let dma = rd!(be, buffer_frames) as u64;
-            wr!(be, Self::target_frames(&self.cfg, rate).min(dma) as u32, start_frames);
+            if self.beside_on(i).is_none() {
+                wr!(be, Self::start_frames(&self.cfg, rate, dma), start_frames);
+            }
             wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
         }
+        if fault_relead_slow() {
+            let t0 = now_raw_ns();
+            std::thread::sleep(std::time::Duration::from_nanos(RELEAD_SLOW_TICKS * self.cfg.holder_tick_ns));
+            log!("fault: the tick slept {:.3} ms after the lead grew ({RELEAD_SLOW_TICKS} holder ticks)", (now_raw_ns() - t0) as f64 / 1e6);
+        }
+    }
+
+    /// a backend's start fill: the pipeline target, within its DMA buffer (a pipeline longer than
+    /// it keeps the rest in the core ring: a start fill past it would never be reached)
+    pub(super) fn start_frames(cfg: &Config, rate: u32, dma: u64) -> u32 {
+        Self::target_frames(cfg, rate).min(dma) as u32
     }
 
     /// The player's session open and its clock standing (`yse_render.stood`), on every render

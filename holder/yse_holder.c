@@ -2457,6 +2457,14 @@ static void be_service(int i)
 	if (!h->pcm)
 		return;
 	status_update(i);
+	/* the levels the DMA is padded to, read before the view: the core raises
+	 * an HDMI copy's start fill only once its frames over it are committed
+	 * (beside.rs beside_start, a release store after the commit), so a start
+	 * fill read raised comes with those frames in the view. Read after it, a
+	 * commit and a raise between the two reads padded the copy up to the new
+	 * fill under frames already there */
+	uint32_t start_frames = __atomic_load_n(&b->start_frames, __ATOMIC_ACQUIRE);
+	uint32_t low_frames = __atomic_load_n(&b->low_frames, __ATOMIC_ACQUIRE);
 	/* a core preempted inside its commit: its last consistent view (older,
 	 * never torn), so the DMA is still fed or padded; a late core is covered */
 	struct cview v;
@@ -2642,8 +2650,8 @@ static void be_service(int i)
 	/* the core ring ran dry and the DMA would run out before two more ticks:
 	 * pad (the carrier), unless this backend is playing out (route change) */
 	/* the DMA must last until the next wake: a tick and its lateness */
-	uint64_t low = b->low_frames ? b->low_frames : (2 * (uint64_t)tick_us * b->rate + 999999) / 1000000;
-	uint64_t start_fill = b->start_frames ? b->start_frames : 2 * (uint64_t)b->period_frames;
+	uint64_t low = low_frames ? low_frames : (2 * (uint64_t)tick_us * b->rate + 999999) / 1000000;
+	uint64_t start_fill = start_frames ? start_frames : 2 * (uint64_t)b->period_frames;
 	/* An underrun is the player's when it is running and its own ring is
 	 * empty: then nothing is padded, the backend plays its silence fill as
 	 * hardware does, and the plugin reports the xrun, as today. Otherwise the

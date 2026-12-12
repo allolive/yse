@@ -380,12 +380,36 @@ fn a_placement_outlasting_the_holders_tick_keeps_the_hdmi_on_its_instant() {
 /// client's ramp (`--ramp`) says where each frame played was read
 #[test]
 fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
-    let Some(mut rig) = Rig::new("beside_stall_catch_up", &fakes(), CORE).rt() else { return };
+    stall_caught_up("beside_stall_catch_up", None);
+}
+
+/// The same stall, the tick that grows the lead for it sleeping three holder ticks after it
+/// grew, before the copy's frames are written (YSE_CORE_FAULT=relead-slow: a tick whose work
+/// outlasts the holder's next tick, as on a loaded host). The lead grown is no silence in the
+/// copy: the pads are the stall's alone (the sleep counted in it), the copy's frames are what
+/// raises its DMA to the new lead. The holder padded the copy up to the new lead before its
+/// frames came: 6 ms of silence more than the stall's, the copy as far further off its instant
+/// (without the fault every run on an idle rig, 22 in 22: two pad runs, 5 ms and 6 ms, the
+/// first tick's chunk of the copy between them; under load one run of 12 ms for a 5 ms stall,
+/// the holder's tick before the first chunk)
+#[test]
+fn a_lead_grown_by_a_stall_pads_the_copy_no_further() {
+    stall_caught_up("beside_stall_relead", Some("relead-slow"));
+}
+
+/// A core tick held 15 ms after a seek (`a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed`), the core
+/// started with YSE_CORE_FAULT=`fault`
+fn stall_caught_up(name: &str, fault: Option<&str>) {
+    let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
     let shim = build_dir().join("late_shim.so").display().to_string();
     let at_file = rig.run.join("late_tick_at");
     let at_path = at_file.display().to_string();
     rig.reap_core();
-    rig.start_core_env(&[("LD_PRELOAD", &shim), ("YSE_LATE_TICK_US", "15000"), ("YSE_LATE_TICK_AT_FILE", &at_path)]);
+    let mut env = vec![("LD_PRELOAD", shim.as_str()), ("YSE_LATE_TICK_US", "15000"), ("YSE_LATE_TICK_AT_FILE", at_path.as_str())];
+    if let Some(f) = fault {
+        env.push(("YSE_CORE_FAULT", f));
+    }
+    rig.start_core_env(&env);
     let page = rig.page.display().to_string();
     let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
@@ -414,7 +438,7 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     let _ = stub.wait();
     let core = rig.read("core.log");
     rig.stop();
-    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("late_shim")).collect::<Vec<_>>().join("\n"));
+    eprintln!("{}", core.lines().filter(|l| l.contains("HDMI") || l.contains("late_shim") || l.contains("fault:")).collect::<Vec<_>>().join("\n"));
     let stall_line = core.lines().find(|l| l.contains("late_shim: a core tick woke")).unwrap_or_else(|| panic!("no stall injected: {core}"));
     let num = |after: &str, before: &str| stall_line.split(after).nth(1).and_then(|r| r.split(before).next()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap();
     let (stall, held_us) = (num("woke at ", " ns"), num("held ", " us"));
@@ -434,10 +458,12 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     let reach = stall - ahead as u64;
     // on its instant between the seek's placement and the stall
     let (bn, _, bmax) = time_errors(&hdmi, &log, |t| t > flush + 200_000_000 && t < reach);
-    assert!(bn >= 5 && bmax < HDMI_EXACT_FRAMES, "before the stall: {bn} {bmax}");
+    assert!(bn >= 5 && bmax < HDMI_EXACT_FRAMES, "before the stall: {bn} {bmax}: {:?}", time_error_series(&hdmi, &log, |t| t > flush + 200_000_000 && t < reach));
     // not placed again for the stall
     assert!(!core.contains("DEFECT"), "{core}");
-    let moved: Vec<&str> = core.lines().filter(|l| l.contains("HDMI alongside: its instant moved ")).collect();
+    // (from the stall on: the copy's first placement may be placed again before its first
+    // frame plays, the renderer's timing moving as its output settles, which is no stall's)
+    let moved: Vec<&str> = core.lines().skip_while(|l| !l.contains("late_shim: a core tick woke")).filter(|l| l.contains("HDMI alongside: its instant moved ")).collect();
     assert!(moved.is_empty(), "placed again: {moved:#?}");
     let after = time_error_series(&hdmi, &log, |t| t >= reach);
     let (_, peak) = after.iter().fold((0u64, 0.0f64), |m, &(t, e)| if e.abs() > m.1.abs() { (t, e) } else { m });
@@ -445,8 +471,10 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     // own measure of its latest tick (the shim's hold, and whatever the host added to it: a
     // tick measured 30.3 ms late for the shim's 15 ms, the suite 12-11)
     let late_ms = core.lines().filter_map(|l| l.split("core lateness: ").nth(1)?.split("worst ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).fold(0.0f64, f64::max);
-    let held = (held_us as f64 / 1e3).max(late_ms);
-    assert!(peak.abs() >= HDMI_EXACT_FRAMES && peak.abs() <= held * rate / 1e3, "after the stall at most {peak:.1} frames off (the tick held {held_us} us, measured {late_ms:.3} ms late)");
+    // (and the fault's sleep after it, `relead-slow`: the core as long without a write)
+    let slept_ms = core.lines().find_map(|l| l.split("fault: the tick slept ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).unwrap_or(0.0);
+    let held = (held_us as f64 / 1e3).max(late_ms) + slept_ms;
+    assert!(peak.abs() >= HDMI_EXACT_FRAMES && peak.abs() <= held * rate / 1e3, "after the stall at most {peak:.1} frames off (the tick held {held_us} us, measured {late_ms:.3} ms late, {slept_ms:.3} ms slept)");
     // back on its instant: from the first sample after which none is off it again to the end
     // (the speed walks the last of the step out over TAU_S, so the edge of the bound is crossed
     // inside the reads' own spread: the first sample inside it is not yet "back")
@@ -455,6 +483,17 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     // renderer's output untouched
     let pads = stalls(&hdmi, |t| t < flush + 200_000_000);
     assert_eq!(pads.len(), 1, "the holder's pads in the copy: {pads:?}");
+    // the stall's own: the copy's frames keep the DMA a lead past the holder's pad level (its
+    // start fill), so it pads from a lead after the core's last write to the core's next, a
+    // tick and the held tick's lateness after it (and the fault's sleep). Never more: a lead
+    // the stall grew is the copy's frames to fill, not the holder's pads (the holder's tick, the
+    // pad unit and the core's write inside its tick: within two holder ticks of it)
+    let lead_ms = core.lines().find_map(|l| l.split("over the configured ").nth(1)?.split(')').next()?.parse::<f64>().ok()).unwrap();
+    let tick_ms = 1.0;
+    let due_ms = tick_ms + late_ms.max(held_us as f64 / 1e3) + slept_ms - lead_ms;
+    let pad_ms = pads[0].1 as f64 / rate * 1e3;
+    eprintln!("stall: {pad_ms:.3} ms of pads in the copy, the stall's own {due_ms:.3} ms (a tick, {late_ms:.3} ms late, {slept_ms:.3} ms slept, a lead of {lead_ms:.3} ms)");
+    assert!(pad_ms <= due_ms + 2.0 * tick_ms, "{pad_ms:.3} ms of pads in the copy for a stall of {due_ms:.3} ms past the lead");
     let g_at = hdmi.zero_runs.iter().find(|z| hdmi.time_of(z.0).is_some_and(|t| t as u64 == pads[0].0)).unwrap().0;
     let steps = hdmi.content_steps(g_at, u64::MAX);
     let (_, vd, _) = holes(&vs);
