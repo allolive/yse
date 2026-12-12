@@ -42,26 +42,34 @@ fn played_on(inst: &[Instance], fake: &str) -> Vec<Instance> {
 }
 
 /// (lost, played twice) content frames, and the holes (index, frames), of the player's segment
-/// (the longest run's): a faded frame's two scaled samples read as a tag now and then, with
-/// another segment (the content's tags are sample values)
+/// (the longest run of places'): a faded frame's two scaled samples read as a tag now and then,
+/// with another segment (the content's tags are sample values). Judged on the places read
+/// (`Played::place_runs`, as `Played::run_steps`): the HDMI copy's speed reads between frames,
+/// each frame's place moving by one to the speed's most, and the sinc's frames across the
+/// ramp's wrap (`--ramp`, every `RAMP_PERIOD`) read as no place but were read. Judged on the
+/// content frames nearest the places (`Played::runs`), a copy walking a whole frame to stay
+/// nearest its instant (`resample` module doc) lost or played twice the frame where the
+/// nearest stepped, and one read well between its frames lost 98 frames (the sinc's taps and
+/// two) at every wrap
 fn holes(p: &Played) -> (u64, u64, Vec<(u32, u64)>) {
+    let zeros = |a: u64, b: u64| p.zero_runs.iter().map(|&(s, l)| (s + l).min(b).saturating_sub(s.max(a))).sum::<u64>();
     let (mut lost, mut dup, mut at) = (0u64, 0u64, Vec::new());
-    let mut seen = std::collections::HashSet::new();
-    let seg = p.runs.iter().max_by_key(|r| r.3).map_or(0, |r| r.0);
-    let runs: Vec<_> = p.runs.iter().copied().filter(|r| r.0 == seg && r.3 > 1).collect();
-    for r in &runs {
-        for i in 0..r.3 as u32 {
-            if !seen.insert((r.0, r.1 + i)) {
-                dup += 1;
-            }
-        }
-    }
+    let seg = p.place_runs.iter().max_by_key(|r| r.4 - r.3).map_or(0, |r| r.0);
+    let runs: Vec<_> = p.place_runs.iter().copied().filter(|r| r.0 == seg && r.4 > r.3).collect();
     for w in runs.windows(2) {
         let (a, b) = (w[0], w[1]);
-        let end = a.1 as u64 + a.3;
-        if b.1 as u64 > end {
-            lost += b.1 as u64 - end;
-            at.push((a.1 + a.3 as u32, b.1 as u64 - end));
+        let read = (b.3 - a.4 - zeros(a.4 + 1, b.3)) as f64;
+        let off = (b.1 - a.2) - read;
+        if off.abs() <= read * yse_core::resample::MOST + RAMP_READ_OFF {
+            continue;
+        }
+        // (a part of a frame left out or read again counts as one)
+        let n = off.abs().ceil() as u64;
+        if off > 0.0 {
+            lost += n;
+            at.push(((a.2 + 1.0).round() as u32, n));
+        } else {
+            dup += n;
         }
     }
     (lost, dup, at)
@@ -718,7 +726,7 @@ fn the_hdmi_gets_each_channel_where_the_card_plays_it() {
     let Some(mut rig) = Rig::new("beside_chmap", &fakes(), CORE).rt() else { return };
     let mut stub = rig.stub_spawn("r", &["--out", "yfake_c", "--lead-ms", "10", "--declared-ms", "20", "--codecs", "0x1bc", "--beside"]);
     wait_for(&rig, "core.log", "renderer attached", 1, 5);
-    let (out, _) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "8", "--chtags", "--seconds", "2"]);
+    let (out, _) = rig.client("c", &["--device", "yse", "--mode", "pcm", "--format", "s32", "--channels", "8", "--chtags", "--ramp", "--seconds", "2"]);
     let err = String::from_utf8_lossy(&out.stderr).to_string();
     assert!(out.status.success(), "{err}");
     let _ = stub.kill();
@@ -737,7 +745,12 @@ fn the_hdmi_gets_each_channel_where_the_card_plays_it() {
         let i = played_on(&inst, fake);
         let d = i[0].data();
         let fb = i[0].fb;
-        // (the join's and the leave's faded frames carry no whole tags: left out)
+        // (the join's and the leave's faded frames carry no whole tags: left out; and the
+        // frames the HDMI copy's speed read between two (`--ramp`: their tag reads as no ramp's,
+        // `content`), whose channel tags are no frame's: with the tag's complement on channel 1
+        // a frame read between two read as the tag now and then, the complement being linear,
+        // and its channel tags a position off, the copy walking a whole frame to stay nearest
+        // its instant, `resample` module doc)
         (0..d.len() / fb).map(|k| &d[k * fb..(k + 1) * fb]).filter(|f| content(f).is_some()).map(|f| (2..8).map(|c| tag_pos(f, c)).collect::<Vec<_>>()).filter(|p| p.iter().all(Option::is_some)).collect::<Vec<_>>()
     };
     let hdmi = positions("yfake_b");
@@ -817,19 +830,20 @@ fn off_takes_the_copy_over(name: &str, offset_ms: &str) {
     let hdmi_inst = played_on(&inst, "yfake_a");
     let hdmi = Played::new(&hdmi_inst);
     let (lost, dup, at) = holes(&hdmi);
-    // the longest time between two content frames heard in a row on the HDMI
-    let mut gap = (0.0f64, (0u32, 0u32), 0u64);
-    // (the player's content runs, in order: a faded frame's samples read as a tag now and then)
-    let seg = hdmi.runs.iter().max_by_key(|r| r.3).map_or(0, |r| r.0);
-    let runs: Vec<_> = hdmi.runs.iter().copied().filter(|r| r.0 == seg && r.3 > 1).collect();
-    for w in runs.windows(2) {
-        if let (Some(a), Some(b)) = (hdmi.time_of(w[0].2 + w[0].3 - 1), hdmi.time_of(w[1].2))
-            && (b - a) / 1e6 > gap.0
-        {
-            gap = ((b - a) / 1e6, (w[0].1 + w[0].3 as u32 - 1, w[1].1), w[1].2 - (w[0].2 + w[0].3));
-        }
-    }
-    eprintln!("off: the longest gap {:.3} ms, between content {:?}, {} frames not the player's between", gap.0, gap.1, gap.2);
+    // the longest silence inside the content on the HDMI (silence to the bit between the first
+    // and the last place read of the player's content, and a frame: the time between two
+    // content frames heard in a row). Read between content runs (`Played::runs`), a copy read
+    // between its frames by its speed across the ramp's wrap read as 98 frames of gap, which
+    // were content heard (`holes`)
+    let seg = hdmi.place_runs.iter().max_by_key(|r| r.4 - r.3).map_or(0, |r| r.0);
+    let span = hdmi.place_runs.iter().filter(|r| r.0 == seg).fold((u64::MAX, 0u64), |m, r| (m.0.min(r.3), m.1.max(r.4)));
+    let gap = hdmi
+        .zero_runs
+        .iter()
+        .filter(|&&(g, n)| g > span.0 && g + n <= span.1)
+        .filter_map(|&(g, n)| Some((hdmi.time_of(g + n)? - hdmi.time_of(g - 1)?) / 1e6).map(|t| (t, g, n)))
+        .fold((0.0f64, 0u64, 0u64), |m, x| if x.0 > m.0 { x } else { m });
+    eprintln!("off: the longest gap {:.3} ms, {} frames of silence from global frame {}", gap.0, gap.2, gap.1);
     let gap = gap.0;
     let t0 = log.samples.first().map_or(0, |s| s.t1);
     let (n, p99, max) = time_errors(&hdmi, &log, |t| t > t0 + 100_000_000);
@@ -843,9 +857,11 @@ fn off_takes_the_copy_over(name: &str, offset_ms: &str) {
 
 /// No clock trim (--no-trim; the rig has none either) and the HDMI's clock 200 ppm off the
 /// renderer's output's (its fake at 230 ppm, the renderer's at 30: the HDMI runs fast): the copy
-/// is read slower to follow it, never a frame put in or left out by a placement. It reads frame for frame until it
-/// is the trim's deadband off, then follows the clock, its drift learned. The sinc reads it
-/// between its frames from there: the client's ramp (`--ramp`) says where each was read
+/// is read slower to follow it, never a frame put in or left out by a placement. It reads frame
+/// for frame, held to the nearest whole frame of its instant by whole frames walked at the
+/// speed's limit, until those and what is left are the trim's deadband off, then follows the
+/// clock, its drift learned. The sinc reads it between its frames from there: the client's ramp
+/// (`--ramp`) says where each was read
 #[test]
 fn with_no_trim_the_copy_follows_a_drifting_clock_by_its_speed() {
     let fakes = vec![Fake { name: "yfake_a", ppm: 230.0, fifo: 32 }, Fake { name: "yfake_b", ppm: 30.0, fifo: 16 }, Fake { name: "yfake_c", ppm: 30.0, fifo: 0 }];
