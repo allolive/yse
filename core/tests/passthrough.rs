@@ -349,3 +349,74 @@ fn a_bitstream_that_starves_then_flushes_goes_on_on_the_same_pcm() {
         assert_eq!(r.underrun, 0, "{}", m.name);
     }
 }
+
+/// A core tick held 50 ms (test/late_shim.c, once, 1.5 s into an AC-3 stream), past what the
+/// DMA and the core ring hold (the lead, and the whole data burst the core writes at once), the tick that grows the lead for it sleeping six holder ticks after it
+/// (YSE_CORE_FAULT=relead-slow: its work outlasting the holder's ticks, as on a loaded host).
+/// The holder pads a running bitstream with pause bursts when its DMA is under the low water
+/// and the core ring empty, up to the start fill: through the stall and the sleep, each pad
+/// is at most the start fill the lead had (the stall's own). The lead grown is the pump's
+/// frames to fill: the start fill rises once they are committed over it (`starts_follow`).
+/// Raised by `relead` at the top of the tick, the holder's pad inside the sleep went up to the
+/// new start fill (768 frames, the whole DMA, for 480): 6 ms of pause bursts more in the
+/// programme, all of it played that much later, the player told a delay 6 ms short
+#[test]
+fn a_lead_grown_by_a_stall_pads_a_bitstream_no_further() {
+    let m = MODES.iter().find(|m| m.name == "ac3").unwrap();
+    // the holder traces its pads (YSE_HOLDER_TRACE: "pad <backend> t <ns> n <frames> ...")
+    let holder_trace = std::path::Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("iec_stall_relead-{}.pads", std::process::id()));
+    let _ = std::fs::remove_file(&holder_trace);
+    let Some(mut rig) = Rig::new_with_holder_env("iec_stall_relead", &fakes(), CORE, &[("YSE_HOLDER_TRACE", holder_trace.to_str().unwrap())]).rt() else { return };
+    let shim = build_dir().join("late_shim.so").display().to_string();
+    let at_file = rig.run.join("late_tick_at");
+    let at_path = at_file.display().to_string();
+    rig.reap_core();
+    rig.start_core_env(&[("LD_PRELOAD", &shim), ("YSE_LATE_TICK_US", "50000"), ("YSE_LATE_TICK_AT_FILE", &at_path), ("YSE_CORE_FAULT", "relead-slow")]);
+    let watch = {
+        let (c_log, at_file) = (rig.writer_file("c.client"), at_file.clone());
+        std::thread::spawn(move || {
+            let t0 = std::time::Instant::now();
+            while t0.elapsed() < std::time::Duration::from_secs(20) {
+                let text = std::fs::read_to_string(&c_log).unwrap_or_default();
+                if let Some(at) = text.lines().find_map(|l| l.strip_prefix("# first_write ")?.trim().parse::<u64>().ok()) {
+                    std::fs::write(&at_file, format!("{}\n", at + 1_500_000_000)).unwrap();
+                    return;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(10));
+            }
+        })
+    };
+    let page = rig.page.display().to_string();
+    let (out, log) = rig.client("c", &["--device", "yse_hdmi", "--mode", m.name, "--seconds", "4", "--page", &page]);
+    watch.join().unwrap();
+    assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+    let core = rig.read("core.log");
+    rig.stop();
+    let stall_line = core.lines().find(|l| l.contains("late_shim: a core tick woke")).unwrap_or_else(|| panic!("no stall injected: {core}"));
+    let num = |after: &str, before: &str| stall_line.split(after).nth(1).and_then(|r| r.split(before).next()).and_then(|v| v.trim().parse::<u64>().ok()).unwrap();
+    // (the shim's instant is where the hold starts)
+    let (woke, held_us) = (num("woke at ", " ns"), num("held ", " us"));
+    let slept_ms = core.lines().find_map(|l| l.split("fault: the tick slept ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).unwrap_or_else(|| panic!("the lead did not grow: {core}"));
+    let lead_ms = core.lines().find_map(|l| l.split("over the configured ").nth(1)?.split(')').next()?.parse::<f64>().ok()).unwrap();
+    // the start fill the lead had: the pipeline target, the lead (yse_shm.h start_frames)
+    let start = (lead_ms * m.rate as f64 / 1e3).ceil() as u64;
+    let pads: Vec<(u64, u64)> = std::fs::read_to_string(&holder_trace)
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| {
+            let w: Vec<&str> = l.split_whitespace().collect();
+            (w.first() == Some(&"pad")).then(|| (w[3].parse().unwrap(), w[5].parse().unwrap()))
+        })
+        .collect();
+    // from the stall to well past the sleep's end and the first writes after it
+    let to = woke + held_us * 1000 + ((slept_ms + 30.0) * 1e6) as u64;
+    let inside: Vec<(u64, u64)> = pads.iter().copied().filter(|&(t, _)| t + 20_000_000 > woke && t < to).collect();
+    eprintln!("stall: woke {woke}, slept {slept_ms:.3} ms, lead {lead_ms:.3} ms (start fill {start}): pads (ms from the wake, frames) {:?}", inside.iter().map(|&(t, n)| ((t as f64 - woke as f64) / 1e6, n)).collect::<Vec<_>>());
+    assert!(!inside.is_empty(), "no pause bursts padded in the stall: the case is not made");
+    assert!(inside.iter().all(|&(_, n)| n <= start), "a pad past the start fill the lead had ({start} frames): {inside:?}");
+    assert!(!core.contains("DEFECT"), "{core}");
+    if std::env::var_os("YSE_RIG_KEEP").is_none() {
+        let _ = std::fs::remove_file(&holder_trace);
+    }
+    let _ = log;
+}

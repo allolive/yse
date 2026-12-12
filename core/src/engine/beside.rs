@@ -43,25 +43,6 @@ fn fault_beside_slow_place() -> bool {
     *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-slow-place"))
 }
 
-/// The holder's start fill of the copy's backend to `start` (the lead's, `Engine::start_frames`):
-/// at once when it does not rise or the backend does not play yet, else once the copy's frames
-/// committed reach it. The holder pads the copy up to its start fill on any tick its core ring
-/// is empty: raised before the frames over it are committed (a late tick's `relead`, the
-/// holder's tick before this tick's write, or between two of its chunks), the copy got that
-/// much silence and was that much further off its instant. Stored after the commit, with
-/// release: the holder reads it before the commits (acquire, yse_holder.c be_service), so a
-/// start fill it sees raised comes with the frames over it
-fn beside_start(out: &BeOut, start: u32) {
-    let be = out.be;
-    let now = rd!(be, start_frames);
-    if now == start || (start > now && hw_line(be).1 != 0 && crate::pump::Output::fill(out) < start as u64) {
-        return;
-    }
-    // SAFETY: the backend's slot is mapped for the engine's life; an aligned u32 the core alone writes
-    unsafe { std::sync::atomic::AtomicU32::from_ptr(std::ptr::addr_of_mut!((*be).start_frames)) }.store(start, Ordering::Release);
-    log!("HDMI alongside: the holder's start fill {now} -> {start} frames, the copy's frames committed over it");
-}
-
 /// YSE_CORE_FAULT=beside-place-gap (the rig): a placement's commit is followed by two holder
 /// ticks asleep before the frames after it are written and committed, as a tick whose work after
 /// the placement (a first write read between frames, in a debug build, on a loaded host)
@@ -600,7 +581,9 @@ impl Engine {
         let start = Self::start_frames(&self.cfg, b.rate, rd!(out.be, buffer_frames) as u64);
         let target = rd!(out.be, start_frames).max(start) as u64 + Self::target_frames(&self.cfg, b.rate);
         self.beside_write(s, b, &mut out, target, now);
-        beside_start(&out, start);
+        if let Some(was) = out.follow_start(start) {
+            log!("stream {s}: HDMI alongside: the holder's start fill {was} -> {start} frames, the copy's frames committed over it");
+        }
         b.out = Some(out);
     }
 

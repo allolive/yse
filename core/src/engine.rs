@@ -440,6 +440,27 @@ impl BeOut {
     /// a commit that places: the core frame written next goes at DMA frame `at` (yse_shm.h
     /// place_at), whatever the holder adds before it sees this commit; with a cut, what the
     /// backend holds past its driver point goes first
+    /// The holder's start fill of this backend to `start` (the lead's, `Engine::start_frames`):
+    /// at once when it does not rise or the backend does not play yet, else once the frames
+    /// committed reach it. The holder pads a backend up to its start fill when its core ring is
+    /// empty: a carrier (an HDMI copy's backend) on any tick, a bitstream's below its low water
+    /// (pause bursts, kept under a running stream). Raised before the frames over it are
+    /// committed (a late tick's `relead` at the top of the tick, the holder's tick before the
+    /// tick's write), the pads went up to the new fill: silence or pause bursts in the
+    /// programme past the stall's own, everything after them that much later. Stored after the
+    /// commit, with release: the holder reads it before the commits (acquire, yse_holder.c
+    /// be_service), so a start fill it sees raised comes with the frames over it. Some(the fill
+    /// it was) when it moved
+    pub(crate) fn follow_start(&self, start: u32) -> Option<u32> {
+        let be = self.be;
+        let now = rd!(be, start_frames);
+        if now == start || (start > now && hw_line(be).1 != 0 && crate::pump::Output::fill(self) < start as u64) {
+            return None;
+        }
+        // SAFETY: the backend's slot is mapped for the engine's life; an aligned u32 the core alone writes
+        unsafe { std::sync::atomic::AtomicU32::from_ptr(std::ptr::addr_of_mut!((*be).start_frames)) }.store(start, Ordering::Release);
+        Some(now)
+    }
     pub(crate) fn commit_placed(&mut self, c_e: u64, generation: u32, cut: bool, at: u64) {
         let w = self.core_w;
         self.commit_frames(c_e, generation, 0, cut.then_some(w), 0, Some((w, at)));
@@ -667,7 +688,9 @@ fn fault_relead_slow() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| core_fault() == Some("relead-slow"))
 }
-const RELEAD_SLOW_TICKS: u64 = 3;
+/// (longer than a bitstream backend's padding period, its start fill less its low water, 5
+/// holder ticks here: a pad comes inside it whatever its phase)
+const RELEAD_SLOW_TICKS: u64 = 6;
 
 /// YSE_CORE_FAULT=drop-after-close (tests): a stream's DROP latch (its PCM's drop, as its close
 /// drops) held while its backend is open, applied once the holder has closed it. The order the
@@ -2546,7 +2569,9 @@ impl Engine {
     /// fill (the pipeline target) and the low water a carrier is padded under, rewritten on each
     /// backend in use; the holder reads them every tick. Not the start fill of a backend an HDMI
     /// copy plays on: the holder pads that one up to it whenever its core ring is empty, so the
-    /// copy raises it itself once its frames are committed over it (`beside_start`). Raised here,
+    /// copy raises it itself once its frames are committed over it (`BeOut::follow_start`), as a
+    /// stream's output does after the tick's writes (`starts_follow`: a bitstream is padded with
+    /// pause bursts up to it below its low water). Raised here,
     /// the holder's next tick before the copy's write padded the copy up to it: silence in the
     /// programme, the copy that much further off its instant (the rig: a 15 ms tick, 5 ms past
     /// the lead, padded 5 ms, then 6 ms more for the lead it grew, 12 ms for the speed to walk out)
@@ -2558,7 +2583,7 @@ impl Engine {
             let be = self.be(i);
             let rate = rd!(be, rate);
             let dma = rd!(be, buffer_frames) as u64;
-            if self.beside_on(i).is_none() {
+            if self.beside_on(i).is_none() && !self.streams.values().any(|c| c.out.as_ref().is_some_and(|o| o.be == be)) {
                 wr!(be, Self::start_frames(&self.cfg, rate, dma), start_frames);
             }
             wr!(be, ((self.cfg.holder_tick_ns + self.cfg.holder_late_ns) * rate as u64).div_ceil(1_000_000_000).min(dma) as u32, low_frames);
@@ -2567,6 +2592,18 @@ impl Engine {
             let t0 = now_raw_ns();
             std::thread::sleep(std::time::Duration::from_nanos(RELEAD_SLOW_TICKS * self.cfg.holder_tick_ns));
             log!("fault: the tick slept {:.3} ms after the lead grew ({RELEAD_SLOW_TICKS} holder ticks)", (now_raw_ns() - t0) as f64 / 1e6);
+        }
+    }
+
+    /// After the tick's writes: each stream output's start fill to the lead's, once its frames
+    /// committed reach it (`BeOut::follow_start`; `relead` leaves them to this)
+    fn starts_follow(&self) {
+        for c in self.streams.values() {
+            let Some(out) = c.out.as_ref() else { continue };
+            let start = Self::start_frames(&self.cfg, rd!(out.be, rate), rd!(out.be, buffer_frames) as u64);
+            if let Some(was) = out.follow_start(start) {
+                log!("stream {}: the holder's start fill {was} -> {start} frames, the frames committed over it", c.slot);
+            }
         }
     }
 
@@ -3445,6 +3482,7 @@ impl Engine {
             for &s in &slots[..n] {
                 self.service(s, now);
             }
+            self.starts_follow();
             self.publish_waits();
             self.vs_deepen_tick();
             self.publish_render_input_ended();

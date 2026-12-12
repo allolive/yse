@@ -395,7 +395,7 @@ fn a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed() {
     stall_caught_up("beside_stall_catch_up", None);
 }
 
-/// The same stall, the tick that grows the lead for it sleeping three holder ticks after it
+/// The same stall, the tick that grows the lead for it sleeping six holder ticks after it
 /// grew, before the copy's frames are written (YSE_CORE_FAULT=relead-slow: a tick whose work
 /// outlasts the holder's next tick, as on a loaded host). The lead grown is no silence in the
 /// copy: the pads are the stall's alone (the sleep counted in it), the copy's frames are what
@@ -410,7 +410,8 @@ fn a_lead_grown_by_a_stall_pads_the_copy_no_further() {
 }
 
 /// A core tick held 15 ms after a seek (`a_stall_longer_than_the_lead_after_a_seek_is_caught_up_by_the_copys_speed`), the core
-/// started with YSE_CORE_FAULT=`fault`
+/// started with YSE_CORE_FAULT=`fault`. 20 s of the player: the fault's 6 ms sleep makes the
+/// copy's step 12 ms, some 8 s to walk out at the speed's most, and the run goes on 5 s past it
 fn stall_caught_up(name: &str, fault: Option<&str>) {
     let Some(mut rig) = Rig::new(name, &fakes(), CORE).rt() else { return };
     let shim = build_dir().join("late_shim.so").display().to_string();
@@ -443,7 +444,7 @@ fn stall_caught_up(name: &str, fault: Option<&str>) {
             }
         })
     };
-    let (out, log) = rig.client("c", &[PCM, &["--seconds", "17", "--page", &page, "--script", "1.5:flush"]].concat());
+    let (out, log) = rig.client("c", &[PCM, &["--seconds", "20", "--page", &page, "--script", "1.5:flush"]].concat());
     watch.join().unwrap();
     assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
     let _ = stub.kill();
