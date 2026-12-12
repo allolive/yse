@@ -381,6 +381,18 @@ fn a_placement_committed_before_its_frames_keeps_the_hdmi_on_its_instant() {
     seek_and_pause_env("beside_place_gap", &[], None, &[("YSE_CORE_FAULT", "beside-place-gap")]);
 }
 
+/// A placement's frames committed a holder tick's at a time, three holder ticks asleep after
+/// the first (YSE_CORE_FAULT=beside-chunk-gap): the holder finds the DMA holding the first
+/// tick's frames, short of its start fill, and the core ring empty. Nothing is padded while the
+/// DMA holds frames past its next wake: the frames after go on from the first, the copy on its
+/// instant from the join, after the seek and after the pause. Padded as a carrier up to its
+/// start fill there, the frames after the pads went that much later than placed (the rig: 169
+/// to 322 frames after a re-placement, placed again for it, and again, 2 runs in 5)
+#[test]
+fn a_placement_whose_frames_come_a_tick_at_a_time_keeps_the_hdmi_on_its_instant() {
+    seek_and_pause_env("beside_chunk_gap", &[], None, &[("YSE_CORE_FAULT", "beside-chunk-gap")]);
+}
+
 /// A core tick held 15 ms (test/late_shim.c, once, 1 s after the seek), longer than the
 /// stand-in's 10 ms lead: the holder pads the HDMI copy's DMA and the copy comes back off its
 /// instant by the stall less the lead. It is not placed again for that (a cut and a new
@@ -625,10 +637,12 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     // ("its instant moved ... placed again") follows a placement of its own ("HDMI alongside
     // placed") and is followed by one; that one is never placed again: no chain of them
     assert!(!core.contains("DEFECT"), "{core}");
+    // (the rig's own re-placement, beside-chunk-gap's, is no step of the timeline: none of a chain)
     let events: Vec<&str> = core.lines().filter(|l| l.contains("HDMI alongside placed: ") || l.contains("HDMI alongside: its instant moved ")).collect();
     let moved: Vec<&str> = events.iter().copied().filter(|l| l.contains("its instant moved ")).collect();
     for w in events.windows(3) {
-        assert!(!(w[0].contains("instant moved") && w[2].contains("instant moved")), "a re-placement placed again: {events:#?}");
+        let step = |l: &str| l.contains("instant moved") && !l.contains("(the rig's fault: ");
+        assert!(!(step(w[0]) && step(w[2])), "a re-placement placed again: {events:#?}");
     }
     eprintln!("re-placements: {moved:#?}");
     // and each for the one cause seen: the release placed where the renderer says it went on
@@ -637,7 +651,8 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     // not logged then); it did not come back in 100 runs of the three cases with the cause
     // logged. Should it, this names its cause instead of passing it
     for m in &moved {
-        assert!(m.contains("(the renderer's timing moved: the release placed where the renderer says its output went on)"), "placed again for a cause not known: {m}");
+        let rig_own = env.contains(&("YSE_CORE_FAULT", "beside-chunk-gap")) && m.contains("(the rig's fault: placed again on its instant)");
+        assert!(rig_own || m.contains("(the renderer's timing moved: the release placed where the renderer says its output went on)"), "placed again for a cause not known: {m}");
     }
     assert_eq!((hd, vd), (0, 0), "content played twice");
     match stall {

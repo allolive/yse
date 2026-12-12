@@ -349,8 +349,10 @@ struct hbe {
 	uint32_t hold_seen;
 	int hold_active;
 	int hold_placed;      /* released (or the core's placement taken): the first frames are placed, no promise cut before them */
-	/* the core's placement applied and none of its frames in the DMA yet: its first frame goes at
-	 * place_wait_at, so no carrier pad goes in before it (place_apply) */
+	/* the core's placement applied: PLACE_FIRST, none of its frames in the DMA yet (its first
+	 * frame goes at place_wait_at, no carrier pad before it); PLACE_FILLING, its frames coming
+	 * in, the core not ahead of the DMA yet (a carrier pad only where the DMA would run out
+	 * before the next wake). place_apply, be_service */
 	int place_wait;
 	uint64_t place_wait_at;
 	/* released: the stream goes on (the release is the clock's restart), and
@@ -2123,6 +2125,8 @@ static void place_pads(int i)
 		h->place_to = 0;
 }
 
+enum { PLACE_NONE, PLACE_FIRST, PLACE_FILLING };
+
 /* a placement (yse_shm.h place_at), its frame next in the core ring: the pads before it up to
  * place_at, or its own pads past it taken back (never a core frame, never inside the rewind
  * margin: then as early as the DMA allows, said). A bitstream's pads are whole pause bursts:
@@ -2141,7 +2145,7 @@ static void place_apply(int i, const struct cview *v)
 	 * after those pads, the copy that many frames off its instant from there on (the rig: 431
 	 * frames after the start's re-placement, 9 ms). The DMA holds the pads up to `at` meanwhile;
 	 * should no frame come by the time the pointer reaches it, the carrier pads again */
-	h->place_wait = 1;
+	h->place_wait = PLACE_FIRST;
 	h->place_wait_at = at > h->appl ? at : h->appl;
 	if (h->appl > at)
 		cut_dma_to(i, at > h->appl_core_end ? at : h->appl_core_end);
@@ -2621,8 +2625,14 @@ static void be_service(int i)
 	int placing = v.place_seq != h->place_seen && v.place_at && !h->cut_pending && !h->hold_active;
 	if (placing && cr > v.place_from)
 		h->place_seen = v.place_seq; /* a cut took the ring past it: nothing of it to place */
-	else if (placing && cr == v.place_from)
+	else if (placing && cr == v.place_from) {
+		/* (the DMA as the placement left it: read before it, the fill was the cut's, a
+		 * re-placement's margin, and the carrier below padded up to the start fill from
+		 * there, after the placement's first frames) */
 		place_apply(i, &v);
+		fill = h->appl > h->hw_total ? h->appl - h->hw_total : 0;
+		room = b->buffer_frames > fill ? b->buffer_frames - fill : 0;
+	}
 	placing = v.place_seq != h->place_seen;
 	if (h->place_to && !h->cut_pending) {
 		place_pads(i);
@@ -2636,8 +2646,8 @@ static void be_service(int i)
 		n = 0;
 	if (n) {
 		uint64_t c = copy_core(i, cr, n);
-		if (c)
-			h->place_wait = 0;
+		if (c && h->place_wait == PLACE_FIRST)
+			h->place_wait = PLACE_FILLING;
 		if (h->player_dry && c) {
 			LOG("backend %d: the player writes again after %llu frames of its underrun", i, (unsigned long long)h->player_dry_frames);
 			h->player_dry = 0;
@@ -2720,9 +2730,12 @@ static void be_service(int i)
 		if (cview_read(b, &v2) == 0)
 			closed = v2.write_closed;
 	}
-	if (h->place_wait && h->hw_total >= h->place_wait_at)
-		h->place_wait = 0;
-	if ((!unread || h->hold_active) && !closed && h->started && !h->cut_pending && !starved && !h->place_wait) {
+	if (h->place_wait == PLACE_FIRST && h->hw_total >= h->place_wait_at)
+		h->place_wait = PLACE_NONE;
+	/* (the core ahead of the DMA again, frames left in its ring: its pipeline is back) */
+	if (h->place_wait == PLACE_FILLING && unread)
+		h->place_wait = PLACE_NONE;
+	if ((!unread || h->hold_active) && !closed && h->started && !h->cut_pending && !starved && h->place_wait != PLACE_FIRST) {
 		int hold = holder_stream_of(i);
 		/* the trigger is two ticks (the start ramp never pads); once padding,
 		 * fill to two periods, so a late holder wakeup cannot run the DMA dry */
@@ -2743,6 +2756,20 @@ static void be_service(int i)
 		 * a receiver keeps its lock on, never zeros in programme: kept) */
 		if (!b->iec && live_core && hold < 0 && !h->hold_active && core_stream_running(i))
 			to = 0;
+		/* a placement's frames coming in, the core not ahead of the DMA yet: it commits them
+		 * as it makes them, a holder tick's at a time, and this tick can find its ring empty
+		 * between two of its commits, the DMA short of the start fill (a re-placement puts its
+		 * first frame as early as the holder's next tick can reach). Padded up to the start
+		 * fill there, the frames after the pads went that much later than placed, every frame
+		 * of the copy off its instant (the rig: 169 to 322 frames, the re-placement placed
+		 * again for it, and again). The DMA holds core frames past the next wake: nothing
+		 * padded. Short of that, the core is late, a stall: the carrier as ever */
+		if (h->place_wait == PLACE_FILLING) {
+			if (fill >= low)
+				to = 0;
+			else
+				h->place_wait = PLACE_NONE;
+		}
 		if ((live_core && !streaming && hold < 0 && !h->resuming) || h->hold_active) {
 			/* a carrier under a core stream that is not running (between a
 			 * prepare and the first write, a pause): the player's next frame

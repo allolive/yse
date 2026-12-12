@@ -52,6 +52,26 @@ fn fault_beside_place_gap() -> bool {
     *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-place-gap"))
 }
 
+/// YSE_CORE_FAULT=beside-chunk-gap (the rig): after a placement, the commit of its first holder
+/// tick's frames is followed by three holder ticks asleep before the rest of them are made, as a
+/// tick whose read between frames (a debug build, a loaded host) outlasts the holder's next ticks.
+/// And the resume's placement is placed again once, on its own instant, when its first frame is
+/// `CHUNK_GAP_REPLACE_FRAMES` from the DMA pointer, as a renderer whose timing moved then (a
+/// late word of its output going on; in the rig's own pause it comes some 2 to 5 ms after the
+/// placement, the frame 20 ms out): the cut leaves the DMA short of the start fill, and the
+/// holder finds the re-placement's first tick of frames there and its ring empty
+fn fault_beside_chunk_gap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-chunk-gap"))
+}
+
+/// (beside-chunk-gap: a placement whose first chunk is not committed yet)
+static CHUNK_GAP_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (beside-chunk-gap: the resume's placement not placed again yet)
+static CHUNK_GAP_REPLACE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+/// (beside-chunk-gap: 12 ms at 48 kHz, the re-placement's DMA then short of the start fill)
+const CHUNK_GAP_REPLACE_FRAMES: f64 = 576.0;
+
 /// the HDMI copy of a player stream on the renderer route
 pub(super) struct Beside {
     /// the backend: posted (OPEN) until `opened`
@@ -675,6 +695,9 @@ impl Engine {
             b.held = false;
             if b.next.is_some() {
                 log!("stream {s}: HDMI alongside: the clock runs again: placed on its instant");
+                if fault_beside_chunk_gap() {
+                    CHUNK_GAP_REPLACE.store(true, Ordering::Relaxed);
+                }
                 b.next = None;
             }
         }
@@ -715,6 +738,11 @@ impl Engine {
                 let stepped = on.renderer.map(|r| r.shifts.0) != u.on.renderer.map(|r| r.shifts.0);
                 if (u.slot as f64) < x_now + reach {
                     b.unheard = None;
+                } else if fault_beside_chunk_gap() && (u.slot as f64) < x_now + CHUNK_GAP_REPLACE_FRAMES && CHUNK_GAP_REPLACE.swap(false, Ordering::Relaxed) {
+                    log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played (the rig's fault: placed again on its instant): placed again", -d / 1e6, u.w);
+                    b.unheard = None;
+                    (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
+                    again = true;
                 } else if d.abs() > crate::trim::DEADBAND_S * 1e9 || (stepped && d.abs() > npf / 2.0) {
                     let why = on.since(&u.on);
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played ({why}): placed again", -d / 1e6, u.w);
@@ -822,6 +850,9 @@ impl Engine {
             if fault_beside_place_gap() {
                 std::thread::sleep(std::time::Duration::from_nanos(2 * self.cfg.holder_tick_ns));
             }
+            if fault_beside_chunk_gap() {
+                CHUNK_GAP_OWED.store(true, Ordering::Relaxed);
+            }
             (b.next, b.frac) = (Some(w), 0.0);
             if !b.joined {
                 b.joined = true;
@@ -923,6 +954,9 @@ impl Engine {
                 crate::pump::Output::write(out, &buf);
                 buf.clear();
                 crate::pump::Output::commit(out, pos.0, b.generation, 0, None, 0);
+                if fault_beside_chunk_gap() && CHUNK_GAP_OWED.swap(false, Ordering::Relaxed) {
+                    std::thread::sleep(std::time::Duration::from_nanos(3 * self.cfg.holder_tick_ns));
+                }
             }
         }
         if !buf.is_empty() {
