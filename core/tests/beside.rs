@@ -678,8 +678,13 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
             // before ran out under the DMA) leaves the holder padding: silence the copy was
             // given for anything else is the engine's own (two placements after each resume
             // each gave the copy a frame of silence, or left one out: 12-11)
-            let worst = |what: &str| core.lines().filter_map(|l| l.split(what).nth(1)?.split(" ms").next()?.trim().parse::<f64>().ok()).fold(0.0f64, f64::max);
-            let (late_ms, lead_ms) = (core.lines().filter_map(|l| l.split("core lateness: ").nth(1)?.split("worst ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).fold(0.0f64, f64::max), worst("lead "));
+            // (the lead the stall met: the one configured, before any growth. A tick that late
+            // grows it (engine.rs relead), and the lead after it is no measure of the stall: an
+            // 18 ms host stall, the holder 17.5 ms late with it, met the 10 ms lead and was read
+            // against the 24 ms it grew to, the rig 12-11. And "lead " alone also read "the
+            // lead left" of the renderer route's lines)
+            let late_ms = core.lines().filter_map(|l| l.split("core lateness: ").nth(1)?.split("worst ").nth(1)?.split(" ms").next()?.parse::<f64>().ok()).fold(0.0f64, f64::max);
+            let lead_ms = core.lines().find_map(|l| l.strip_prefix("core: lead ")?.split("over the configured ").nth(1)?.split(')').next()?.parse::<f64>().ok()).unwrap_or(f64::INFINITY);
             const CORE_TICK_MS: f64 = 1.0; // (the core's default tick, engine.rs)
             eprintln!("seek+pause: {frames} frames of the holder's pads in the HDMI copy; the core's latest tick {late_ms:.3} ms late, its lead {lead_ms:.3} ms");
             assert!(late_ms > lead_ms - CORE_TICK_MS, "{name}: {frames} frames of silence in the HDMI copy {:.3} s into the run with no tick later than the lead (the latest {late_ms:.3} ms, the lead {lead_ms:.3} ms)", (at as f64 - log.samples[0].t1 as f64) / 1e9);
