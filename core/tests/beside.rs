@@ -369,6 +369,18 @@ fn a_placement_outlasting_the_holders_tick_keeps_the_hdmi_on_its_instant() {
     seek_and_pause_env("beside_slow_place", &[], None, &[("YSE_CORE_FAULT", "beside-slow-place")]);
 }
 
+/// A placement committed two holder ticks before the frames after it (YSE_CORE_FAULT=
+/// beside-place-gap): the holder applies it with the core ring empty behind it. Its pads go up
+/// to the DMA frame it names and no further until its first frame is in: the first frame where
+/// the core placed it, the copy on its instant from the join, after the seek and after the
+/// pause. Padded as a carrier up to its start fill there, the first frame went after those
+/// pads, every frame after it as late (the rig: 431 frames, the copy 9 ms off after the start's
+/// re-placement and some frames off still after the seek, 3 runs in some 60)
+#[test]
+fn a_placement_committed_before_its_frames_keeps_the_hdmi_on_its_instant() {
+    seek_and_pause_env("beside_place_gap", &[], None, &[("YSE_CORE_FAULT", "beside-place-gap")]);
+}
+
 /// A core tick held 15 ms (test/late_shim.c, once, 1 s after the seek), longer than the
 /// stand-in's 10 ms lead: the holder pads the HDMI copy's DMA and the copy comes back off its
 /// instant by the stall less the lead. It is not placed again for that (a cut and a new

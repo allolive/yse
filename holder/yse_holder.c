@@ -349,6 +349,10 @@ struct hbe {
 	uint32_t hold_seen;
 	int hold_active;
 	int hold_placed;      /* released (or the core's placement taken): the first frames are placed, no promise cut before them */
+	/* the core's placement applied and none of its frames in the DMA yet: its first frame goes at
+	 * place_wait_at, so no carrier pad goes in before it (place_apply) */
+	int place_wait;
+	uint64_t place_wait_at;
 	/* released: the stream goes on (the release is the clock's restart), and
 	 * one still paused then is about to: its frames follow the held ones, so
 	 * no carrier is padded behind them as for a pause, only as for a late
@@ -1612,6 +1616,7 @@ static int be_open_finish(int i)
 	h->seg_ok = 0;
 	h->hold_seen = atomic_load(&b->hold_seq);
 	h->hold_active = h->hold_placed = 0;
+	h->place_wait = 0;
 	h->resuming = 0;
 	h->hold_lead = 0;
 	h->hold_pad = 0;
@@ -2129,6 +2134,15 @@ static void place_apply(int i, const struct cview *v)
 	h->place_seen = v->place_seq;
 	h->hold_placed = 1; /* no promise cut before it (cleared once its frames are read) */
 	uint64_t at = v->place_at;
+	/* Its first frame goes at `at` (or at appl, the DMA past it already): until a frame of it is
+	 * in, the carrier's pads stay out (be_service). A placement the core committed before the
+	 * frames after it (its tick's write after the commit outlasting this tick) found the core
+	 * ring empty behind it, and the carrier padded up to its start fill there: the first frame
+	 * after those pads, the copy that many frames off its instant from there on (the rig: 431
+	 * frames after the start's re-placement, 9 ms). The DMA holds the pads up to `at` meanwhile;
+	 * should no frame come by the time the pointer reaches it, the carrier pads again */
+	h->place_wait = 1;
+	h->place_wait_at = at > h->appl ? at : h->appl;
 	if (h->appl > at)
 		cut_dma_to(i, at > h->appl_core_end ? at : h->appl_core_end);
 	if (h->appl > at) {
@@ -2622,6 +2636,8 @@ static void be_service(int i)
 		n = 0;
 	if (n) {
 		uint64_t c = copy_core(i, cr, n);
+		if (c)
+			h->place_wait = 0;
 		if (h->player_dry && c) {
 			LOG("backend %d: the player writes again after %llu frames of its underrun", i, (unsigned long long)h->player_dry_frames);
 			h->player_dry = 0;
@@ -2704,7 +2720,9 @@ static void be_service(int i)
 		if (cview_read(b, &v2) == 0)
 			closed = v2.write_closed;
 	}
-	if ((!unread || h->hold_active) && !closed && h->started && !h->cut_pending && !starved) {
+	if (h->place_wait && h->hw_total >= h->place_wait_at)
+		h->place_wait = 0;
+	if ((!unread || h->hold_active) && !closed && h->started && !h->cut_pending && !starved && !h->place_wait) {
 		int hold = holder_stream_of(i);
 		/* the trigger is two ticks (the start ramp never pads); once padding,
 		 * fill to two periods, so a late holder wakeup cannot run the DMA dry */

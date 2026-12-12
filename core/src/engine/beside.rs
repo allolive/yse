@@ -62,6 +62,15 @@ fn beside_start(out: &BeOut, start: u32) {
     log!("HDMI alongside: the holder's start fill {now} -> {start} frames, the copy's frames committed over it");
 }
 
+/// YSE_CORE_FAULT=beside-place-gap (the rig): a placement's commit is followed by two holder
+/// ticks asleep before the frames after it are written and committed, as a tick whose work after
+/// the placement (a first write read between frames, in a debug build, on a loaded host)
+/// outlasts the holder's next tick
+fn fault_beside_place_gap() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-place-gap"))
+}
+
 /// the HDMI copy of a player stream on the renderer route
 pub(super) struct Beside {
     /// the backend: posted (OPEN) until `opened`
@@ -827,6 +836,9 @@ impl Engine {
                 std::thread::sleep(std::time::Duration::from_nanos(2 * self.cfg.holder_tick_ns));
             }
             out.commit_placed(w, b.generation, again, at);
+            if fault_beside_place_gap() {
+                std::thread::sleep(std::time::Duration::from_nanos(2 * self.cfg.holder_tick_ns));
+            }
             (b.next, b.frac) = (Some(w), 0.0);
             if !b.joined {
                 b.joined = true;
