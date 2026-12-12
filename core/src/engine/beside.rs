@@ -116,6 +116,9 @@ pub(super) struct Beside {
     next: Option<u64>,
     /// where between `next` and the frame after it the next frame is read (the copy's speed)
     frac: f64,
+    /// whole frames the copy's speed asked (`Follow::take_hold`) not walked yet (positive: read
+    /// ahead), walked at the speed's limit and landed on exactly (`beside_resampled`)
+    hold: f64,
     /// the copy's speed (`resample`): PCM on a clock no trim reaches
     follow: crate::resample::Follow,
     /// the renderer's speed asked while the HDMI leads (a bitstream on a clock no trim reaches)
@@ -133,8 +136,13 @@ pub(super) struct Beside {
     /// a handover waits for the read to come to a whole frame (`beside_handover`)
     align: bool,
     /// the first client frame not written yet: a placement never goes before it (nothing is
-    /// played twice); 0 after a cut or a new generation
+    /// played twice); 0 after a cut or a new generation. And where between it and the frame
+    /// after it the next frame was to be read (the copy's speed, `frac`): a placement going on
+    /// from it goes on from there. From the whole frame, the copy read again what it had read
+    /// past it before a pause (the rig: 0.5 to 0.9 of a frame, the copy read that far between
+    /// its frames)
     unwritten: u64,
+    unwritten_frac: f64,
     /// a cut owed to the HDMI's tail (a flush, a new generation): asked at the next feed
     cut_owed: bool,
     /// the first landing is a join (faded in); those after it are not
@@ -204,6 +212,7 @@ impl Marks {
 struct Unheard {
     slot: u64,
     w: u64,
+    frac: f64,
     fade_in_left: u64,
     on: Cause,
 }
@@ -415,7 +424,9 @@ impl Engine {
             stops_after: Marks::default(),
             next: None,
             frac: 0.0,
-            follow: Default::default(),
+            hold: 0.0,
+            // (held to the nearest whole frame of its instant: `resample` module doc)
+            follow: crate::resample::Follow::new(1.0 / f.rate as f64),
             vs_follow: Default::default(),
             pads_seen: 0,
             catch_up: false,
@@ -423,6 +434,7 @@ impl Engine {
             held: false,
             align: false,
             unwritten: 0,
+            unwritten_frac: 0.0,
             cut_owed: false,
             joined: false,
             fade_in_left: 0,
@@ -475,7 +487,7 @@ impl Engine {
                     // a new generation: client frames start again; what is queued is cut
                     (b.first, b.end, b.generation) = (l.wpos, l.wpos, l.generation);
                     b.next = None;
-                    b.unwritten = 0;
+                    (b.unwritten, b.unwritten_frac) = (0, 0.0);
                     b.cut_owed = true;
                     b.stop_at = Some((l.wpos, q));
                     b.stops_after.clear();
@@ -678,11 +690,12 @@ impl Engine {
         // A latch's mark reached and the latch applied: the copy's frames from the mark go where
         // the timeline with it says. Played on from the frames before it, they are placed again
         // if that moved them by a frame or more (the content then steps, as a backend's frames
-        // do there; the copy's speed follows nothing inside the trim's deadband, and a renderer
-        // resuming early steps them by some 14 frames). A latch that moves them less (a timed
-        // start's, a landing of no step) leaves the copy playing on: a placement puts whole
-        // frames, so for a part of one it put a frame of silence before the mark or left one
-        // out, which the two latches after every resume did in the rig's seek and pause (12-11)
+        // do there; inside the trim's deadband the copy's speed holds it to the nearest whole
+        // frame only, and a renderer resuming early steps them by some 14 frames). A latch that
+        // moves them less (a timed start's, a landing of no step) leaves the copy playing on: a
+        // placement puts whole frames, so for a part of one it put a frame of silence before the
+        // mark or left one out, which the two latches after every resume did in the rig's seek
+        // and pause (12-11)
         if let Some(at) = applied {
             // the next mark the stop, past those applied with this one (their frames on from
             // this mark, placed again by the check below)
@@ -760,13 +773,13 @@ impl Engine {
                 } else if forced_at.is_some_and(|f| (u.slot as f64) < x_now + f) && CHUNK_GAP_REPLACE.swap(false, Ordering::Relaxed) {
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played (the rig's fault: placed again on its instant): placed again", -d / 1e6, u.w);
                     b.unheard = None;
-                    (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
+                    (b.next, b.frac, b.unwritten, b.unwritten_frac, b.fade_in_left) = (None, 0.0, u.w, u.frac, u.fade_in_left);
                     again = true;
                 } else if d.abs() > crate::trim::DEADBAND_S * 1e9 || (stepped && d.abs() > npf / 2.0) {
                     let why = on.since(&u.on);
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played ({why}): placed again", -d / 1e6, u.w);
                     b.unheard = None;
-                    (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
+                    (b.next, b.frac, b.unwritten, b.unwritten_frac, b.fade_in_left) = (None, 0.0, u.w, u.frac, u.fade_in_left);
                     again = true;
                 }
             }
@@ -796,7 +809,10 @@ impl Engine {
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms (the renderer's timing moved: {}): walked out at the speed's limit over {:.0} ms", (now_s - was) / 1e6, c.rout.as_ref().map_or("", |r| r.line().shifts.1), (now_s - was).abs() / crate::resample::MOST / 1e6);
                 }
                 b.shifted = shifted;
-                b.follow.step(d, now, ff);
+                // (the whole frames asked and not walked yet taken out: the loop sees the copy
+                // where it stands once they are)
+                b.follow.step(d - b.hold * npf, now, ff);
+                b.hold += b.follow.take_hold();
                 // (a known step's walk through: the told instant stepped with the renderer's
                 // timing and the walk moved the copy by it, or the copy is left off by the step)
                 if let Some((size, off)) = b.follow.walk_check() {
@@ -842,7 +858,10 @@ impl Engine {
             // never a frame before the oldest kept, nor one written already (a resume, or the
             // frames running out at the stream's end, goes on from the first not written, its
             // instant ahead: silence up to it); a frame whose instant passed is not played late
-            let mut w = exact.ceil().max(b.first.max(b.unwritten) as f64) as u64;
+            // (going on from the first frame not written: from where it was to be read, the
+            // fraction the copy's speed left with it)
+            let from = if b.unwritten >= b.first { b.unwritten as f64 + b.unwritten_frac } else { b.first as f64 };
+            let (mut w, mut frac) = if exact >= from { (exact.ceil() as u64, 0.0) } else { (from.floor() as u64, from - from.floor()) };
             // (placed again with nothing to place yet: the cut goes now, the frames it takes
             // written again when they are placed)
             let cut_now = |out: &mut BeOut| {
@@ -853,14 +872,14 @@ impl Engine {
             };
             if b.iec {
                 match b.burst_at_or_after(w) {
-                    Some(k) => w = k,
+                    Some(k) => (w, frac) = (k, 0.0),
                     None => return cut_now(out), // its next burst not written yet
                 }
             }
             if w >= b.end || !before_stop(w, b) {
                 return cut_now(out); // its frame not written yet, or a latch before it not applied yet
             }
-            let lead = (w as f64 - exact).round().max(0.0) as u64;
+            let lead = (w as f64 + frac - exact).round().max(0.0) as u64;
             let at = earliest + lead;
             if fault_beside_slow_place() {
                 std::thread::sleep(std::time::Duration::from_nanos(2 * self.cfg.holder_tick_ns));
@@ -875,7 +894,7 @@ impl Engine {
             if again && fault_beside_late_replace() {
                 CHUNK_GAP_OWED.store(true, Ordering::Relaxed);
             }
-            (b.next, b.frac) = (Some(w), 0.0);
+            (b.next, b.frac) = (Some(w), frac);
             if !b.joined {
                 b.joined = true;
                 b.fade_in_left = if b.iec { 0 } else { fade_len };
@@ -884,10 +903,11 @@ impl Engine {
                 self.trim.reanchor();
             }
             b.follow.placed();
+            b.hold = 0.0;
             // (its first frames go as they are made: no catch-up of pads the placement takes in)
             b.catch_up = false;
             b.shifted = c.rout.as_ref().map(|r| r.shifted_ns());
-            b.unheard = Some(Unheard { slot: at, w, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
+            b.unheard = Some(Unheard { slot: at, w, frac, fade_in_left: b.fade_in_left, on: Cause::of(&tl, w, h_total, delta, c.rout.as_ref()) });
             log!("stream {s}: HDMI alongside placed: client frame {w} (due at {exact:.3}), after {lead} frames of silence; its next frame plays in {:.2} ms", (t_first - now as f64) / 1e6);
         }
         let Some(n) = b.next else { return };
@@ -899,7 +919,7 @@ impl Engine {
             b.held = true;
             return;
         }
-        if !b.iec && !b.trims && (b.follow.rate != 0.0 || b.frac != 0.0 || b.align) {
+        if !b.iec && !b.trims && (b.follow.rate != 0.0 || b.frac != 0.0 || b.align || b.hold != 0.0) {
             self.beside_resampled(b, out, n, want, limit, fade_len);
             return;
         }
@@ -917,7 +937,9 @@ impl Engine {
             n = unit_end;
         }
         b.next = Some(n);
-        b.unwritten = b.unwritten.max(n);
+        if n > b.unwritten {
+            (b.unwritten, b.unwritten_frac) = (n, 0.0);
+        }
         crate::pump::Output::commit(out, n, b.generation, 0, None, 0);
     }
 
@@ -966,9 +988,22 @@ impl Engine {
             made += 1;
             // aligning: the fraction's rest to the next whole frame at the most speed (the
             // drift's speed set aside for those few frames), landing on it exactly
-            let step = if b.align { if f == 0.0 { 0.0 } else { (1.0 - f).min(crate::resample::MOST) } } else { rate };
+            let mut step = if b.align { if f == 0.0 { 0.0 } else { (1.0 - f).min(crate::resample::MOST) } } else { rate };
+            // (the whole frames held: walked at what the speed's limit leaves, each frame's part
+            // taken off them, landing where the fraction was: on the frame itself from a whole
+            // frame, the stream bit for bit again)
+            let landed = b.hold != 0.0 && !b.align && {
+                let room = if b.hold > 0.0 { (crate::resample::MOST - step).max(0.0) } else { (-crate::resample::MOST - step).min(0.0) };
+                let w = if b.hold > 0.0 { b.hold.min(room) } else { b.hold.max(room) };
+                step += w;
+                b.hold -= w;
+                if b.hold.abs() < 1e-9 {
+                    b.hold = 0.0;
+                }
+                b.hold == 0.0
+            };
             let mut p = f + 1.0 + step;
-            if b.align && (p - p.round()).abs() < 1e-9 {
+            if (b.align || landed) && (p - p.round()).abs() < 1e-9 {
                 p = p.round();
             }
             pos = (i + p.floor() as u64, p - p.floor());
@@ -990,7 +1025,9 @@ impl Engine {
         if b.align && b.frac == 0.0 {
             b.follow.rate = 0.0;
         }
-        b.unwritten = b.unwritten.max(pos.0);
+        if (pos.0, pos.1) > (b.unwritten, b.unwritten_frac) {
+            (b.unwritten, b.unwritten_frac) = pos;
+        }
         crate::pump::Output::commit(out, pos.0, b.generation, 0, None, 0);
     }
 

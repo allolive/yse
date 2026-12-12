@@ -22,6 +22,21 @@
 //!   deadband (trim::DEADBAND_S, 0.5 ms: what the trim holds the HDMI inside with Virtual Sound
 //!   off, the picture's genlock phase noise); from then on (`engaged`) it follows the clock.
 //!   Two clocks that do not drift apart, their instant not moving, are never resampled.
+//! - Inside that deadband the copy is held to the nearest whole frame of its instant
+//!   (`Follow::new`'s `frame_s`): a displacement past half a frame asks one whole frame
+//!   (`take_hold`), which the reader walks at the speed's limit (`MOST`: a frame in 10 ms at
+//!   48 kHz) and lands on exactly, the caller giving the displacement with what is left of it
+//!   taken out, and the copy reads frame for frame again on the far side, the stream bit for
+//!   bit, half a frame or less off. A placement puts whole frames, half a frame off at most,
+//!   and nothing else kept it there: the told line settling after the placement, or the clocks
+//!   parting, moved the instant on under the copy, which stayed where it was until the trim's
+//!   deadband, 24 frames. The rig: the copy
+//!   0.5 to 1.0 frames off its instant in 17 runs of 29 of tests/beside.rs
+//!   `a_renderer_resuming_late_keeps_the_hdmi_on_its_instant`, the core's own displacement
+//!   saying the same, read on top of the told delay's own spread: 2.17 frames against the
+//!   2.0 the HDMI is held to, 1 run in 16. The loop engages once what those walks took out
+//!   and what is left are the deadband off together (`held`): a clock that parts is followed
+//!   by the loop as before, held to the nearest frame by those walks until then.
 //! - What the instant itself is known to move at is fed forward (`step`'s `ff`): on the renderer
 //!   route the told timeline follows the renderer, which plays the rate the engine asks of it
 //!   (its clock's correction and a late release's repay, what it says it applies). That speed is
@@ -179,6 +194,13 @@ pub struct Follow {
     pub drift: f64,
     /// the displacement left the deadband once: the loop follows the clock from then
     pub engaged: bool,
+    /// a frame (s): until the loop engages, the copy is held to the nearest whole frame of its
+    /// instant (0: not held); the whole frames asked of the reader and not taken yet (as the
+    /// displacement: positive, read ahead); and what those frames took out since the placement
+    /// (s, as the displacement): with what is left, what the displacement would be without them
+    frame: f64,
+    hold: f64,
+    held: f64,
     sum: f64,
     n: u32,
     since: u64,
@@ -214,6 +236,20 @@ struct WalkCheck {
 }
 
 impl Follow {
+    /// A loop held to the nearest whole frame of its instant (a frame `frame_s` long) until it
+    /// engages; 0: not held, the displacement left as it is inside the deadband
+    pub fn new(frame_s: f64) -> Follow {
+        Follow { frame: frame_s, ..Default::default() }
+    }
+
+    /// The whole frames asked since the last call (positive: read that many ahead, heard
+    /// sooner), for the reader to walk at the speed's limit and land on exactly. From the next
+    /// step on, the displacement given is to have what is left of them taken out (frames left
+    /// times a frame): the loop sees the copy where it stands once they are walked
+    pub fn take_hold(&mut self) -> f64 {
+        std::mem::take(&mut self.hold)
+    }
+
     /// One displacement `d_ns` (positive: heard late) at `now`, the instant moving at `ff` (a
     /// fraction, positive: its content sooner and sooner) against the clock the copy is read on
     /// as far as that is known: the speed, `ff` at once and the loop's own once a window is full
@@ -268,8 +304,20 @@ impl Follow {
                 self.drift += (own - self.drift) * (dt / TAU_DRIFT_S).min(1.0);
             }
         }
+        // (held to the nearest whole frame: past half a frame, a whole frame asked of the
+        // reader, the loop's line and a walk's check carried with it)
+        let mut d = d;
+        if !self.engaged && self.frame > 0.0 && d.abs() > self.frame / 2.0 {
+            let k = self.frame * d.signum();
+            self.hold += d.signum();
+            self.held += k;
+            d -= k;
+            if let Some(c) = self.check.as_mut() {
+                c.before -= k * 1e9;
+            }
+        }
         self.last = Some((d, t));
-        self.engaged |= d.abs() > crate::trim::DEADBAND_S;
+        self.engaged |= (d + self.held).abs() > crate::trim::DEADBAND_S;
         self.corr = if self.engaged { (self.drift + d / TAU_S).clamp(-MOST, MOST) } else { 0.0 };
         self.speed(ff)
     }
@@ -297,7 +345,7 @@ impl Follow {
     /// counts from here
     pub fn placed(&mut self) {
         self.reanchor();
-        (self.walk, self.walk_rate) = (0.0, 0.0);
+        (self.walk, self.walk_rate, self.hold, self.held) = (0.0, 0.0, 0.0, 0.0);
     }
 
     /// The instant stepped by `d_ns` (as `step`'s displacement) by a move the caller knows of:
@@ -507,6 +555,54 @@ mod tests {
                     // loop read some of it over a long walk as the clock's drift)
                     assert!(off * if told { 1.0 } else { -1.0 } > 0.0, "{}", off / npf);
                 }
+            }
+        }
+    }
+
+    /// Held to the nearest whole frame of its instant (`Follow::new`): placed 0.4 frames off,
+    /// its reads jittering a quarter of a frame around it, the copy is read frame for frame;
+    /// placed 0.7 frames late or 0.9 early, or its instant settling 0.6 frames on after the
+    /// placement, one whole frame is asked (`take_hold`), the reader walks it at the speed's
+    /// limit, and the copy stands within half a frame on the far side, read frame for frame
+    /// again, the loop never engaged. Not held (the trim's deadband alone), the copy stayed
+    /// where it was
+    #[test]
+    fn the_copy_is_held_to_the_nearest_whole_frame() {
+        let npf = 1e9 / 48000.0;
+        // (placed off by, the instant moving on by at 0.5 s, held, whole frames walked)
+        for (off, settle, held, walks) in [(0.4, 0.0, true, 0.0), (0.7, 0.0, true, -1.0), (-0.9, 0.0, true, 1.0), (0.3, 0.6, true, -1.0), (0.7, 0.0, false, 0.0)] {
+            let mut f = if held { Follow::new(npf / 1e9) } else { Follow::default() };
+            let (mut d, dt) = (off * npf, 1_000_000u64);
+            let (mut left, mut walked, mut last) = (0.0f64, 0.0f64, 0.0f64);
+            for k in 0..5_000u64 {
+                let now = k * dt;
+                if k == 500 {
+                    d += settle * npf;
+                }
+                let jitter = (((k * 7919) % 41) as f64 - 20.0) / 80.0 * npf; // +-a quarter frame
+                let r = f.step(d + jitter - left * npf, now, 0.0);
+                assert_eq!(r, 0.0, "{off} {settle}: resampled at {now}");
+                left += f.take_hold();
+                // (the reader: the frames asked walked at the speed's limit, a tick's frames a
+                // tick, landing on the whole frame)
+                let w = left.signum() * left.abs().min(MOST * dt as f64 / npf);
+                (left, walked) = (left - w, walked + w);
+                d -= w * npf;
+                if now >= 2_000_000_000 {
+                    assert_eq!(left, 0.0, "{off} {settle}: still walking at {now}");
+                    last = d / npf;
+                }
+            }
+            eprintln!("placed {off:+} frames off, settling {settle:+}, held {held}: walked {walked:+.4} frames, left {last:+.4} frames off, engaged {}", f.engaged);
+            // (the jitter's window means read as a tenth of a ppm of drift at most, and a settling
+            // read once as the clock's: its size over TAU_DRIFT_S at most, filtered on from there;
+            // neither moves anything while the loop is not engaged)
+            assert!(!f.engaged && f.drift.abs() <= 1e-7 + settle * npf / 1e9 / TAU_DRIFT_S, "{off} {settle}: {}", f.drift);
+            assert!((walked + walks).abs() < 1e-9, "{off} {settle}: walked {walked}");
+            if held {
+                assert!(last.abs() <= 0.5, "{off} {settle}: {last}");
+            } else {
+                assert!((last - off - settle).abs() < 1e-9, "{off} {settle}: {last}");
             }
         }
     }
