@@ -393,6 +393,19 @@ fn a_placement_whose_frames_come_a_tick_at_a_time_keeps_the_hdmi_on_its_instant(
     seek_and_pause_env("beside_chunk_gap", &[], None, &[("YSE_CORE_FAULT", "beside-chunk-gap")]);
 }
 
+/// A step of the copy's instant when its first frame after the resume is within a holder tick
+/// past the nearest a placement's cut can reach (YSE_CORE_FAULT=beside-late-replace: placed
+/// again there, on its own instant, the frames after its first tick of them four holder ticks
+/// late, a tick as late as the lead allows): its frames could not follow it before the DMA ran
+/// under the holder's low water, so it is not placed again; the step goes to the copy's speed
+/// and the first frame plays where it was placed. Placed again that near, the holder padded
+/// behind its first frames and the copy went 250 to 300 frames late (the rig; 2.6 ms in 1 run
+/// in 20 of a_placement_committed_before_its_frames_keeps_the_hdmi_on_its_instant)
+#[test]
+fn a_step_too_near_the_first_frame_for_its_frames_to_follow_keeps_the_hdmi_on_its_instant() {
+    seek_and_pause_env("beside_late_replace", &[], None, &[("YSE_CORE_FAULT", "beside-late-replace")]);
+}
+
 /// A core tick held 15 ms (test/late_shim.c, once, 1 s after the seek), longer than the
 /// stand-in's 10 ms lead: the holder pads the HDMI copy's DMA and the copy comes back off its
 /// instant by the stall less the lead. It is not placed again for that (a cut and a new
@@ -651,7 +664,7 @@ fn seek_and_pause_env(name: &str, extra: &[&str], late: Option<bool>, env: &[(&s
     // not logged then); it did not come back in 100 runs of the three cases with the cause
     // logged. Should it, this names its cause instead of passing it
     for m in &moved {
-        let rig_own = env.contains(&("YSE_CORE_FAULT", "beside-chunk-gap")) && m.contains("(the rig's fault: placed again on its instant)");
+        let rig_own = env.iter().any(|e| e.0 == "YSE_CORE_FAULT") && m.contains("(the rig's fault: placed again on its instant)");
         assert!(rig_own || m.contains("(the renderer's timing moved: the release placed where the renderer says its output went on)"), "placed again for a cause not known: {m}");
     }
     assert_eq!((hd, vd), (0, 0), "content played twice");

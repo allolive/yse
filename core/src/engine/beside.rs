@@ -65,6 +65,16 @@ fn fault_beside_chunk_gap() -> bool {
     *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-chunk-gap"))
 }
 
+/// YSE_CORE_FAULT=beside-late-replace (the rig): the resume's placement is placed again once, on
+/// its own instant, when its first frame is within a holder tick past the nearest a placement's cut
+/// can reach (as a renderer whose word of its output going on comes that late), and the commit of
+/// its first holder tick's frames is followed by four holder ticks asleep before the rest, a tick
+/// as late as the pipeline's lead allows (core_late_ns)
+fn fault_beside_late_replace() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::engine::core_fault() == Some("beside-late-replace"))
+}
+
 /// (beside-chunk-gap: a placement whose first chunk is not committed yet)
 static CHUNK_GAP_OWED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 /// (beside-chunk-gap: the resume's placement not placed again yet)
@@ -695,7 +705,7 @@ impl Engine {
             b.held = false;
             if b.next.is_some() {
                 log!("stream {s}: HDMI alongside: the clock runs again: placed on its instant");
-                if fault_beside_chunk_gap() {
+                if fault_beside_chunk_gap() || fault_beside_late_replace() {
                     CHUNK_GAP_REPLACE.store(true, Ordering::Relaxed);
                 }
                 b.next = None;
@@ -729,6 +739,14 @@ impl Engine {
                 // may be, and keeps its margin past the pointer: yse_holder.c cut_dma_to)
                 let x_now = x_hw + now.saturating_sub(ns) as f64 / npf;
                 let reach = (self.cfg.holder_tick_ns + self.cfg.holder_late_ns + crate::shm::CUT_MARGIN_NS) as f64 / npf;
+                // (and the frames after the placement follow its commit within the core's own
+                // tick and its lateness: placed nearer than that, the DMA holds less than the
+                // holder's low water when they come as late as a tick may, and the holder pads
+                // there, every frame after as late. A first frame that near is as good as
+                // playing: the step goes to the copy's speed. The rig: placed again 6.7 ms ahead
+                // after a resume, its frames two holder ticks after the commit, the copy 2.6 ms
+                // late from there and still 97 frames off seconds on)
+                let follow = (self.cfg.tick_ns + self.cfg.core_late_ns) as f64 / npf;
                 // (a move of the renderer's timing as a whole, as it says, is known, no noise of
                 // the reads: placed again under the deadband too, once it moves the first frame
                 // by half a frame, the nearest frame a placement puts it to; less, the copy's
@@ -736,9 +754,10 @@ impl Engine {
                 // samples moves the instant a few us as its output settles: not a move of it)
                 let on = Cause::of(&tl, u.w, h_total, delta, c.rout.as_ref());
                 let stepped = on.renderer.map(|r| r.shifts.0) != u.on.renderer.map(|r| r.shifts.0);
-                if (u.slot as f64) < x_now + reach {
+                let forced_at = if fault_beside_late_replace() { Some(reach + self.cfg.holder_tick_ns as f64 / npf) } else if fault_beside_chunk_gap() { Some(CHUNK_GAP_REPLACE_FRAMES) } else { None };
+                if (u.slot as f64) < x_now + reach + follow {
                     b.unheard = None;
-                } else if fault_beside_chunk_gap() && (u.slot as f64) < x_now + CHUNK_GAP_REPLACE_FRAMES && CHUNK_GAP_REPLACE.swap(false, Ordering::Relaxed) {
+                } else if forced_at.is_some_and(|f| (u.slot as f64) < x_now + f) && CHUNK_GAP_REPLACE.swap(false, Ordering::Relaxed) {
                     log!("stream {s}: HDMI alongside: its instant moved {:+.3} ms before its first frame (client frame {}) played (the rig's fault: placed again on its instant): placed again", -d / 1e6, u.w);
                     b.unheard = None;
                     (b.next, b.frac, b.unwritten, b.fade_in_left) = (None, 0.0, u.w, u.fade_in_left);
@@ -853,6 +872,9 @@ impl Engine {
             if fault_beside_chunk_gap() {
                 CHUNK_GAP_OWED.store(true, Ordering::Relaxed);
             }
+            if again && fault_beside_late_replace() {
+                CHUNK_GAP_OWED.store(true, Ordering::Relaxed);
+            }
             (b.next, b.frac) = (Some(w), 0.0);
             if !b.joined {
                 b.joined = true;
@@ -954,8 +976,9 @@ impl Engine {
                 crate::pump::Output::write(out, &buf);
                 buf.clear();
                 crate::pump::Output::commit(out, pos.0, b.generation, 0, None, 0);
-                if fault_beside_chunk_gap() && CHUNK_GAP_OWED.swap(false, Ordering::Relaxed) {
-                    std::thread::sleep(std::time::Duration::from_nanos(3 * self.cfg.holder_tick_ns));
+                if CHUNK_GAP_OWED.swap(false, Ordering::Relaxed) {
+                    let ticks = if fault_beside_late_replace() { 4 } else { 3 };
+                    std::thread::sleep(std::time::Duration::from_nanos(ticks * self.cfg.holder_tick_ns));
                 }
             }
         }
